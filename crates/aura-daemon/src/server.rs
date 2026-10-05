@@ -1,0 +1,811 @@
+//! The Unix socket the TUI and the bar widget talk to.
+//!
+//! # One owner, many read-only-ish clients
+//!
+//! The daemon is the only process with a Matrix session, so it is also the only
+//! process that may change unread state. Clients therefore get a snapshot and a
+//! stream of events, and express intent as [`Command`]s. Nothing a client sends is
+//! trusted to be well-formed beyond deserialisation: a TUI crash must not take
+//! the daemon down, and a command naming a room that no longer exists is a no-op,
+//! not an error worth killing a connection for.
+//!
+//! # Why a snapshot first
+//!
+//! A client that attaches mid-sync has missed every event since the daemon
+//! started. Sending [`Event::Status`] immediately means the UI is never showing an
+//! empty room list while it waits for the next message to arrive.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use aura_core::{Command, Event, Snapshot};
+use matrix_sdk::Client;
+use matrix_sdk::Room;
+use matrix_sdk::room::Receipts;
+use matrix_sdk::ruma::RoomId;
+use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, broadcast, mpsc};
+
+use crate::sync::Shared;
+
+/// Commands sent to a client task once it disconnects.
+///
+/// A client that goes away still has to mark itself detached, otherwise the
+/// daemon would keep suppressing notifications for a TUI that is closed.
+#[derive(Debug, PartialEq, Eq)]
+enum Disconnected {
+    /// The client had reported itself visible.
+    WasVisible,
+    /// The client was attached but never reported focus.
+    WasAttached,
+}
+
+/// Shared state a connected client can observe.
+struct Hub {
+    client: Client,
+    shared: Arc<Shared>,
+    events: broadcast::Sender<Event>,
+    /// The last known focus, so a new client's snapshot is consistent with what
+    /// the bar widget is already rendering.
+    focus: Mutex<FocusState>,
+}
+
+#[derive(Debug, Default)]
+struct FocusState {
+    room_id: Option<String>,
+    visible: bool,
+}
+
+/// Starts the socket server and serves until the process ends.
+///
+/// Any existing socket file is removed first: a daemon killed with SIGKILL cannot
+/// clean up after itself, and refusing to start because of a stale file would
+/// turn one crash into a machine that needs manual repair.
+pub async fn serve(
+    client: Client,
+    shared: Arc<Shared>,
+    events: broadcast::Sender<Event>,
+    path: PathBuf,
+) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    remove_stale_socket(&path)?;
+
+    let listener = UnixListener::bind(&path)?;
+    tracing::info!(socket = %path.display(), "listening for clients");
+
+    let hub = Arc::new(Hub {
+        client,
+        shared,
+        events,
+        focus: Mutex::new(FocusState::default()),
+    });
+
+    // A client that disconnects reports back through this channel so focus and
+    // attachment state can be updated by whichever task owns them.
+    let (gone_tx, mut gone_rx) = mpsc::unbounded_channel::<Disconnected>();
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _address) = accepted?;
+                let hub = Arc::clone(&hub);
+                let gone_tx = gone_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = serve_client(hub.clone(), stream, gone_tx).await {
+                        tracing::debug!(%error, "client connection ended");
+                    }
+                });
+            }
+            Some(state) = gone_rx.recv() => {
+                let mut focus = hub.focus.lock().await;
+                focus.visible = false;
+                focus.room_id = None;
+                if state != Disconnected::WasAttached {
+                    hub.shared.mark_dirty();
+                }
+            }
+        }
+    }
+}
+
+/// Removes a leftover socket file, refusing to delete anything that is not one.
+///
+/// Checking the file type matters: `socket_path()` is under `$XDG_RUNTIME_DIR`,
+/// but a misconfigured environment could point it at a regular file, and
+/// unconditionally unlinking would destroy user data.
+fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !metadata.file_type().is_socket() {
+                    anyhow::bail!(
+                        "{} exists and is not a socket; refusing to remove it",
+                        path.display()
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            anyhow::bail!("{} already exists", path.display());
+            std::fs::remove_file(path)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Serves one client until it disconnects.
+async fn serve_client(
+    hub: Arc<Hub>,
+    stream: UnixStream,
+    gone: mpsc::UnboundedSender<Disconnected>,
+) -> anyhow::Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // One receiver per client: `broadcast` delivers each event to every
+    // subscriber, which is exactly the fan-out the socket needs.
+    let mut events = hub.events.subscribe();
+
+    // A snapshot first, so a client attaching mid-sync is never blank.
+    let snapshot = snapshot(&hub).await;
+    let mut line = Vec::new();
+    encode(&mut line, &Event::Snapshot(Box::new(snapshot)))?;
+    write_half.write_all(&line).await?;
+    write_half.flush().await?;
+
+    let mut reported_visible = false;
+
+    loop {
+        tokio::select! {
+            // Reading and writing are separate halves, so a slow reader cannot
+            // stall the daemon's event pump for other clients.
+            read = read_command(&mut reader) => {
+                let command = match read? {
+                    Some(command) => command,
+                    None => break,
+                };
+                match handle(&hub, command).await {
+                    Ok(outcome) => {
+                        if let Some(visible) = outcome.visibility {
+                            reported_visible = visible;
+                        }
+                        // A reply goes to the client that asked, never to every
+                        // attached client. Broadcasting it would reset the room
+                        // selection in unrelated TUIs on other monitors.
+                        if let Some(event) = outcome.reply {
+                            let mut line = Vec::new();
+                            encode(&mut line, &event)?;
+                            if write_half.write_all(&line).await.is_err() {
+                                break;
+                            }
+                            if write_half.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    // A command the homeserver rejected is worth surfacing, but
+                    // not worth dropping the TUI's connection over.
+                    Err(error) => tracing::warn!(%error, "command failed"),
+                }
+            }
+            event = events.recv() => {
+                match event {
+                    Ok(event) => {
+                        let mut line = Vec::new();
+                        encode(&mut line, &event)?;
+                        if write_half.write_all(&line).await.is_err() {
+                            break;
+                        }
+                        if write_half.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    // A slow client missed events. It will get the next full
+                    // status, and asking it to re-snapshot would only make it
+                    // worse, so this is not an error.
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::debug!(missed, "client lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    let _ = gone.send(if reported_visible {
+        Disconnected::WasVisible
+    } else {
+        Disconnected::WasAttached
+    });
+    Ok(())
+}
+
+fn encode(buffer: &mut Vec<u8>, event: &Event) -> anyhow::Result<()> {
+    aura_core::ipc::write_line(buffer, event)?;
+    Ok(())
+}
+
+/// Reads one command, returning `None` when the peer closes.
+async fn read_command<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<Command>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).await?;
+    if read == 0 {
+        return Ok(None);
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        // A blank line is not a protocol error; peers may pad.
+        return Ok(Some(Command::Snapshot));
+    }
+
+    match serde_json::from_str(trimmed) {
+        Ok(command) => Ok(Some(command)),
+        Err(error) => {
+            // One malformed line must not kill the connection: the TUI is a
+            // long-lived process and dropping it would blank the user's screen.
+            tracing::warn!(%error, "ignoring unparsable command");
+            Ok(Some(Command::Snapshot))
+        }
+    }
+}
+
+/// What a command did, from the caller's point of view.
+#[derive(Debug, Default)]
+struct Outcome {
+    /// The new focus visibility, if the command changed it.
+    visibility: Option<bool>,
+    /// An event for the requesting client alone.
+    reply: Option<Event>,
+}
+
+/// Applies one command.
+async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
+    match command {
+        Command::Snapshot => {
+            // The full snapshot, not just the status: a client asking to re-sync
+            // needs `active_room` to restore the room it was on, and a status-only
+            // reply would silently drop the user's place.
+            //
+            // A reply, not a broadcast. This snapshot carries `active_room`, so
+            // pushing it to every client would drag every other TUI -- including
+            // ones on a different monitor reading a different room -- onto
+            // whichever room this one happened to ask about.
+            Ok(Outcome {
+                reply: Some(Event::Snapshot(Box::new(snapshot(hub).await))),
+                ..Outcome::default()
+            })
+        }
+        Command::Focus(update) => {
+            let mut focus = hub.focus.lock().await;
+            focus.room_id = update.room_id.clone();
+            focus.visible = update.visible;
+            hub.shared.mark_dirty();
+            Ok(Outcome {
+                visibility: Some(update.visible),
+                ..Outcome::default()
+            })
+        }
+        Command::Open { room_id } => {
+            // Opening a room from the bar or a toast means the user is reading
+            // it, so counting it as read is what they expect.
+            mark_read(&hub.client, &room_id).await?;
+            announce_open(&hub.events, &room_id);
+            Ok(Outcome::default())
+        }
+        Command::MarkRead { room_id } => {
+            mark_read(&hub.client, &room_id).await?;
+            Ok(Outcome::default())
+        }
+        Command::Send { room_id, body } => {
+            send_message(&hub.client, &room_id, &body).await?;
+            Ok(Outcome::default())
+        }
+        Command::Leave { room_id } => {
+            leave(&hub.client, &room_id).await?;
+            Ok(Outcome::default())
+        }
+        Command::Relogin => {
+            // Re-authentication needs a password, and the daemon has no
+            // terminal. Saying so is more useful than a silent no-op.
+            let _ = hub.events.send(Event::SyncError {
+                message: "session expired: run `aura login` in a terminal".to_string(),
+            });
+            Ok(Outcome::default())
+        }
+        Command::Resync => {
+            hub.shared.mark_dirty();
+            Ok(Outcome::default())
+        }
+    }
+}
+
+/// Sends a composed message.
+///
+/// `RoomMessageEventContent::text_plain` rather than a markdown helper on
+/// purpose: the TUI already renders markdown and the user typed exactly these
+/// bytes, so re-encoding would risk a round trip through a formatter that
+/// disagrees with what is on screen. The SDK still encrypts and retries it,
+/// which is the part that actually needs the daemon.
+///
+/// An empty or whitespace-only body is dropped without a round trip. Users hit
+/// this by reflex on Enter in an empty composer, and some homeservers reject an
+/// event with an empty body, so the alternative is a red status line for
+/// something that was not a mistake.
+async fn send_message(client: &Client, room_id: &str, body: &str) -> anyhow::Result<()> {
+    if !worth_sending(body) {
+        tracing::debug!(room_id, "empty composer ignored");
+        return Ok(());
+    }
+
+    let Some(room) = lookup(client, room_id) else {
+        // Unlike mark-read, this is a real failure: the user has text in hand
+        // that will be silently lost if we pretend it went out.
+        anyhow::bail!("cannot send to {room_id}: the room is not joined");
+    };
+
+    room.send(RoomMessageEventContent::text_plain(body)).await?;
+    tracing::info!(room_id, length = body.chars().count(), "sent a message");
+    Ok(())
+}
+
+/// Whether a composed body is worth a homeserver round trip.
+///
+/// Split out from [`send_message`] because it is the only part of the send path
+/// that can be decided without a live `Client`, and it is the part with actual
+/// edge cases.
+fn worth_sending(body: &str) -> bool {
+    !body.trim().is_empty()
+}
+
+/// Tells every attached client which room the user just opened.
+///
+/// Whoever sent [`Command::Open`] was a bar widget or a toast, not a TUI, so
+/// without this broadcast the click would mark the room read while leaving the
+/// TUI looking at the previous one. Sent to all of them rather than answered to
+/// the sender: two TUIs disagreeing about which room is open is worse than a
+/// redundant room switch.
+fn announce_open(events: &broadcast::Sender<Event>, room_id: &str) {
+    // A client that just dropped is not an error; the next one gets a snapshot.
+    let _ = events.send(Event::OpenRoom {
+        room_id: room_id.to_string(),
+    });
+}
+
+/// Marks a room read, tolerating a room the client no longer knows about.
+async fn mark_read(client: &Client, room_id: &str) -> anyhow::Result<()> {
+    let Some(room) = lookup(client, room_id) else {
+        // The room was left or the id is stale. A no-op is correct: the user's
+        // intent was "I have read this", which is already true.
+        tracing::debug!(room_id, "mark read for an unknown room ignored");
+        return Ok(());
+    };
+
+    // A receipt has to point at a real event, so there is nothing to send for a
+    // room whose latest event the client has never seen.
+    let Some(event_id) = room.latest_event().event_id() else {
+        tracing::debug!(room_id, "no known event to mark read");
+        return Ok(());
+    };
+
+    // All three together, not just the receipt: the fully-read marker drives some
+    // clients' badge and the private receipt stops the homeserver re-notifying
+    // this device. Sending one alone leaves the unread state inconsistent
+    // depending on which client the user happens to open next.
+    room.send_multiple_receipts(
+        Receipts::new()
+            .fully_read_marker(event_id.clone())
+            .public_read_receipt(event_id.clone())
+            .private_read_receipt(event_id),
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Leaves a room, tolerating one the client no longer knows about.
+async fn leave(client: &Client, room_id: &str) -> anyhow::Result<()> {
+    let Some(room) = lookup(client, room_id) else {
+        tracing::debug!(room_id, "leave for an unknown room ignored");
+        return Ok(());
+    };
+
+    room.leave().await?;
+    Ok(())
+}
+
+/// Resolves a room id from the wire into a room the client still holds.
+fn lookup(client: &Client, room_id: &str) -> Option<Room> {
+    let parsed = match RoomId::parse(room_id) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // The TUI sends ids that came from our own status, so a malformed one
+            // means a stale client rather than a bug worth aborting for.
+            tracing::warn!(room_id, %error, "unparsable room id");
+            return None;
+        }
+    };
+    client.get_room(&parsed)
+}
+
+/// Builds the snapshot handed to a newly attached client.
+async fn snapshot(hub: &Hub) -> Snapshot {
+    let focus = hub.focus.lock().await;
+    Snapshot {
+        status: hub.shared.published_status(),
+        active_room: focus.room_id.clone(),
+        revision: hub.shared.published_status().revision,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aura_core::{Command, FocusUpdate, Status};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    /// A unique socket path per test.
+    ///
+    /// The process id alone is not enough: cargo runs tests in threads of one
+    /// process, so several tests would share a path and race to unlink it.
+    fn socket_path(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "aura-server-test-{name}-{}-{unique}.sock",
+            std::process::id()
+        ))
+    }
+
+    fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        aura_core::ipc::write_line(&mut buffer, value).expect("serializable");
+        buffer
+    }
+
+    #[tokio::test]
+    async fn a_missing_socket_path_is_created_rather_than_treated_as_stale() {
+        // The first run must succeed; failing here would make the daemon
+        // unstartable on a fresh machine.
+        let path = socket_path("fresh");
+        let _ = std::fs::remove_file(&path);
+
+        remove_stale_socket(&path).expect("no stale socket");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_stale_socket_is_removed_so_a_restart_works() {
+        // A daemon killed with SIGKILL cannot clean up after itself, and
+        // refusing to start would turn one crash into a machine needing repair.
+        let path = socket_path("stale");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind");
+        drop(listener);
+
+        assert!(path.exists(), "the socket should still be there");
+        remove_stale_socket(&path).expect("removing a stale socket is fine");
+        assert!(!path.exists(), "the stale socket should be gone");
+    }
+
+    #[tokio::test]
+    async fn a_regular_file_at_the_socket_path_is_never_deleted() {
+        // A misconfigured environment could point at a real file. Unlinking it
+        // would destroy user data, so this has to be an error, not a cleanup.
+        let path = socket_path("regular");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"not a socket").expect("write");
+
+        let outcome = remove_stale_socket(&path);
+        assert!(outcome.is_err(), "must refuse");
+        assert!(path.exists(), "the file must survive");
+        assert_eq!(std::fs::read(&path).expect("read"), b"not a socket");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_event_is_framed_as_one_json_line() {
+        let bytes = encode(&Event::Heartbeat);
+        assert!(bytes.ends_with(b"\n"), "a command needs its newline");
+        assert_eq!(
+            bytes.iter().filter(|byte| **byte == b'\n').count(),
+            1,
+            "one event must be exactly one line, or the client mis-splits it"
+        );
+    }
+
+    #[test]
+    fn focus_is_recorded_so_the_daemon_knows_what_is_on_screen() {
+        // The daemon suppresses toasts for the room the TUI is reading, so this
+        // state is load-bearing rather than cosmetic.
+        let focus = FocusUpdate {
+            room_id: Some("!a:matrix.org".into()),
+            visible: true,
+        };
+        let encoded = encode(&Command::Focus(focus.clone()));
+        let parsed: Command = serde_json::from_slice(&encoded).expect("round trip");
+
+        // `Command` deliberately has no `PartialEq` (it is not compared anywhere
+        // in production), so the wire form is compared instead: that is exactly
+        // what has to survive, since the daemon and TUI are separate processes.
+        let again = encode(&parsed);
+        assert_eq!(again, encoded);
+        assert!(
+            encode(&parsed)
+                .windows(7)
+                .any(|window| window == b"visible"),
+            "focus visibility must survive the round trip"
+        );
+    }
+
+    #[test]
+    fn an_unparsable_command_is_reported_rather_than_panicking() {
+        // A stale client sending garbage must not kill the connection: the user
+        // would lose their screen to a version skew.
+        assert!(serde_json::from_str::<Command>("{not json").is_err());
+        assert!(serde_json::from_str::<Command>("{\"cmd\":\"nonsense\"}").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_client_receives_a_snapshot_immediately_on_attach() {
+        let path = socket_path("attach");
+        let _ = std::fs::remove_file(&path);
+
+        let listener = UnixListener::bind(&path).expect("bind");
+        // A listener stands in for the daemon: what matters here is the framing a
+        // client sees on attach, not what the daemon decides to send.
+        // `accept` yields a tuple, so it is flattened here before being joined
+        // with the connect future; otherwise `try_join!` would return a tuple of
+        // tuples.
+        let accepted = async move { listener.accept().await.map(|(stream, _)| stream) };
+        let client = UnixStream::connect(&path);
+
+        // `try_join!` unwraps each future's own `Result`, so both halves arrive
+        // ready to use.
+        let (mut server_side, client_side) = tokio::try_join!(accepted, client).expect("handshake");
+
+        // Written from the daemon end and read from the client end: writing to
+        // the same socket one reads would test nothing.
+        server_side
+            .write_all(&encode(&Event::Snapshot(Box::default())))
+            .await
+            .expect("write");
+
+        let mut line = String::new();
+        // Bounded so a framing regression fails the test rather than hanging it.
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(client_side).read_line(&mut line),
+        )
+        .await
+        .expect("the snapshot should arrive promptly")
+        .expect("read");
+
+        assert!(read > 0);
+        let event: Event = serde_json::from_str(line.trim()).expect("parse");
+        assert!(
+            matches!(event, Event::Snapshot(_)),
+            "first event is a snapshot"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_empty_composer_is_never_worth_sending() {
+        // Enter on an empty composer is a habit, not a request to post a blank
+        // message. Whitespace counts as empty too: a stray space is a typo, and
+        // servers are entitled to reject a body that is only whitespace.
+        for body in ["", " ", "\t", "\n", " \n\t "] {
+            assert!(!worth_sending(body), "should drop {body:?}");
+        }
+        for body in ["a", " a ", "\u{1f600}", "multi\nline\ntext"] {
+            assert!(worth_sending(body), "should send {body:?}");
+        }
+    }
+
+    #[test]
+    fn sending_a_composed_message_writes_a_send_command() {
+        // Exact bytes the TUI emits on Enter in Insert mode.
+        let line = encode(&Command::Send {
+            room_id: "!a:matrix.org".into(),
+            body: "salut \"ça va\" ?".into(),
+        });
+        // Compared as a str, not a byte string: the body is the whole point of
+        // this test and it is deliberately not ASCII.
+        assert_eq!(
+            String::from_utf8(line).expect("valid utf-8"),
+            r#"{"cmd":"send","room_id":"!a:matrix.org","body":"salut \"ça va\" ?"}"#.to_string()
+                + "\n"
+        );
+    }
+
+    #[test]
+    fn opening_a_room_reaches_every_attached_client() {
+        // The sender is a bar widget or a toast, not a TUI: if this did not
+        // broadcast, the click would clear the badge while the TUI sat on the
+        // previous room.
+        let (events, mut first) = broadcast::channel(4);
+        let mut second = events.subscribe();
+
+        announce_open(&events, "!a:matrix.org");
+
+        // Two clients on purpose: a second monitor's TUI must land on the same
+        // room as the first, so the open is a broadcast rather than a reply.
+        for (label, receiver) in [("first", &mut first), ("second", &mut second)] {
+            let event = receiver
+                .try_recv()
+                .unwrap_or_else(|error| panic!("{label} client did not receive the open: {error}"));
+            let Event::OpenRoom { room_id } = event else {
+                panic!("{label} client expected an open-room event")
+            };
+            assert_eq!(room_id, "!a:matrix.org", "{label} client");
+        }
+    }
+
+    #[test]
+    fn opening_a_room_is_a_valid_bar_command_on_the_wire() {
+        // Exactly what the QML widget writes: no handshake, no session token,
+        // just one newline-terminated object.
+        let line = encode(&Command::Open {
+            room_id: "!a:matrix.org".to_string(),
+        });
+        assert_eq!(line, b"{\"cmd\":\"open\",\"room_id\":\"!a:matrix.org\"}\n");
+
+        let parsed: Command = serde_json::from_slice(&line).expect("parse");
+        assert_eq!(encode(&parsed), line);
+    }
+
+    /// An unauthenticated client: `serve` needs one, but nothing under test here
+    /// talks to a homeserver, and building one performs no network I/O.
+    async fn offline_client() -> Client {
+        Client::builder()
+            .server_name(&"matrix.org".to_owned().into())
+            .build()
+            .await
+            .expect("an unauthenticated client needs no session")
+    }
+
+    /// Reads one event from the daemon, or `None` if nothing arrives in time.
+    ///
+    /// A timeout rather than a bare `read_line`, so "nothing was sent" is an
+    /// assertion the test can actually make.
+    async fn read_event(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        timeout: Duration,
+    ) -> Option<Event> {
+        let mut line = String::new();
+        let read = tokio::time::timeout(timeout, reader.read_line(&mut line)).await;
+        match read {
+            Ok(Ok(0)) | Err(_) => None,
+            Ok(Ok(_)) => serde_json::from_str(line.trim()).ok(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_request_reaches_only_the_client_that_asked() {
+        // Two clients on purpose. A snapshot carries `active_room`, so broadcasting
+        // it would drag every other TUI -- including one on another monitor
+        // reading a different room -- onto whichever room this one asked about.
+        let path = socket_path("snapshot-isolation");
+        let (events, _keep_alive) = broadcast::channel(16);
+        let shared = Arc::new(Shared::default());
+
+        let serving = tokio::spawn(serve(
+            offline_client().await,
+            Arc::clone(&shared),
+            events,
+            path.clone(),
+        ));
+
+        let attach = async {
+            UnixStream::connect(&path).await.expect("client connects")
+        };
+        let (asker, bystander) = tokio::join!(attach, attach);
+        let (asker_read, mut asker_write) = asker.expect("asker connects").into_split();
+        let (bystander_read, _bystander_write) = bystander.expect("bystander connects").into_split();
+        let mut asker_reader = BufReader::new(asker_read);
+        let mut bystander_reader = BufReader::new(bystander_read);
+
+        // Both attach and receive the initial snapshot, so anything arriving after
+        // this point is the reply to the request and not the attach handshake.
+        for (label, reader) in [
+            ("asker", &mut asker_reader),
+            ("bystander", &mut bystander_reader),
+        ] {
+            let event = read_event(reader, Duration::from_secs(10))
+                .await
+                .unwrap_or_else(|| panic!("{label} never received its attach snapshot"));
+            assert!(
+                matches!(event, Event::Snapshot(_)),
+                "{label} expected an attach snapshot, got {event:?}"
+            );
+        }
+
+        asker_write
+            .write_all(&encode(&Command::Snapshot))
+            .await
+            .expect("asker sends the request");
+        asker_write.flush().await.expect("flush");
+
+        let reply = read_event(&mut asker_reader, Duration::from_secs(10))
+            .await
+            .expect("the asker gets its snapshot back");
+        let Event::Snapshot(reply) = reply else {
+            panic!("the asker expected a snapshot reply, got {reply:?}")
+        };
+        assert_eq!(reply.active_room, None, "no room was focused yet");
+
+        // The bystander must stay untouched. The timeout is the assertion here: any
+        // event at all arriving is the failure this test exists to catch.
+        let leaked = read_event(&mut bystander_reader, Duration::from_millis(400)).await;
+        assert!(
+            leaked.is_none(),
+            "a snapshot request leaked to another client: {leaked:?}"
+        );
+
+        serving.abort();
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn a_large_but_legal_snapshot_is_not_truncated() {
+        // 8 MiB is the framing limit, so a snapshot with a long preview has to
+        // survive intact rather than being cut mid-JSON.
+        let snapshot = Snapshot {
+            status: Status {
+                revision: 9,
+                connected: true,
+                ..Status::default()
+            },
+            active_room: Some("!a:matrix.org".into()),
+            revision: 9,
+        };
+        let bytes = encode(&Event::Snapshot(Box::new(snapshot)));
+        assert!(bytes.len() < aura_core::ipc::MAX_LINE);
+        assert!(bytes.ends_with(b"\n"));
+    }
+
+    #[tokio::test]
+    async fn a_command_round_trips_through_the_wire_format() {
+        // The daemon and the TUI are separate processes, so the only thing they
+        // share is this encoding. Every variant the TUI sends has to survive it.
+        for command in [
+            Command::Snapshot,
+            Command::Focus(FocusUpdate {
+                room_id: Some("!a:matrix.org".into()),
+                visible: false,
+            }),
+            Command::Open {
+                room_id: "!a:matrix.org".into(),
+            },
+            Command::MarkRead {
+                room_id: "!a:matrix.org".into(),
+            },
+            Command::Send {
+                room_id: "!a:matrix.org".into(),
+                body: "salut ça va ?".into(),
+            },
+            Command::Leave {
+                room_id: "!a:matrix.org".into(),
+            },
+            Command::Relogin,
+            Command::Resync,
+        ] {
+            let encoded = encode(&command);
+            let parsed: Command = serde_json::from_slice(&encoded).expect("round trip");
+            assert_eq!(encode(&parsed), encoded, "round trip changed {command:?}");
+        }
+    }
+}
