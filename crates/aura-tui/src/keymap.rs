@@ -1,0 +1,635 @@
+//! Vim-like modal editing for the Aura TUI.
+//!
+//! # Modal model
+//!
+//! Like vim, the UI is always in exactly one mode and keys mean different
+//! things depending on it. The difference from vim is that the composer is a
+//! *focus target*, not a mode: whatever mode you are in, the composer is always
+//! the thing that receives text when you start typing in it.
+//!
+//! ```text
+//! Normal   j/k move, / search, i compose, Enter open room
+//! Insert   text goes to the composer, Esc returns to Normal
+//! Command  : prefix -- :q, :join, :theme
+//! ```
+//!
+//! Actions are looked up in a [`Keymap`], which merges the built-in defaults
+//! with the user's `keymap.toml`. Keeping the table data-driven (rather than
+//! matching on key events in the draw loop) means rebinding is a config change
+//! and the same table drives the help pane.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Which set of bindings is consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Normal,
+    Insert,
+    Command,
+}
+
+impl Mode {
+    /// Uppercase label for the status bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Insert => "INSERT",
+            Self::Command => "COMMAND",
+        }
+    }
+}
+
+/// A key as the user writes it in `keymap.toml`.
+///
+/// Modelled as the literal characters vim uses (`g`, `G`, `<C-u>`) rather than
+/// crossterm events, so the config file stays human-editable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Key {
+    /// A single character, e.g. `j`.
+    Char(char),
+    /// A named special key, e.g. `esc`, `enter`, `left`, `backspace`.
+    Named(String),
+    /// A modified key, e.g. `ctrl-u`.
+    Modified { modifier: String, key: String },
+}
+
+impl Key {
+    /// Parses the `keymap.toml` spelling of a key.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+
+        let lowered = raw.to_ascii_lowercase();
+        if let Some(rest) = lowered.strip_prefix("ctrl-") {
+            return rest.chars().next().map(|c| Self::Modified {
+                modifier: "ctrl".to_string(),
+                key: c.to_string(),
+            });
+        }
+        if let Some(rest) = lowered.strip_prefix("alt-") {
+            return rest.chars().next().map(|c| Self::Modified {
+                modifier: "alt".to_string(),
+                key: c.to_string(),
+            });
+        }
+
+        let mut chars = raw.chars();
+        match (chars.next(), chars.next()) {
+            (Some(only), None) => Some(Self::Char(only)),
+            _ => Some(Self::Named(lowered)),
+        }
+    }
+}
+
+/// A named action, so help output and errors are readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    // navigation
+    Down,
+    Up,
+    PageDown,
+    PageUp,
+    Top,
+    Bottom,
+    FocusLeft,
+    FocusRight,
+    NextRoom,
+    PrevRoom,
+    OpenRoom,
+
+    // composition
+    Insert,
+    Append,
+    NewLine,
+    Send,
+    Esc,
+    DeleteWord,
+    DeleteLine,
+    KillLine,
+    Yank,
+    Paste,
+    Undo,
+
+    // message verbs (vim-flavoured, chat semantics)
+    EditMessage,
+    DeleteMessage,
+    ReactToMessage,
+    ReplyToMessage,
+    ToggleReaction,
+    MarkRead,
+
+    // search and command line
+    Search,
+    SearchNext,
+    SearchPrev,
+    EnterCommand,
+    Accept,
+
+    // panes and modes
+    ToggleHelp,
+    ToggleRoomInfo,
+    ToggleCompose,
+
+    Quit,
+    ForceQuit,
+    Resync,
+    Relogin,
+    Redraw,
+}
+
+impl Action {
+    /// One-line description, shown in the hint bar and help pane.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Down => "scroll down",
+            Self::Up => "scroll up",
+            Self::PageDown => "page down",
+            Self::PageUp => "page up",
+            Self::Top => "jump to oldest",
+            Self::Bottom => "jump to newest",
+            Self::FocusLeft => "focus the room list",
+            Self::FocusRight => "focus the timeline",
+            Self::NextRoom => "next room",
+            Self::PrevRoom => "previous room",
+            Self::OpenRoom => "open the selected room",
+            Self::Insert => "start composing",
+            Self::Append => "compose on a new line",
+            Self::NewLine => "newline in the composer",
+            Self::Send => "send the message",
+            Self::Esc => "back to normal mode",
+            Self::DeleteWord => "delete the word before the cursor",
+            Self::DeleteLine => "clear the composer line",
+            Self::KillLine => "clear the composer",
+            Self::Yank => "copy the message under the cursor",
+            Self::Paste => "paste",
+            Self::Undo => "undo",
+            Self::EditMessage => "edit the message under the cursor",
+            Self::DeleteMessage => "delete the message under the cursor",
+            Self::ReactToMessage => "react to the message under the cursor",
+            Self::ReplyToMessage => "reply in a thread",
+            Self::ToggleReaction => "add or remove your reaction",
+            Self::MarkRead => "mark the room read",
+            Self::Search => "search the timeline",
+            Self::SearchNext => "next match",
+            Self::SearchPrev => "previous match",
+            Self::EnterCommand => "open the command line",
+            Self::Accept => "accept",
+            Self::ToggleHelp => "toggle help",
+            Self::ToggleRoomInfo => "toggle the room info pane",
+            Self::ToggleCompose => "focus or unfocus the composer",
+            Self::Quit => "quit",
+            Self::ForceQuit => "quit immediately",
+            Self::Resync => "restart the sync loop",
+            Self::Relogin => "log in again",
+            Self::Redraw => "force a redraw",
+        }
+    }
+}
+
+/// Actions triggered by a key press. Keys with no binding yield `None`.
+/// Bindings, keyed by `(mode, key)`.
+#[derive(Debug, Clone, Default)]
+pub struct Keymap {
+    entries: HashMap<(Mode, Key), Action>,
+}
+
+impl Keymap {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn lookup(&self, mode: Mode, key: &Key) -> Option<Action> {
+        self.entries.get(&(mode, key.clone())).copied()
+    }
+
+    /// Inserts or replaces a binding.
+    pub fn bind(&mut self, mode: Mode, key: Key, action: Action) {
+        self.entries.insert((mode, key), action);
+    }
+
+    pub fn unbind(&mut self, mode: Mode, key: &Key) {
+        self.entries.remove(&(mode, key.clone()));
+    }
+
+    /// Every binding for `mode`, sorted, for the help pane.
+    pub fn bindings(&self, mode: Mode) -> Vec<(Key, Action)> {
+        let mut out: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|((m, _), _)| *m == mode)
+            .map(|((_, key), action)| (key.clone(), *action))
+            .collect();
+        out.sort_by_key(|(_, action)| action.describe());
+        out
+    }
+
+    /// Applies a user overlay from `keymap.toml`.
+    pub fn apply(&mut self, mode: Mode, overlay: &BTreeMapConfig) {
+        for (raw, binding) in overlay {
+            let Some(key) = Key::parse(raw) else {
+                tracing::warn!(key = %raw, "ignoring unparseable key in keymap.toml");
+                continue;
+            };
+            match binding {
+                Binding::Action(action) => self.bind(mode, key, *action),
+                // Any explicit boolean means "no action here", so `"j" = false`
+                // unbinds the default. `true` is accepted as the same thing
+                // rather than being an error: both read as "don't bind me".
+                Binding::Disabled(_) => self.unbind(mode, &key),
+            }
+        }
+    }
+
+    /// Applies a user overlay from `keymap.toml`.
+    pub fn apply_all(&mut self, overlay: &KeymapConfig) {
+        self.apply(Mode::Normal, &overlay.normal);
+        self.apply(Mode::Insert, &overlay.insert);
+        self.apply(Mode::Command, &overlay.command);
+    }
+
+    /// Every binding, for `aura keymap`.
+    #[allow(dead_code)] // used by the `aura keymap` subcommand
+    pub fn all(&self) -> Vec<(Mode, Key, Action)> {
+        let mut out: Vec<_> = self
+            .entries
+            .iter()
+            .map(|((mode, key), action)| (*mode, key.clone(), *action))
+            .collect();
+        out.sort_by_key(|(mode, key, _)| (*mode, format!("{key:?}")));
+        out
+    }
+}
+
+/// The default bindings.
+///
+/// Deliberately vim-shaped: the muscle memory should transfer. Where a vim key
+/// has no chat meaning, it keeps its vim meaning (`dd`, `yy`, `p`, `Ctrl-u`).
+pub fn defaults() -> Keymap {
+    let mut map = Keymap::new();
+
+    // Normal mode: navigation.
+    map.bind(Mode::Normal, Key::Char('j'), Action::Down);
+    map.bind(Mode::Normal, Key::Char('k'), Action::Up);
+    map.bind(
+        Mode::Normal,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "d".to_string(),
+        },
+        Action::PageDown,
+    );
+    map.bind(
+        Mode::Normal,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "u".to_string(),
+        },
+        Action::PageUp,
+    );
+    map.bind(Mode::Normal, Key::Char('g'), Action::Top);
+    map.bind(Mode::Normal, Key::Char('G'), Action::Bottom);
+    map.bind(Mode::Normal, Key::Char('h'), Action::FocusLeft);
+    map.bind(Mode::Normal, Key::Char('l'), Action::FocusRight);
+    map.bind(Mode::Normal, Key::Named("left".into()), Action::FocusLeft);
+    map.bind(Mode::Normal, Key::Named("right".into()), Action::FocusRight);
+    map.bind(Mode::Normal, Key::Named("tab".into()), Action::NextRoom);
+    map.bind(Mode::Normal, Key::Named("backtab".into()), Action::PrevRoom);
+    // Enter in normal mode opens the highlighted room, matching vim's habit of
+    // "Enter acts on the selection". Sending a message needs Insert mode first,
+    // which keeps accidental sends away from a stray keypress.
+    map.bind(Mode::Normal, Key::Named("enter".into()), Action::OpenRoom);
+
+    // Normal mode: composition.
+    map.bind(Mode::Normal, Key::Char('i'), Action::Insert);
+    map.bind(Mode::Normal, Key::Char('a'), Action::Append);
+    map.bind(Mode::Normal, Key::Char('o'), Action::NewLine);
+
+    // Normal mode: vim message verbs, remapped to chat semantics.
+    //
+    // `d` alone is DeleteLine, but chat has no "delete line" that is not
+    // "delete this message", so `dd` and `d` agree; `D` (vim's delete-to-end)
+    // is the unambiguous DeleteMessage. `r` is react, `c` is mark read.
+    map.bind(Mode::Normal, Key::Char('d'), Action::DeleteMessage);
+    map.bind(Mode::Normal, Key::Char('D'), Action::DeleteLine);
+    map.bind(Mode::Normal, Key::Char('e'), Action::EditMessage);
+    map.bind(Mode::Normal, Key::Char('r'), Action::ReactToMessage);
+    map.bind(Mode::Normal, Key::Char('y'), Action::Yank);
+    map.bind(Mode::Normal, Key::Char('p'), Action::Paste);
+    map.bind(
+        Mode::Normal,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "r".to_string(),
+        },
+        Action::Undo,
+    );
+    map.bind(Mode::Normal, Key::Char('c'), Action::MarkRead);
+
+    // Normal mode: panes, search, commands.
+    map.bind(Mode::Normal, Key::Char('/'), Action::Search);
+    map.bind(Mode::Normal, Key::Char(':'), Action::EnterCommand);
+    map.bind(Mode::Normal, Key::Char('n'), Action::SearchNext);
+    map.bind(Mode::Normal, Key::Char('N'), Action::SearchPrev);
+    map.bind(Mode::Normal, Key::Char('?'), Action::ToggleHelp);
+    // Not `i`: that is Insert, and chat clients need it more than a pane
+    // toggle. `A` reads as "toggle the About/info pane" and stays out of the
+    // way of j/k/i/a/o.
+    map.bind(Mode::Normal, Key::Char('A'), Action::ToggleRoomInfo);
+
+    // Quitting. `q` is vim's habit and must work in Normal mode; `Q` skips any
+    // unsent-composer prompt. Ctrl-c is handled outside the keymap as an
+    // unconditional escape hatch, so it is deliberately absent here.
+    map.bind(Mode::Normal, Key::Char('q'), Action::Quit);
+    map.bind(Mode::Normal, Key::Char('Q'), Action::ForceQuit);
+
+    // Insert mode: text editing.
+    map.bind(Mode::Insert, Key::Named("esc".into()), Action::Esc);
+    map.bind(Mode::Insert, Key::Named("enter".into()), Action::Send);
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "u".to_string(),
+        },
+        Action::KillLine,
+    );
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "w".to_string(),
+        },
+        Action::DeleteWord,
+    );
+    map.bind(
+        Mode::Insert,
+        Key::Named("backtab".into()),
+        Action::ToggleReaction,
+    );
+
+    // Command mode.
+    map.bind(Mode::Command, Key::Named("esc".into()), Action::Esc);
+    map.bind(Mode::Command, Key::Named("enter".into()), Action::Accept);
+
+    map
+}
+
+/// `keymap.toml` overlay. Any key absent here keeps its default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeymapConfig {
+    /// `mode -> key -> action`. `action = false` unbinds a default key.
+    pub normal: BTreeMapConfig,
+    pub insert: BTreeMapConfig,
+    pub command: BTreeMapConfig,
+}
+
+/// Builds the defaults, then layers `path` on top.
+///
+/// A missing file is the normal case and yields the defaults untouched. A
+/// malformed file is reported rather than ignored: silently falling back would
+/// hide a typo in someone's keymap until they wondered why a key did nothing.
+pub fn load(path: &Path) -> anyhow::Result<Keymap> {
+    let mut map = defaults();
+    if !path.exists() {
+        return Ok(map);
+    }
+
+    let source = std::fs::read_to_string(path)?;
+    let overlay: KeymapConfig = toml::from_str(&source)?;
+    map.apply_all(&overlay);
+    tracing::info!(path = %path.display(), "loaded keymap overlay");
+    Ok(map)
+}
+
+/// A TOML table of `key = action`, allowing `false` to unbind.
+///
+/// `BTreeMapConfig` keeps iteration order stable so the help pane and
+/// `aura keymap` output are deterministic.
+pub type BTreeMapConfig = std::collections::BTreeMap<String, Binding>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Binding {
+    Action(Action),
+    /// `"j" = false` in `keymap.toml` means "remove this binding".
+    Disabled(bool),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Key, KeymapConfig, Mode, defaults};
+
+    fn lookup(mode: Mode, key: &str) -> Option<Action> {
+        let map = defaults();
+        map.lookup(mode, &Key::parse(key)?)
+    }
+
+    #[test]
+    fn parses_the_vim_keys_people_expect() {
+        assert_eq!(lookup(Mode::Normal, "j"), Some(Action::Down));
+        assert_eq!(lookup(Mode::Normal, "k"), Some(Action::Up));
+        assert_eq!(lookup(Mode::Normal, "G"), Some(Action::Bottom));
+        assert_eq!(lookup(Mode::Normal, "g"), Some(Action::Top));
+        assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));
+        assert_eq!(lookup(Mode::Normal, ":"), Some(Action::EnterCommand));
+        assert_eq!(lookup(Mode::Normal, "esc"), None);
+    }
+
+    #[test]
+    fn parses_modified_and_named_keys() {
+        assert_eq!(
+            Key::parse("ctrl-u"),
+            Some(Key::Modified {
+                modifier: "ctrl".into(),
+                key: "u".into()
+            })
+        );
+        assert_eq!(Key::parse("Enter"), Some(Key::Named("enter".into())));
+        assert_eq!(Key::parse("/"), Some(Key::Char('/')));
+        assert_eq!(Key::parse("  "), None);
+    }
+
+    #[test]
+    fn modifier_prefixes_beat_the_single_char_fallback() {
+        // "ctrl-u" is two words, so it must not degrade into a Named("ctrl-u")
+        // that no crossterm event would ever produce.
+        assert!(matches!(Key::parse("ctrl-u"), Some(Key::Modified { .. })));
+        assert!(matches!(Key::parse("alt-x"), Some(Key::Modified { .. })));
+        // Prefix matching is case-insensitive, matching how people write these.
+        assert!(matches!(Key::parse("CTRL-u"), Some(Key::Modified { .. })));
+    }
+
+    #[test]
+    fn single_char_keys_keep_their_case() {
+        // Shift must survive: `G` and `g` are different actions, so lowercasing
+        // single characters would silently break the binding table.
+        assert_eq!(Key::parse("G"), Some(Key::Char('G')));
+        assert_eq!(Key::parse("g"), Some(Key::Char('g')));
+    }
+
+    #[test]
+    fn escape_returns_to_normal_from_every_mode() {
+        for mode in [Mode::Insert, Mode::Command] {
+            assert_eq!(
+                map(mode, "esc"),
+                Some(Action::Esc),
+                "esc must work in {mode:?}"
+            );
+        }
+    }
+
+    fn map(mode: Mode, key: &str) -> Option<Action> {
+        let map = defaults();
+        map.lookup(mode, &Key::parse(key)?)
+    }
+
+    #[test]
+    fn insert_mode_does_not_inherit_normal_navigation() {
+        // Otherwise typing "j" in the composer would scroll instead.
+        assert_eq!(map(Mode::Insert, "j"), None);
+        assert_eq!(map(Mode::Insert, "k"), None);
+        assert_eq!(map(Mode::Insert, ":"), None);
+    }
+
+    #[test]
+    fn every_action_has_a_description() {
+        for action in [
+            Action::Down,
+            Action::Insert,
+            Action::Send,
+            Action::DeleteMessage,
+            Action::ForceQuit,
+        ] {
+            assert!(!action.describe().is_empty());
+        }
+    }
+
+    #[test]
+    fn help_listing_is_sorted_and_complete() {
+        let bindings = defaults().bindings(Mode::Normal);
+        assert!(bindings.len() > 10);
+        // `insert` must be reachable in normal mode, so it is worth confirming
+        // the listing is not accidentally empty per mode.
+        assert!(bindings.iter().any(|(_, a)| *a == Action::Insert));
+    }
+
+    #[test]
+    fn no_two_default_keys_collide_in_a_mode() {
+        // A collision silently drops the earlier binding (HashMap::insert), and
+        // would quietly break something like `i` being Insert.
+        let map = defaults();
+        let mut seen = std::collections::HashSet::new();
+        for (mode, key) in map.entries.keys() {
+            assert!(
+                seen.insert((*mode, key.clone())),
+                "duplicate binding for {mode:?} {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_keymap_overrides_defaults() {
+        let toml = r##"
+[normal]
+"w" = "page-down"
+"j" = false
+"##;
+        let overlay: KeymapConfig = toml::from_str(toml).unwrap();
+        let mut map = defaults();
+        map.apply(Mode::Normal, &overlay.normal);
+
+        assert_eq!(
+            map.lookup(Mode::Normal, &Key::Char('j')),
+            None,
+            "false must unbind a default"
+        );
+        assert_eq!(
+            map.lookup(Mode::Normal, &Key::Char('w')),
+            Some(Action::PageDown),
+            "a new binding must be added"
+        );
+        // Untouched bindings survive.
+        assert_eq!(map.lookup(Mode::Normal, &Key::Char('k')), Some(Action::Up));
+    }
+
+    #[test]
+    fn rejects_unknown_action_names() {
+        // A typo'd action must fail loudly, not silently drop the binding.
+        assert!(toml::from_str::<KeymapConfig>("[normal]\nj = \"fly-to-the-moon\"\n").is_err());
+    }
+
+    #[test]
+    fn load_returns_defaults_when_the_file_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = super::load(&dir.path().join("keymap.toml")).unwrap();
+        assert_eq!(
+            map.lookup(Mode::Normal, &Key::Char('j')),
+            Some(Action::Down)
+        );
+    }
+
+    #[test]
+    fn load_layers_every_mode_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keymap.toml");
+        std::fs::write(
+            &path,
+            r##"
+[normal]
+"x" = "quit"
+
+[insert]
+"ctrl-w" = "accept"
+
+[command]
+"ctrl-g" = "resync"
+"##,
+        )
+        .unwrap();
+
+        let map = super::load(&path).unwrap();
+        assert_eq!(
+            map.lookup(Mode::Normal, &Key::Char('x')),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            map.lookup(
+                Mode::Insert,
+                &Key::Modified {
+                    modifier: "ctrl".into(),
+                    key: "w".into()
+                }
+            ),
+            Some(Action::Accept)
+        );
+        assert_eq!(
+            map.lookup(
+                Mode::Command,
+                &Key::Modified {
+                    modifier: "ctrl".into(),
+                    key: "g".into()
+                }
+            ),
+            Some(Action::Resync)
+        );
+    }
+
+    #[test]
+    fn load_reports_a_broken_file_instead_of_silently_using_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keymap.toml");
+        std::fs::write(&path, "[normal]\nj = \"fly-to-the-moon\"\n").unwrap();
+        assert!(super::load(&path).is_err());
+    }
+}

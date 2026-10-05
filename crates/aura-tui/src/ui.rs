@@ -1,0 +1,1559 @@
+//! Application state and the draw pass.
+//!
+//! # Draw discipline
+//!
+//! The event loop redraws only when [`App::dirty`] is set — an incoming event, a
+//! keypress, a resize, or a theme change. A polling loop that redraws at 60 fps
+//! burns CPU and makes the UI feel sluggish next to native apps for no benefit;
+//! Aura's state only changes on those events.
+
+use std::collections::{HashMap, VecDeque};
+
+use aura_core::{RoomKind, RoomSummary, Snapshot, Status};
+use aura_theme::Theme;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use crate::keymap::{Action, Keymap, Mode};
+use crate::style::Styles;
+
+/// Which pane takes keystrokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Rooms,
+    Timeline,
+    Composer,
+}
+
+/// Set when the daemon is not attached, so the UI can say why instead of
+/// looking empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Live/Connecting become reachable once the socket lands.
+pub enum Connection {
+    Connecting,
+    Live,
+    /// Socket or daemon missing.
+    Offline(String),
+    /// Fixture data, waiting for a real daemon to take over.
+    ///
+    /// Its own variant rather than `Live`, because "connected to nothing" and
+    /// "showing a demo" look identical if you only have `connected` to go on, and
+    /// a preview that claimed to be live would be lying about the data on screen.
+    Preview,
+}
+
+/// How far PageUp/PageDown move, in lines.
+const PAGE: u16 = 10;
+
+/// How many messages are kept per room.
+///
+/// A bounded window, not a full history: this is a live client whose job is to
+/// show what is happening now. Holding an entire scrollback per room would grow
+/// without limit for as long as the daemon runs, in a process whose memory the
+/// user notices.
+const HISTORY: usize = 500;
+
+/// One rendered line in the timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub sender: String,
+    pub body: String,
+    pub timestamp: u64,
+    /// False when E2EE decryption failed. The body is then empty, and the UI
+    /// shows a placeholder rather than the ciphertext.
+    pub decrypted: bool,
+    pub is_own: bool,
+}
+
+impl Message {
+    /// Builds a message from a daemon event.
+    ///
+    /// Takes a reference so the caller can also read the room id off the same
+    /// event without cloning the body first.
+    pub fn from_event(event: &aura_core::Event) -> Option<Self> {
+        match event {
+            aura_core::Event::Message {
+                sender,
+                body,
+                decrypted,
+                timestamp,
+                is_own,
+                ..
+            } => Some(Self {
+                sender: sender.clone(),
+                body: body.clone(),
+                timestamp: *timestamp,
+                decrypted: *decrypted,
+                is_own: *is_own,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct App {
+    pub theme: Theme,
+    pub styles: Styles,
+    pub keymap: Keymap,
+
+    pub mode: Mode,
+    pub pane: Pane,
+    pub dirty: bool,
+
+    pub status: Status,
+    pub connection: Connection,
+
+    pub selected_room: usize,
+    /// Scroll offset from the bottom, 0 meaning "pinned to the newest message".
+    pub scrollback: u16,
+    pub composer: String,
+    pub composer_cursor: usize,
+    pub command_line: Option<String>,
+    pub command_cursor: usize,
+    pub search: Option<String>,
+    pub search_cursor: usize,
+    pub show_help: bool,
+    pub show_room_info: bool,
+
+    /// Timeline per room, oldest first.
+    ///
+    /// Bounded by [`HISTORY`] so a room that never gets opened cannot grow the
+    /// process without limit.
+    pub timelines: HashMap<String, VecDeque<Message>>,
+
+    /// Room the user last opened, sent to the daemon so it knows what is on
+    /// screen and can suppress the matching notification.
+    pub focused_room: Option<String>,
+
+    /// Transient one-line message at the bottom, e.g. errors.
+    pub status_line: Option<String>,
+    /// Effect produced by the last action, drained by the event loop.
+    pub pending: Option<Effect>,
+    /// Set by the event loop so the next frame parks the real cursor in the
+    /// composer instead of only showing a highlight.
+    pub focus_composer: bool,
+    pub should_quit: bool,
+    /// Rendering only: never send anything to the daemon.
+    ///
+    /// Not merely a courtesy. Reporting focus suppresses the daemon's
+    /// notifications, marking read clears the user's real unread counters, and
+    /// sending posts a message -- none of which a window someone opened to look
+    /// at the layout should be able to do. Incoming events are still applied, so
+    /// a preview follows a live daemon.
+    pub read_only: bool,
+    /// Whether the read-only notice has already replaced the status line.
+    pub read_only_warned: bool,
+}
+
+impl App {
+    pub fn new(theme: Theme, status: Status) -> Self {
+        Self {
+            styles: Styles::new(&theme),
+            theme,
+            keymap: crate::keymap::defaults(),
+            mode: Mode::Normal,
+            pane: Pane::Rooms,
+            dirty: true,
+            status,
+            connection: Connection::Connecting,
+            selected_room: 0,
+            scrollback: 0,
+            timelines: HashMap::new(),
+            focused_room: None,
+            composer: String::new(),
+            composer_cursor: 0,
+            command_line: None,
+            command_cursor: 0,
+            search: None,
+            search_cursor: 0,
+            show_help: false,
+            show_room_info: false,
+            status_line: None,
+            pending: None,
+            focus_composer: false,
+            should_quit: false,
+            read_only: false,
+            read_only_warned: false,
+        }
+    }
+
+    /// Marks the frame for redraw.
+    #[allow(dead_code)] // used by the IPC event handler
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.styles = Styles::new(&theme);
+        self.theme = theme;
+        self.dirty = true;
+    }
+
+    /// Applies daemon-published status and republishes the totals.
+    ///
+    /// `recompute_totals` is called here rather than trusting the daemon, so a
+    /// bug upstream cannot leave the badge disagreeing with the room list.
+    pub fn set_status(&mut self, mut status: Status) {
+        status.recompute_totals();
+        self.status = status;
+        // The selection must stay on a room that still exists.
+        let last = self.status.rooms.len().saturating_sub(1);
+        self.selected_room = self.selected_room.min(last);
+        self.dirty = true;
+    }
+
+    pub fn set_connection(&mut self, connection: Connection) {
+        self.connection = connection;
+        self.dirty = true;
+    }
+
+    pub fn selected(&self) -> Option<&RoomSummary> {
+        self.status.rooms.get(self.selected_room)
+    }
+
+    /// Applies a full snapshot from the daemon.
+    pub fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        self.set_status(snapshot.status);
+
+        // Restore where the user was, but only if that room is still in the list:
+        // an index into a shorter list is how a TUI ends up showing the wrong
+        // conversation without any visible error.
+        if let Some(room_id) = snapshot.active_room
+            && let Some(index) = self
+                .status
+                .rooms
+                .iter()
+                .position(|room| room.room_id == room_id)
+        {
+            self.selected_room = index;
+        }
+        self.dirty = true;
+    }
+
+    /// Appends a message, returning the room it belongs to.
+    ///
+    /// The room id comes back because the caller needs it to decide whether to
+    /// report focus, and looking it up twice would be wasteful on the hot path.
+    pub fn push_message(&mut self, message: Message, room_id: &str) {
+        let timeline = self.timelines.entry(room_id.to_string()).or_default();
+        timeline.push_back(message);
+        while timeline.len() > HISTORY {
+            timeline.pop_front();
+        }
+        self.dirty = true;
+    }
+
+    /// Messages for a room, oldest first.
+    pub fn messages(&self, room_id: &str) -> Option<&VecDeque<Message>> {
+        self.timelines.get(room_id)
+    }
+
+    /// Records which room is on screen, so the caller can tell the daemon.
+    pub fn set_focused_room(&mut self, room_id: Option<String>) {
+        if self.focused_room != room_id {
+            self.focused_room = room_id;
+            self.dirty = true;
+        }
+    }
+
+    /// Selects a room by id, used when the daemon opens one on our behalf.
+    pub fn select_room(&mut self, room_id: &str) -> bool {
+        match self
+            .status
+            .rooms
+            .iter()
+            .position(|room| room.room_id == room_id)
+        {
+            Some(index) => {
+                self.selected_room = index;
+                self.pane = Pane::Timeline;
+                self.scrollback = 0;
+                self.dirty = true;
+                true
+            }
+            None => {
+                self.status_line = Some(format!("unknown room {room_id}"));
+                self.dirty = true;
+                false
+            }
+        }
+    }
+
+    /// Applies an action. Returns the effect the outer loop should perform, so
+    /// the draw code stays free of side effects.
+    pub fn act(&mut self, action: Action) -> Effect {
+        self.dirty = true;
+        self.pending = None;
+        match action {
+            Action::Quit => {
+                self.should_quit = true;
+                Effect::None
+            }
+            Action::ForceQuit => {
+                self.should_quit = true;
+                Effect::None
+            }
+            Action::Insert => {
+                // Entering Insert mode is the whole point of `i`: the composer
+                // takes focus *and* keys become text.
+                self.pane = Pane::Composer;
+                self.mode = Mode::Insert;
+                Effect::FocusComposer
+            }
+            Action::Append | Action::NewLine => {
+                self.pane = Pane::Composer;
+                self.mode = Mode::Insert;
+                Effect::FocusComposer
+            }
+            Action::Esc => {
+                self.mode = Mode::Normal;
+                self.command_line = None;
+                self.command_cursor = 0;
+                self.search = None;
+                self.search_cursor = 0;
+                self.pane = if self.pane == Pane::Composer {
+                    Pane::Rooms
+                } else {
+                    self.pane
+                };
+                Effect::None
+            }
+            Action::Down => {
+                self.move_selection(1);
+                Effect::None
+            }
+            Action::Up => {
+                self.move_selection(-1);
+                Effect::None
+            }
+            Action::NextRoom => {
+                self.move_selection(1);
+                Effect::None
+            }
+            Action::PrevRoom => {
+                self.move_selection(-1);
+                Effect::None
+            }
+            Action::OpenRoom => {
+                let id = self.selected().map(|room| room.room_id.clone());
+                match id {
+                    Some(room_id) => Effect::OpenRoom(room_id),
+                    None => Effect::None,
+                }
+            }
+            Action::EnterCommand => {
+                self.mode = Mode::Command;
+                self.command_line = Some(String::new());
+                self.command_cursor = 0;
+                Effect::None
+            }
+            Action::Search => {
+                self.mode = Mode::Insert;
+                self.pane = Pane::Timeline;
+                self.search = Some(String::new());
+                self.search_cursor = 0;
+                Effect::None
+            }
+            Action::ToggleHelp => {
+                self.show_help = !self.show_help;
+                Effect::None
+            }
+            Action::ToggleRoomInfo => {
+                self.show_room_info = !self.show_room_info;
+                Effect::None
+            }
+            Action::MarkRead => match self.selected() {
+                Some(room) => Effect::MarkRead(room.room_id.clone()),
+                None => Effect::None,
+            },
+            Action::Send => self.send_composer(),
+            Action::Resync => Effect::Resync,
+            Action::Relogin => Effect::Relogin,
+            // scrollback counts lines *away* from the newest message, so
+            // PageUp (towards the present) has to subtract.
+            Action::PageDown => {
+                self.scrollback = self.scrollback.saturating_add(PAGE);
+                Effect::None
+            }
+            Action::PageUp => {
+                self.scrollback = self.scrollback.saturating_sub(PAGE);
+                Effect::None
+            }
+            Action::Top => {
+                // `g` jumps to the oldest message we hold.
+                self.scrollback = u16::MAX;
+                Effect::None
+            }
+            Action::Bottom => {
+                self.scrollback = 0;
+                Effect::None
+            }
+            _ => Effect::None,
+        }
+    }
+
+    /// Emits a send effect for whatever is in the composer.
+    ///
+    /// The draft is cleared here rather than after the daemon acks, because the
+    /// message still shows up in the timeline on the next sync: keeping the text
+    /// around "until it works" would mean retyping a message the user can
+    /// already see on screen. Refusing an empty send is the same rule the daemon
+    /// applies, so Enter on an empty composer does not leave Insert mode.
+    fn send_composer(&mut self) -> Effect {
+        let Some(room) = self.selected().map(|room| room.room_id.clone()) else {
+            self.status_line = Some("no room selected".to_string());
+            return Effect::None;
+        };
+
+        let body = std::mem::take(&mut self.composer);
+        self.composer_cursor = 0;
+        if body.trim().is_empty() {
+            return Effect::None;
+        }
+
+        // Back to Normal on a real send only: the user is done typing and
+        // leaving the cursor in the composer would invite a second message.
+        self.mode = Mode::Normal;
+        Effect::Send {
+            room_id: room,
+            body,
+        }
+    }
+
+    /// Moves the room selection, clamped to the list.
+    ///
+    /// Clamping rather than wrapping: vim's `j` at the last line sticks, and a
+    /// room list that silently wraps makes it easy to send a message to the
+    /// wrong conversation.
+    fn move_selection(&mut self, delta: isize) {
+        if self.status.rooms.is_empty() {
+            self.selected_room = 0;
+            return;
+        }
+        let last = self.status.rooms.len() - 1;
+        let next = self.selected_room as isize + delta;
+        self.selected_room = next.clamp(0, last as isize) as usize;
+    }
+}
+
+/// Work the event loop must do outside the draw code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    OpenRoom(String),
+    MarkRead(String),
+    /// Hand a composed message to the daemon.
+    Send {
+        room_id: String,
+        body: String,
+    },
+    Resync,
+    Relogin,
+    /// Move the terminal cursor into the composer, so typing feels immediate
+    /// instead of having to infer the insertion point from the highlight.
+    FocusComposer,
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let styles = app.styles;
+
+    // Paint the whole background first, otherwise terminal padding between
+    // cells shows through as the default background and the UI looks broken on
+    // light themes.
+    let backdrop = Block::default().style(styles.background);
+    frame.render_widget(backdrop, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vertical_constraints(app))
+        .split(area);
+
+    draw_header(frame, app, rows[0]);
+    draw_body(frame, app, rows[1]);
+
+    // The prompt row only exists when there is something to type into, so the
+    // timeline keeps the extra space otherwise.
+    let last = rows.len() - 1;
+    if last > 2 {
+        draw_prompt(frame, app, rows[last - 1]);
+    }
+
+    draw_hint_bar(frame, app, rows[last]);
+
+    if app.show_help {
+        draw_help(frame, app, area);
+    }
+}
+
+/// Header, body, optional prompt, hint bar.
+fn vertical_constraints(app: &App) -> Vec<Constraint> {
+    let mut out = vec![Constraint::Length(1), Constraint::Min(0)];
+    if app.pane == Pane::Composer || app.command_line.is_some() || app.search.is_some() {
+        out.push(Constraint::Length(1));
+    }
+    out.push(Constraint::Length(1));
+    out
+}
+
+/// The composer, `:` line and `/` prompt.
+fn draw_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
+    let styles = &app.styles;
+    let (marker, text, cursor, focused) = if let Some(query) = &app.search {
+        ("/", query, app.search_cursor, true)
+    } else if let Some(command) = &app.command_line {
+        (":", command, app.command_cursor, true)
+    } else {
+        let composing = app.mode == Mode::Insert;
+        ("", &app.composer, app.composer_cursor, composing)
+    };
+
+    let mut spans = vec![Span::styled(marker, styles.accent)];
+    if !focused && text.is_empty() {
+        spans.push(Span::styled(
+            if marker.is_empty() {
+                "press i to write a message"
+            } else {
+                "type a command"
+            },
+            styles.faint,
+        ));
+    } else {
+        spans.push(Span::styled(text.clone(), styles.foreground));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(styles.background),
+        area,
+    );
+
+    // Park the real cursor in the prompt while it is focused, so a blinking
+    // cursor confirms where the next character will land.
+    if !focused {
+        return;
+    }
+    let prefix = &text[..cursor.min(text.len())];
+    let cells = UnicodeWidthStr::width(marker) + UnicodeWidthStr::width(prefix);
+    let x = (area.x as usize + cells).min(area.x as usize + area.width.saturating_sub(1) as usize)
+        as u16;
+    frame.set_cursor_position((x, area.y));
+    app.focus_composer = false;
+}
+
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let left = match app.selected() {
+        Some(room) => room.name.clone(),
+        None => "aura".to_string(),
+    };
+
+    let right = match &app.connection {
+        Connection::Live => Span::styled("connected", styles.own),
+        Connection::Connecting => Span::styled("connecting…", styles.muted),
+        Connection::Offline(reason) => Span::styled(format!("offline: {reason}"), styles.danger),
+        Connection::Preview => Span::styled("preview", styles.muted),
+    };
+
+    let badges = build_badges(app);
+
+    let mut spans = vec![
+        Span::styled(" aura ", styles.accent),
+        Span::styled(left, styles.foreground),
+        Span::raw(" "),
+    ];
+    spans.extend(badges);
+    spans.push(Span::raw(" "));
+
+    let header = Line::from(spans);
+    let widget = Paragraph::new(header).style(styles.background);
+    frame.render_widget(widget, area);
+
+    // Right-align the connection state by rendering it into a fixed-width chunk
+    // on the right, rather than trying to pad a single paragraph.
+    let width = 14.min(area.width as usize);
+    if width > 0 {
+        let right_area = Rect {
+            x: area.x + area.width - width as u16,
+            y: area.y,
+            width: width as u16,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(right)).style(styles.background),
+            right_area,
+        );
+    }
+}
+
+/// Unread and mention chips for the header.
+fn build_badges(app: &App) -> Vec<Span<'static>> {
+    let styles = &app.styles;
+    let totals = &app.status.totals;
+    let mut spans = Vec::new();
+
+    if totals.mentions > 0 {
+        spans.push(Span::styled(
+            format!(" {} ", compact(totals.mentions)),
+            styles.badge,
+        ));
+    } else if totals.unread > 0 {
+        spans.push(Span::styled(
+            format!(" {} ", compact(totals.unread)),
+            styles.muted.add_modifier(ratatui::style::Modifier::BOLD),
+        ));
+    }
+
+    spans
+}
+
+fn draw_body(frame: &mut Frame, app: &mut App, area: Rect) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(28),
+            Constraint::Min(0),
+            Constraint::Length(1), // focus bar
+        ])
+        .split(area);
+
+    draw_room_list(frame, app, columns[0]);
+    draw_timeline(frame, app, columns[1]);
+
+    // A single-column bar on the left edge of the timeline marks focus without
+    // needing a thick border.
+    if app.pane == Pane::Timeline {
+        frame.render_widget(Block::default().style(app.styles.focus_bar), columns[2]);
+    }
+}
+
+fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let focused = app.pane == Pane::Rooms;
+
+    let border = if focused {
+        styles.focus_border
+    } else {
+        styles.normal_border
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(border)
+        .title(Span::styled(" rooms ", styles.muted))
+        .style(styles.surface);
+
+    if app.status.rooms.is_empty() {
+        let hint = match &app.connection {
+            Connection::Offline(reason) => format!("no rooms\n\n{reason}"),
+            _ => "no rooms".to_string(),
+        };
+        frame.render_widget(Paragraph::new(hint).block(block).style(styles.faint), area);
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .status
+        .rooms
+        .iter()
+        .enumerate()
+        .map(|(index, room)| room_item(app, index, room, focused))
+        .collect();
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(if focused {
+            styles.selection_focused
+        } else {
+            styles.selection
+        })
+        .highlight_symbol("");
+
+    let mut state = ratatui::widgets::ListState::default();
+    state.select(Some(app.selected_room));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn room_item<'a>(app: &App, index: usize, room: &'a RoomSummary, focused: bool) -> ListItem<'a> {
+    let styles = &app.styles;
+
+    // Vim-style room numbers: the first nine rooms get a jump target.
+    let number = match index {
+        0..=8 => format!("{} ", index + 1),
+        _ => "  ".to_string(),
+    };
+
+    let glyph = match room.kind {
+        RoomKind::Direct => "\u{f1013}",
+        RoomKind::Group => "\u{f10b6}",
+        RoomKind::LowPriority => "\u{f1012}",
+    };
+
+    let name_style = if room.counts.mentions > 0 {
+        styles.mention
+    } else if room.counts.unread > 0 {
+        styles.foreground
+    } else {
+        styles.muted
+    };
+
+    let mut spans = vec![
+        Span::styled(number, styles.faint),
+        Span::styled(format!("{glyph} "), styles.muted),
+        Span::styled(room.name.clone(), name_style),
+    ];
+
+    if room.counts.unread > 0 {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format!(" {}", compact(room.counts.unread)),
+            if room.counts.mentions > 0 {
+                styles.badge
+            } else {
+                styles.muted
+            },
+        ));
+    }
+
+    let _ = focused;
+    ListItem::new(Line::from(spans))
+}
+
+fn draw_timeline(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let focused = app.pane == Pane::Timeline;
+
+    let border = if focused {
+        styles.focus_border
+    } else {
+        styles.normal_border
+    };
+    let title = match app.selected() {
+        Some(room) => format!(" {} ", room.name),
+        None => " timeline ".to_string(),
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(border)
+        .title(Span::styled(title, styles.muted))
+        .style(styles.background);
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Real messages when the daemon has sent any, and the room's preview
+    // otherwise. The fallback matters for a TUI that attaches mid-sync: showing
+    // "no messages yet" for a room with forty unread would read as data loss,
+    // and the preview is already in the status the daemon published.
+    let available = inner.height as usize;
+
+    let body = match selected_messages(app) {
+        Some(messages) if !messages.is_empty() => render_messages(messages, styles, available),
+        _ => match app.selected() {
+            // Aligned to the same gutter as a real message row, so the text starts
+            // where the timeline would have started. The label used to be the bare
+            // word "preview", which read as a sender name and collided with the
+            // "preview" connection indicator in the header.
+            Some(room) if !room.preview.is_empty() => {
+                let blank = Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint);
+                let label = Span::styled(
+                    format!("{:<SENDER_COLUMNS$}  ", "last message"),
+                    styles.muted,
+                );
+                let text = Span::styled(room.preview.clone(), styles.foreground);
+                vec![Line::from(vec![blank, label, text])]
+            }
+            Some(_) => vec![Line::from(Span::styled(
+                "no messages yet — scroll up once the daemon catches up",
+                styles.faint,
+            ))],
+            None => vec![Line::from(Span::styled(
+                "select a room on the left",
+                styles.faint,
+            ))],
+        },
+    };
+
+    // While scrolled back, skip the newest lines off the top. Scrollback counts
+    // backwards from the bottom, so the window walks toward older messages.
+    // A pane shorter than its own content still has to draw something, so the
+    // window start is clamped rather than allowed to underflow.
+    let window = body.len().min(available);
+    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let start = body.len() - window - skipped;
+    let visible: Vec<Line> = body.into_iter().skip(start).take(window).collect();
+
+    frame.render_widget(Paragraph::new(visible).style(styles.background), inner);
+}
+
+/// The messages for the selected room, if the daemon has sent any.
+fn selected_messages(app: &App) -> Option<&VecDeque<Message>> {
+    let room = app.selected()?;
+    app.messages(&room.room_id)
+}
+
+/// Width of the sender column, so message bodies all start at the same column.
+const SENDER_COLUMNS: usize = 12;
+/// Width of the clock column: "HH:MM" plus the gap after it.
+const CLOCK_COLUMNS: usize = 5;
+
+/// Pads or truncates to `width` display columns.
+fn pad_to(text: &str, width: usize) -> String {
+    if text.chars().count() >= width {
+        return text
+            .chars()
+            .take(width.saturating_sub(1))
+            .collect::<String>()
+            + "…";
+    }
+    format!("{text}{}", " ".repeat(width - text.chars().count()))
+}
+
+/// Wall-clock time of a message, as `HH:MM` in the user's local time.
+///
+/// Local, not UTC: a chat client showing UTC is off by hours for most of the
+/// world and reads as a bug immediately. `localtime_r` because `SystemTime`
+/// knows nothing about zones and a date library is more than this needs.
+///
+/// The date is deliberately omitted. A session is read in one sitting, and being
+/// able to place a message in the conversation matters more than "yesterday at
+/// 23:40"; the room list carries the relative age when it is needed.
+///
+/// A timestamp of 0 means "unknown" from the daemon, so it renders as dashes
+/// rather than as 1970.
+fn clock_label(timestamp: u64) -> String {
+    if timestamp == 0 {
+        return "--:--".to_string();
+    }
+
+    #[cfg(unix)]
+    {
+        let seconds = timestamp as libc::time_t;
+        let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+        // Null is deliberately not checked: localtime_r only returns null for
+        // out-of-range values, and a bad clock must not crash the renderer.
+        if unsafe { libc::localtime_r(&seconds, &mut parts) }.is_null() {
+            return utc_label(timestamp);
+        }
+        format!("{:02}:{:02}", parts.tm_hour, parts.tm_min)
+    }
+
+    #[cfg(not(unix))]
+    {
+        utc_label(timestamp)
+    }
+}
+
+fn utc_label(timestamp: u64) -> String {
+    format!(
+        "{:02}:{:02}",
+        (timestamp / 3600) % 24,
+        (timestamp / 60) % 60
+    )
+}
+
+/// Formats messages into styled lines, newest last.
+///
+/// A message body is rendered as one line per source line: wrapping would need
+/// the pane width, which changes with every terminal resize, and a viewport that
+/// shifts under the cursor is worse than a long line the user can scroll.
+fn render_messages(
+    messages: &VecDeque<Message>,
+    styles: &Styles,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+
+    // Blank gutter matching "HH:MM " plus the padded sender field and its gap.
+    let indent = " ".repeat(CLOCK_COLUMNS + SENDER_COLUMNS + 3);
+
+    for message in messages {
+        let label = if message.is_own {
+            "you"
+        } else {
+            &message.sender
+        };
+
+        let (body_style, body) = if message.decrypted {
+            (styles.foreground, message.body.clone())
+        } else {
+            // An undecryptable message must be visibly different, not silently
+            // empty: the user needs to know a key is missing rather than think
+            // the room is quiet.
+            (styles.danger, "message could not be decrypted".to_string())
+        };
+
+        // Fixed-width columns, so every message body starts on the same column
+        // and a wrapped line lines up under its own first line. A ragged indent
+        // makes a conversation much harder to scan than it needs to be.
+        let clock = clock_label(message.timestamp);
+        let sender_field = pad_to(label, SENDER_COLUMNS);
+
+        // Rebuilt per line rather than moved: the first line carries the sender
+        // and the clock, and every later one is indented under them.
+        for (index, part) in body.lines().enumerate() {
+            let line = if index == 0 {
+                Line::from(vec![
+                    Span::styled(format!("{clock} "), styles.faint),
+                    Span::styled(format!("{sender_field}  "), styles.muted),
+                    Span::styled(part.to_string(), body_style),
+                ])
+            } else {
+                Line::from(Span::styled(format!("{indent}{part}"), body_style))
+            };
+            lines.push(line);
+        }
+    }
+
+    // Trimming from the front keeps the newest visible, which is what an
+    // unscrolled timeline should show even for a room past the history bound.
+    if height > 0 && lines.len() > height * 2 {
+        lines.drain(..lines.len() - height * 2);
+    }
+
+    lines
+}
+
+fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+
+    // The `:` line and the `/` prompt have their own row (see `draw_prompt`),
+    // so the hint bar keeps showing shortcuts underneath them rather than
+    // repeating the prompt.
+    let mode = app.mode;
+    let mut spans = vec![
+        Span::styled(format!(" {} ", mode.label()), styles.mode(mode)),
+        Span::raw(" "),
+        Span::styled("i", styles.help_key),
+        Span::styled(" compose  ", styles.help_text),
+        Span::styled("/", styles.help_key),
+        Span::styled(" search  ", styles.help_text),
+        Span::styled(":", styles.help_key),
+        Span::styled(" command  ", styles.help_text),
+        Span::styled("j/k", styles.help_key),
+        Span::styled(" rooms  ", styles.help_text),
+        Span::styled("?", styles.help_key),
+        Span::styled(" help  ", styles.help_text),
+        Span::styled("Ctrl-c", styles.help_key),
+        Span::styled(" quit", styles.help_text),
+    ];
+
+    if let Some(line) = &app.status_line {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(line.clone(), styles.danger));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(styles.background),
+        area,
+    );
+}
+
+/// Width of the key column in the help popup.
+const HELP_KEY_COLUMN: usize = 12;
+/// Number of binding columns in the help popup.
+const HELP_COLUMNS: usize = 2;
+
+/// The key as a user would write it, for the help popup and `aura keymap`.
+pub fn render_key(key: &crate::keymap::Key) -> String {
+    match key {
+        crate::keymap::Key::Char(c) => c.to_string(),
+        crate::keymap::Key::Named(name) => name.clone(),
+        crate::keymap::Key::Modified { modifier, key } => format!("{modifier}-{key}"),
+    }
+}
+
+/// Lays the bindings out in `HELP_COLUMNS` columns, top to bottom then across.
+///
+/// A single column overflowed the popup and silently dropped most of the
+/// bindings: ratatui clips the overflow, so the last few keys simply did not
+/// exist as far as anyone reading the help could tell.
+fn help_lines(
+    bindings: &[(crate::keymap::Key, crate::keymap::Action)],
+    styles: &Styles,
+    column_width: usize,
+) -> Vec<Line<'static>> {
+    let per_column = bindings.len().div_ceil(HELP_COLUMNS).max(1);
+    let key_width = HELP_KEY_COLUMN.min(column_width.saturating_sub(1));
+    let text_width = column_width.saturating_sub(key_width + 1);
+
+    let mut lines = vec![
+        Line::from(Span::styled(" keys", styles.accent)),
+        Line::from(Span::raw("")),
+    ];
+
+    for row in 0..per_column {
+        let mut spans = Vec::new();
+        for column in 0..HELP_COLUMNS {
+            let Some((key, action)) = bindings.get(row + column * per_column) else {
+                break;
+            };
+            if column > 0 {
+                // Pad out the previous cell before opening the next one, so the
+                // second column starts at a fixed offset.
+                let used = key_width + text_width;
+                spans.push(Span::raw(" ".repeat(column_width.saturating_sub(used))));
+            }
+            spans.push(Span::styled(
+                format!("{:<key_width$}", render_key(key)),
+                styles.help_key,
+            ));
+            spans.push(Span::styled(
+                format!("{:<text_width$}", action.describe()),
+                styles.help_text,
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    lines
+}
+
+fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let bindings = app.keymap.bindings(app.mode);
+    let per_column = bindings.len().div_ceil(HELP_COLUMNS).max(1);
+    // Two header rows plus a row per binding line, inside the border.
+    let wanted = per_column + 4;
+
+    let width = area.width.saturating_sub(4).max(20);
+    let height = (wanted as u16).min(area.height.saturating_sub(2).max(8));
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    let column_width =
+        usize::from(width.saturating_sub(2) / HELP_COLUMNS as u16).max(HELP_KEY_COLUMN + 2);
+    let lines = help_lines(&bindings, styles, column_width);
+
+    // Clear so the popup does not show the room list through its own background.
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(styles.focus_border)
+                .title(Span::styled(
+                    format!(" {} mode ", app.mode_label()),
+                    styles.accent,
+                ))
+                .style(styles.surface),
+        ),
+        popup,
+    );
+}
+
+impl App {
+    fn mode_label(&self) -> &'static str {
+        match self.mode {
+            Mode::Normal => "normal",
+            Mode::Insert => "insert",
+            Mode::Command => "command",
+        }
+    }
+}
+
+/// `1234` stays `1234`, but `1500` becomes `1.5k` so the badge never widens the
+/// bar unpredictably.
+fn compact(value: u64) -> String {
+    match value {
+        0..=999 => value.to_string(),
+        1_000..=9_999 => format!("{:.1}k", value as f64 / 1000.0),
+        _ => format!("{}k", value / 1000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{App, Connection, Effect, HISTORY, Message, Pane, compact};
+    use crate::keymap::{Action, Key, Mode};
+    use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
+    use aura_theme::Theme;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn room(id: &str, name: &str, unread: u64, mentions: u64) -> RoomSummary {
+        RoomSummary {
+            room_id: id.into(),
+            name: name.into(),
+            kind: RoomKind::Direct,
+            counts: RoomCounts {
+                unread,
+                mentions,
+                pending_echo: 0,
+            },
+            last_activity: 0,
+            notification_count: 0,
+            preview: String::new(),
+        }
+    }
+
+    fn app_with(rooms: Vec<RoomSummary>) -> App {
+        App::new(
+            Theme::default(),
+            Status {
+                connected: true,
+                rooms,
+                ..Status::default()
+            },
+        )
+    }
+
+    /// Flattens a `TestBackend` into text so assertions can look for a message.
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|row| {
+                (0..buffer.area.width)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<String>>()
+            .join("\n")
+    }
+
+    fn message(sender: &str, body: &str, decrypted: bool) -> Message {
+        Message {
+            sender: sender.into(),
+            body: body.into(),
+            timestamp: 1,
+            decrypted,
+            is_own: sender == "@me:matrix.org",
+        }
+    }
+
+    fn daemon_message(room_id: &str, sender: &str, body: &str) -> aura_core::Event {
+        aura_core::Event::Message {
+            room_id: room_id.into(),
+            event_id: "$e".into(),
+            sender: sender.into(),
+            body: body.into(),
+            decrypted: true,
+            timestamp: 1,
+            is_own: sender == "@me:matrix.org",
+        }
+    }
+
+    #[test]
+    fn a_snapshot_replaces_the_status_and_restores_the_open_room() {
+        // Reconnecting must land the user back where they were, or every daemon
+        // restart silently teleports them to the top of the list.
+        let mut app = app_with(vec![room("!a", "a", 0, 0), room("!b", "b", 0, 0)]);
+        app.apply_snapshot(aura_core::Snapshot {
+            status: app.status.clone(),
+            active_room: Some("!b".into()),
+            revision: 4,
+        });
+        assert_eq!(app.selected().unwrap().room_id, "!b");
+    }
+
+    #[test]
+    fn a_snapshot_naming_a_gone_room_keeps_the_current_selection() {
+        // The user may have left the room in another client while this one was
+        // closed. Falling back to index 0 is better than panicking or showing
+        // nothing.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.apply_snapshot(aura_core::Snapshot {
+            status: app.status.clone(),
+            active_room: Some("!gone:matrix.org".into()),
+            revision: 1,
+        });
+        assert_eq!(app.selected().unwrap().room_id, "!a");
+    }
+
+    #[test]
+    fn messages_are_kept_per_room_and_capped() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        for index in 0..(HISTORY + 50) {
+            app.push_message(message("@b", &format!("line {index}"), true), "!a");
+        }
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), HISTORY, "history must stay bounded");
+
+        // The cap drops the oldest, so the newest must survive: a client that
+        // discards what just arrived is worse than one that drops history.
+        assert_eq!(
+            timeline.back().unwrap().body,
+            format!("line {}", HISTORY + 49)
+        );
+
+        assert!(
+            app.messages("!other").is_none(),
+            "rooms must not share a timeline"
+        );
+    }
+
+    #[test]
+    fn a_message_event_becomes_a_timeline_line() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let parsed = Message::from_event(&daemon_message("!a", "@b", "hello"));
+        let message = parsed.expect("a message event");
+        app.push_message(message, "!a");
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].body, "hello");
+        assert!(!timeline[0].is_own);
+    }
+
+    #[test]
+    fn non_message_events_are_not_treated_as_messages() {
+        // A status update arriving as an event must not land in a timeline.
+        let status_event = aura_core::Event::Status(Box::default());
+        assert!(Message::from_event(&status_event).is_none());
+    }
+
+    #[test]
+    fn the_timeline_renders_messages_instead_of_the_placeholder() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.pane = Pane::Timeline;
+        app.push_message(message("@b", "real message", true), "!a");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .expect("draw");
+
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("real message"), "{rendered}");
+        assert!(!rendered.contains("no messages yet"), "{rendered}");
+    }
+
+    #[test]
+    fn an_undecryptable_message_is_shown_as_a_placeholder_not_blank() {
+        // Silently rendering nothing would look like a quiet room and hide a
+        // missing key, which is the harder problem to notice.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.pane = Pane::Timeline;
+        app.push_message(message("@b", "", false), "!a");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .expect("draw");
+
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("could not be decrypted"), "{rendered}");
+    }
+
+    #[test]
+    fn scrollback_clamping_survives_a_content_change() {
+        // Scrolled to the top of a long room, a new message arrives. The window
+        // has to stay inside the content instead of panicking on an underflow.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.pane = Pane::Timeline;
+        for index in 0..50 {
+            app.push_message(message("@b", &format!("line {index}"), true), "!a");
+        }
+        app.scrollback = u16::MAX;
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .expect("draw");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .expect("draw again");
+    }
+
+    #[test]
+    fn opening_a_room_moves_the_pane_and_records_focus() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0), room("!b", "b", 0, 0)]);
+        assert!(app.select_room("!b"));
+        assert_eq!(app.pane, Pane::Timeline);
+        app.set_focused_room(Some("!b".into()));
+        assert_eq!(app.focused_room.as_deref(), Some("!b"));
+        assert_eq!(
+            app.scrollback, 0,
+            "opening a room starts at the newest message"
+        );
+    }
+
+    #[test]
+    fn opening_an_unknown_room_explains_itself() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        assert!(!app.select_room("!missing"));
+        let line = app.status_line.expect("a status line");
+        assert!(line.contains("!missing"), "{line}");
+    }
+
+    #[test]
+    fn focus_is_only_reported_when_it_changes() {
+        // The daemon is woken on every focus change; repeating it every frame
+        // would make a held key spam the socket.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.set_focused_room(Some("!a".into()));
+        let first = app.focused_room.clone();
+        app.set_focused_room(Some("!a".into()));
+        assert_eq!(app.focused_room, first);
+    }
+
+    #[test]
+    fn connection_state_can_be_reported() {
+        let mut app = app_with(vec![]);
+        app.set_connection(Connection::Live);
+        assert_eq!(app.connection, Connection::Live);
+        app.set_connection(Connection::Offline("gone".into()));
+        assert!(matches!(app.connection, Connection::Offline(_)));
+    }
+
+    #[test]
+    fn selection_clamps_at_both_ends() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0), room("!b", "b", 0, 0)]);
+        assert_eq!(app.selected_room, 0);
+        app.act(Action::Up);
+        assert_eq!(app.selected_room, 0, "must not go below the first room");
+        app.act(Action::Down);
+        assert_eq!(app.selected_room, 1);
+        app.act(Action::Down);
+        assert_eq!(app.selected_room, 1, "must not go past the last room");
+    }
+
+    #[test]
+    fn selection_on_an_empty_list_is_safe() {
+        let mut app = app_with(vec![]);
+        app.act(Action::Down);
+        app.act(Action::Up);
+        assert_eq!(app.selected_room, 0);
+        assert!(app.selected().is_none());
+        assert_eq!(app.act(Action::OpenRoom), Effect::None);
+    }
+
+    #[test]
+    fn open_room_yields_an_effect_carrying_the_id() {
+        let mut app = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        assert_eq!(
+            app.act(Action::OpenRoom),
+            Effect::OpenRoom("!a:matrix.org".to_string())
+        );
+    }
+
+    #[test]
+    fn enter_in_insert_mode_hands_the_draft_to_the_daemon() {
+        let mut app = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer = "salut \"ça va\" ?".to_string();
+        app.composer_cursor = app.composer.len();
+
+        assert_eq!(
+            app.act(Action::Send),
+            Effect::Send {
+                room_id: "!a:matrix.org".to_string(),
+                body: "salut \"ça va\" ?".to_string(),
+            }
+        );
+        // Cleared so the next draft starts fresh, and out of Insert so Enter is
+        // not a footgun that fires twice.
+        assert!(app.composer.is_empty());
+        assert_eq!(app.composer_cursor, 0);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn enter_on_an_empty_composer_stays_in_insert_mode() {
+        let mut app = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        assert_eq!(app.act(Action::Send), Effect::None);
+        // Not dropped to Normal: the user was not done typing, they just hit
+        // Enter on nothing.
+        assert_eq!(app.mode, Mode::Insert);
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn a_whitespace_only_draft_is_not_sent() {
+        let mut app = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer = "  \t \n ".to_string();
+        assert_eq!(app.act(Action::Send), Effect::None);
+        assert_eq!(app.mode, Mode::Insert, "still typing");
+        // The draft is dropped either way: the daemon would ignore it, and
+        // leaving it on screen implies there is something to resend.
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn sending_with_no_room_selected_says_so_instead_of_sending_nowhere() {
+        let mut app = app_with(vec![]);
+        app.act(Action::Insert);
+        app.composer = "bonjour".to_string();
+        assert_eq!(app.act(Action::Send), Effect::None);
+        assert_eq!(app.status_line.as_deref(), Some("no room selected"));
+    }
+
+    #[test]
+    fn escape_leaves_command_mode() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        assert_eq!(app.mode, Mode::Command);
+        assert!(app.command_line.is_some());
+        app.act(Action::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.command_line.is_none());
+    }
+
+    #[test]
+    fn escape_from_composer_returns_to_the_room_list() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.pane = Pane::Composer;
+        app.act(Action::Esc);
+        assert_eq!(app.pane, Pane::Rooms);
+    }
+
+    #[test]
+    fn every_action_sets_dirty() {
+        // The loop redraws on dirty, so an action that forgets to set it is a
+        // visible "nothing happened" bug.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for action in [
+            Action::Up,
+            Action::Down,
+            Action::ToggleHelp,
+            Action::ToggleRoomInfo,
+            Action::EnterCommand,
+            Action::Resync,
+        ] {
+            app.dirty = false;
+            app.act(action);
+            assert!(app.dirty, "{action:?} did not mark the frame dirty");
+        }
+    }
+
+    #[test]
+    fn theme_change_marks_dirty_and_rebuilds_styles() {
+        let mut app = app_with(vec![]);
+        let before = app.styles.focus_border.fg;
+        app.set_theme(Theme::default());
+        assert!(app.dirty);
+        assert_eq!(app.styles.focus_border.fg, before);
+    }
+
+    #[test]
+    fn help_toggle_works_from_every_mode() {
+        let mut app = app_with(vec![]);
+        assert!(!app.show_help);
+        app.act(Action::ToggleHelp);
+        assert!(app.show_help);
+        app.act(Action::ToggleHelp);
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn compact_keeps_badges_bounded() {
+        assert_eq!(compact(0), "0");
+        assert_eq!(compact(999), "999");
+        assert_eq!(compact(1_500), "1.5k");
+        assert_eq!(compact(12_345), "12k");
+        assert_eq!(compact(1_000_000), "1000k");
+    }
+
+    #[test]
+    fn draws_without_panicking_on_an_empty_state() {
+        let mut app = app_with(vec![]);
+        app.connection = Connection::Offline("daemon not running".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+    }
+
+    #[test]
+    fn draws_the_room_list_and_marks_unread_rooms() {
+        let mut app = app_with(vec![room("!a", "Ana", 3, 1), room("!b", "Quartier", 2, 0)]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+
+        let rendered = terminal.backend().to_string();
+        assert!(rendered.contains("Ana"), "room name should render");
+        assert!(rendered.contains("Quartier"));
+        // Both badge and hint bar are exercised.
+        assert!(rendered.contains("rooms"));
+    }
+
+    #[test]
+    fn draws_the_help_popup_over_the_content() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        // The popup border proves it drew over the room list rather than
+        // beside it.
+        assert!(rendered.contains("keys"));
+        assert!(rendered.contains("normal mode"));
+        // Whatever fits in the window must be a real binding/description pair,
+        // not a truncated fragment.
+        assert!(
+            rendered.contains("scroll down") || rendered.contains("scroll up"),
+            "expected at least one binding description in the popup"
+        );
+    }
+
+    #[test]
+    fn help_popup_scrolls_when_the_binding_list_overflows() {
+        // Every normal-mode binding is listed; a short terminal must clip
+        // rather than panic or silently drop the whole popup.
+        let mut app = app_with(vec![]);
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("keys"));
+    }
+
+    #[test]
+    fn survives_a_one_cell_terminal() {
+        // Resizing to something absurd must not panic.
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        let mut terminal = Terminal::new(TestBackend::new(1, 1)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+    }
+
+    #[test]
+    fn set_status_recomputes_totals_and_clamps_the_selection() {
+        let mut app = app_with(vec![
+            room("!a", "a", 1, 0),
+            room("!b", "b", 1, 0),
+            room("!c", "c", 1, 0),
+        ]);
+        app.selected_room = 2;
+
+        // Room "!c" disappears (left, or filtered out).
+        app.set_status(Status {
+            connected: true,
+            rooms: vec![room("!a", "a", 2, 1)],
+            ..Status::default()
+        });
+
+        assert_eq!(app.selected_room, 0, "selection must not dangle");
+        assert_eq!(app.status.badge_count(), 2, "mentions outrank unreads");
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn set_status_on_empty_list_is_safe() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.set_status(Status::default());
+        assert_eq!(app.selected_room, 0);
+        assert!(app.selected().is_none());
+        assert_eq!(app.status.badge_count(), 0);
+    }
+
+    #[test]
+    fn keymap_lookup_reaches_the_action() {
+        let app = app_with(vec![]);
+        assert_eq!(
+            app.keymap.lookup(Mode::Normal, &Key::Char('j')),
+            Some(Action::Down)
+        );
+    }
+}

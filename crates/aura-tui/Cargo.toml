@@ -1,0 +1,35 @@
+[package]
+name = "aura-tui"
+description = "Terminal UI for Aura: vim-like modal Matrix client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+# `aura` itself is the CLI (login/logout/doctor); the TUI is a separate binary so
+# that `aura login` never has to start a terminal UI just to read a password.
+name = "aura-tui"
+path = "src/main.rs"
+
+[dependencies]
+aura-core = { workspace = true }
+aura-theme = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ratatui = "=0.30.2"
+crossterm = "=0.29.0"
+unicode-width = "0.2.2"
+unicode-segmentation = "1.13.3"
+toml = "1.1.6"
+
+[target.'cfg(unix)'.dependencies]
+# localtime_r, so message clocks are local rather than UTC.
+libc = "=0.2.189"
+
+[dev-dependencies]
+tempfile = "3.24.0"
