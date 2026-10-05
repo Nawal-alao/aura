@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "aura.matrix",
+  "name": "Aura",
+  "version": "0.1.0",
+  "author": "aura",
+  "license": "MIT",
+  "description": "Matrix badge and room list for the aura daemon.",
+  "icon": "chat",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Aura",
+    "description": "Unread Matrix badge with a room list. Clicks a room to focus it in aura-tui.",
+    "category": "Social",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "glyph": ""
+    },
+    "schema": [
+      {
+        "key": "glyph",
+        "type": "string",
+        "label": "Bar glyph",
+        "defaultValue": ""
+      }
+    ]
+  }
+}
