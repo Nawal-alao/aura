@@ -1,0 +1,17 @@
+//! Shared types for Aura.
+//!
+//! The daemon owns the Matrix session; the TUI and the Omarchy bar widget are
+//! clients. Everything they agree on lives here, kept free of both `matrix-sdk`
+//! and `ratatui` so that adding either never forces a rebuild of this crate.
+
+pub mod config;
+pub mod ipc;
+pub mod state;
+
+pub use config::{
+    Config, ConfigError, config_path, keymap_path, session_path, socket_path, state_dir,
+    status_path, store_path,
+};
+pub use state::{
+    Command, CountsByRoom, Event, FocusUpdate, RoomCounts, RoomKind, RoomSummary, Snapshot, Status,
+};

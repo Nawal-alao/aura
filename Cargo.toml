@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/aura-cli",
+    "crates/aura-core",
+    "crates/aura-theme",
+    "crates/aura-daemon",
+    "crates/aura-tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+aura-core = { path = "crates/aura-core" }
+aura-theme = { path = "crates/aura-theme" }
+
+anyhow = "=1.0.104"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+tokio = { version = "=1.53.2", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "signal"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# matrix-sdk and ratatui both pull deep dependency trees; keeping the debug
+# profile light keeps the edit/run loop usable while iterating on the UI.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
