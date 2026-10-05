@@ -671,7 +671,7 @@ mod tests {
     /// talks to a homeserver, and building one performs no network I/O.
     async fn offline_client() -> Client {
         Client::builder()
-            .server_name(&"matrix.org".to_owned().into())
+            .server_name_or_homeserver_url("matrix.org")
             .build()
             .await
             .expect("an unauthenticated client needs no session")
@@ -681,6 +681,21 @@ mod tests {
     ///
     /// A timeout rather than a bare `read_line`, so "nothing was sent" is an
     /// assertion the test can actually make.
+    /// Connects once the daemon has actually bound the socket.
+    ///
+    /// `tokio::spawn` returns before the task runs, so a plain `connect` races the
+    /// `bind` and fails with `ENOENT` on a fast machine. Retrying briefly is not
+    /// papering over a bug: the socket appearing is the daemon's readiness signal.
+    async fn connect_when_listening(path: &Path) -> UnixStream {
+        for _ in 0..200 {
+            match UnixStream::connect(path).await {
+                Ok(stream) => return stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        panic!("the daemon never bound {}", path.display());
+    }
+
     async fn read_event(
         reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
         timeout: Duration,
@@ -688,8 +703,17 @@ mod tests {
         let mut line = String::new();
         let read = tokio::time::timeout(timeout, reader.read_line(&mut line)).await;
         match read {
+            // Nothing arrived: EOF, or the deadline. A timeout is a legitimate
+            // answer here, the caller asserts on the difference.
             Ok(Ok(0)) | Err(_) => None,
-            Ok(Ok(_)) => serde_json::from_str(line.trim()).ok(),
+            // A real I/O failure on a live socket is not "nothing arrived". Folding
+            // it into `None` would let a broken connection pass for a silent daemon.
+            Ok(Err(error)) => panic!("reading the daemon failed: {error}"),
+            // `Err` from `from_str`: a line arrived but was not an `Event`, which is
+            // exactly the framing corruption the tests below exist to catch.
+            Ok(Ok(_)) => serde_json::from_str(line.trim()).unwrap_or_else(|error| {
+                panic!("the daemon sent a line that is not an Event: {error}")
+            }),
         }
     }
 
@@ -709,12 +733,12 @@ mod tests {
             path.clone(),
         ));
 
-        let attach = async {
-            UnixStream::connect(&path).await.expect("client connects")
-        };
-        let (asker, bystander) = tokio::join!(attach, attach);
-        let (asker_read, mut asker_write) = asker.expect("asker connects").into_split();
-        let (bystander_read, _bystander_write) = bystander.expect("bystander connects").into_split();
+        // A closure rather than a bare `async` block: the block would be a single
+        // value, and `tokio::join!` needs to call it twice.
+        let attach = || connect_when_listening(&path);
+        let (asker, bystander) = tokio::join!(attach(), attach());
+        let (asker_read, mut asker_write) = asker.into_split();
+        let (bystander_read, _bystander_write) = bystander.into_split();
         let mut asker_reader = BufReader::new(asker_read);
         let mut bystander_reader = BufReader::new(bystander_read);
 

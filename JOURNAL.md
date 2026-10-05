@@ -207,8 +207,8 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [ ] **installation réelle** dans `~/.config/omarchy/plugins/` (non écrite sans approbation)
 - [ ] **Phase 5** — Polish : fuzzy, markdown, threads, `/` autocomplete, images
 
-État vérifié : `cargo test --workspace` = **172 tests verts** (23 core, 44 daemon,
-37 theme, 67 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
+État vérifié : `cargo test --workspace` = **190 tests verts** (24 core, 47 daemon,
+37 theme, 81 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
 warning** ; `cargo fmt --all` appliqué. `node omarchy/aura.matrix/tests/model.test.mjs`
 = 10 verts. `qmllint` : 35 avertissements, tous de la même classe que ceux des
 plugins first-party (`Style.font.*` / `bar` en `QObject`).
@@ -389,10 +389,11 @@ types qui ont l'air identiques et ne s'unifient pas.
 
 ## 11. Tests
 
-`cargo test --workspace` → **134 verts** (20 core, 30 daemon, 37 theme, 46 TUI,
-1 watcher). `cargo clippy --workspace --all-targets` → aucun warning hors
-`dead_code` du code pas encore branché (`login`, `save_session`,
-`Options::socket`).
+Recompte vérifié le 2026-10-06 : `cargo test --workspace` → **190 verts** (24 core,
+47 daemon, 37 theme, 81 TUI, 1 watcher), `cargo clippy --workspace --all-targets`
+→ 0 warning.
+
+Les tests de `server.rs` ne compilaient pas du tout avant cette date — voir 12.
 
 Ce que les tests refusent de laisser passer, et qui serait invisible à l'œil :
 
@@ -401,3 +402,43 @@ Ce que les tests refusent de laisser passer, et qui serait invisible à l'œil :
 - un TUI lent qui perdrait les messages récents au lieu des vieux ;
 - un avertissement de déchiffrement qui afficherait `MissingMegolmSession { .. }` ;
 - un message vide qui deviendrait une ligne de timeline.
+
+## 12. Piège : `cargo test` ≠ « le code compile » (corrigé le 2026-10-06)
+
+Les tests de `aura-daemon` ne compilaient pas. Cinq erreurs, toutes dans le
+module `#[cfg(test)]` de `server.rs`, donc **`cargo build` les cachait
+parfaitement** et le binaire produit était sain. Aucun commit n'a jamais eu une
+suite verte.
+
+Quatre défauts, dont trois sont de la même famille — l'API a changé sous un test
+qui n'avait pas été recompilé :
+
+1. **`Client::builder().server_name(...)`** prend un `&ServerName`. En
+   ruma-common 0.20, `ServerName` est un `str` newtype : ni `Sized`, ni
+   `From<String>`, ni `From<&str>`. Le `.into()` du test ne pouvait rien produire.
+   Corrigé par `server_name_or_homeserver_url("matrix.org")`, qui prend un
+   `impl AsRef<str>` et accepte aussi une URL — c'est l'API que le daemon utilise
+   déjà. *À retenir :* `ruma` n'a pas de conversion `From<String>` implicite,
+   c'est une API `TryFrom<&str>` à la `strum`/`unsize`.
+2. **`match read` non exhaustif** sur `timeout(.., read_line(..))` : le cas
+   `Ok(Err(_))` (I/O cassé pendant l'attente) n'était pas traité. Corrigé par un
+   `panic!` explicite : un vrai échec I/O sur un socket vivant ne doit pas se
+   déguiser en « le daemon n'a rien envoyé », sinon le test d'absence de fuite
+   passe pour la mauvaise raison.
+3. **`.expect()` en double** : l'`async` block de connexion faisait déjà
+   `.expect("client connects")`, et le `join!` en refaisait un autre. Le second
+   ne compile pas car `asker` est déjà un `UnixStream`.
+4. **`tokio::spawn` ne garantit pas que la tâche a tourné.** Une fois compilé, le
+   test a échoué en `ENOENT` sur `connect` : le test battait le `bind` du daemon.
+   Corrigé par `connect_when_listening`, qui réessaie brièvement. Ce n'est pas un
+   pansement : l'apparition du socket *est* le signal de prêt du daemon.
+
+Corollaire général : **`cargo build` ne prouve rien sur les tests.** Un crate dont
+la lib compile peut avoir un `#[cfg(test)]` mort depuis des semaines. La commande
+unique à retenir est `cargo test --workspace`, jamais `cargo build`.
+
+Le test réparé est `a_snapshot_request_reaches_only_the_client_that_asked` : il
+vérifie qu'une requête de snapshot n'est pas diffusée à un second client attaché,
+avec un timeout de 400 ms comme assertion. C'est le test le plus intéressant du
+fichier, parce qu'un snapshot contient `active_room` — une fuite_sync
+mettrait deux TUIs monitors sur la même room.
