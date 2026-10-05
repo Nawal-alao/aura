@@ -1,0 +1,403 @@
+# Aura — journal de dev
+
+> Ce fichier est le point de reprise. Si le contexte est perdu, tout ce qu'il
+> faut pour continuer est ici : décisions, pièges vérifiés sur la machine, et
+> état d'avancement.
+
+---
+
+## 1. Objectif
+
+Client Matrix en Rust, UI moderne et vim-like, intégré à Omarchy :
+thème partagé, icône dans la bar avec compteur de non-lus, notifications.
+
+## 2. Décisions validées (2026-10-05)
+
+| Décision | Valeur |
+|---|---|
+| Périmètre du 1er milestone | Phases 0-4 d'un bloc (jusqu'à l'intégration Omarchy) |
+| Homeserver | `matrix.org` uniquement |
+| Comptes | Un seul compte par daemon |
+| Point de départ | Scaffold : workspace + module de thème + shell ratatui |
+
+## 3. Contraintes de la machine (vérifiées, ne pas redécouvrir)
+
+### Omarchy 4.0.4
+
+- **La bar est Quickshell/QML, PAS Waybar.** Aucun `waybar.json`, aucun
+  `index.js`, aucune unit systemd pour les widgets. → Le widget de bar est
+  **obligatoirement du QML**.
+  - *Nuance : `/usr/share/omarchy/version` contient `4.0.0.alpha` alors que
+    `omarchy version` affiche `4.0.4-1`. Le code QML inspecté est la référence.*
+- **Plugin bar** : `~/.config/omarchy/plugins/<id>/manifest.json`,
+  `"kinds": ["bar-widget"]`, `"entryPoints": { "barWidget": "Foo.qml" }`.
+  - `BarWidget` de base fournit `barSize`, `vertical`, `setting(name, default)`.
+    Un widget **doit** définir `implicitWidth`/`implicitHeight`.
+  - Icônes : `Text { text: "\ue900"; fontFamily: "omarchy" }` (glyphees Nerd Font).
+  - Clic : `WidgetButton { onPressed: function(b) }` (reçoit `Qt.MouseButton`),
+    `onWheelMoved: function(delta)`, `bar.run("cmd")` = fire-and-forget `bash -lc`.
+  - `bar` est une API **restreinte** (`PluginBarApi`) : lecture seule de
+    `foreground`/`background`/`barSize`, plus `run()`, `showTooltip()`.
+  - `barWidget.schema[]` n'est **que** de la métadonnée : aucun formulaire de
+    réglages n'est généré. Écrire les défauts en QML.
+  - Un plugin installé mais absent de `shell.json` **ne s'affiche jamais**.
+  - Erreurs silencieuses à éviter : `kinds` mal orthographié ; chemins
+    absolus ou `..` dans `entryPoints` (rejetés à la validation) ; `omarchy
+    plugin add` exige une **URL git**, pas un dossier local.
+  - État partagé entre widgets : kind `"service"` (un service QML chargé une fois).
+
+- **Thème** :
+  - Source canonique : `~/.local/state/omarchy/current/theme/colors.toml`
+    — format **TOML**, table plate `clé = "valeur"`. **Pas** du JSON.
+  - Thème actif (slug machine) : `~/.local/state/omarchy/current/theme.name`
+  - Nom lisible : `omarchy theme current`
+  - Résolveur officiel : `omarchy-theme-color --all` → `clé<TAB>valeur`,
+    sortie **résolue** (couvre `color0..15`, les alias, et les shades dérivées).
+    *Parsing trivial en Rust, et identique au shell.*
+  - Variables de template (si on enregistrait un `.tpl`) : `{{ foreground }}`,
+    `{{ accent }}`, `{{ color0 }}`… plus `_strip`, `_rgb`, et les fonctions
+    `mix`, `hypr_gradient`, `gradient_start`, `shell_gradient`.
+    Syntaxe `{{ x }}` — **pas** de `$foreground`.
+  - Les apps pointent vers le fichier généré via un `include`
+    (`~/.local/state/omarchy/current/theme/alacritty.toml`). C'est le motif
+    d'intégration canonique d'Omarchy.
+
+- **Détection de changement de thème : AUCUN signal disponible.**
+  - Pas de systemd `.path`, pas de D-Bus, pas d'inotify fourni par Omarchy.
+  - Le shell lui-même ne *watche* pas : `Color.qml` a `watchChanges: false`
+    et reçoit la palette **poussée** par IPC (`applyTheme` base64).
+  - `omarchy-theme-set` fait `rm -rf current/theme && mv next-theme current/theme`
+    → **tout inotify posé dans `current/theme/` est détruit**.
+  - **Stratégie retenue** : watcher le *répertoire stable* `current/`, filtrer
+    sur `theme.name` (fichier régulier écrit en `O_TRUNC`, inode stable), puis
+    relire `colors.toml`. Tolérer `ENOENT` (fenêtre entre le `rm` et le `mv`).
+  - Repli possible : hook `~/.config/omarchy/hooks/theme-set.d/aura.hook`
+    (poussé par `omarchy-theme-set` avec le slug).
+
+- **Notifications** :
+  - Le serveur est le shell Quickshell (pas mako — les versions récentes ont
+    abandonné mako pour Quickshell ; `makoctl` n'est donc pas fiable).
+  - Cible universelle : D-Bus `org.freedesktop.Notifications` → `notify-rust`
+    marche avec n'importe quel daemon.
+  - **Bonus important** : `/usr/bin/omarchy-notification-send` accepte
+    `-g/--glyph` (glyphe Nerd Font) et `--exec <prog> [args…]` (action au clic),
+    transmis via les hints D-Bus `omarchy-glyph` et `omarchy-exec-argv`.
+    → C'est ce qui permet « clic sur la notif = ouvrir la room dans le TUI ».
+  - Le script appelle `busctl --user call …Notify` directement, **pas**
+    `notify-send`, pour éviter la réinterprétation d'argv.
+  - `notify-rust` doit utiliser le feature **`z-with-tokio`**, pas le défaut
+    (`z` → zbus avec `async-io`), sinon on mélange deux runtimes avec tokio.
+
+- **Environnement** : `CaskaydiaMono Nerd Font` installé (Nerd Fonts OK),
+  Hyprland, `rustc 1.99.0` stable, 7 plugins déjà installés dans
+  `~/.config/omarchy/plugins/` (bon précédent pour le pattern `Process` +
+  `SplitParser` : voir `navjbottomer.sysmon/Panel.qml`).
+
+### Matrix / Rust (vérifié le 2026-10-05)
+
+- `matrix-sdk` **0.19.1** (publié 2026-09-18), `matrix-sdk-ui` 0.19.1,
+  `ruma` 0.17.0, `ruma-client-api` 0.25.0, `vodozemac` 0.11.1.
+- MSRV 1.96, edition 2024. `ratatui` **0.30.2**, `crossterm` **0.29**.
+- **`matrix-sdk-ui` est expérimental** → on construit la room list sur `EventCache`.
+
+**Pièges d'API — tout ce qui suit est *faux* dans les tutos anciens :**
+
+| Piège | API correcte |
+|---|---|
+| `Client::login(LoginInfo{..})` | supprimé en 0.9 → `client.matrix_auth().login_username(u, p)` |
+| `ClientBuilder::device_id()` | déplacé sur `LoginBuilder` |
+| `ClientBuilder::store_path()` | supprimé → `.sqlite_store(path, Option<&str>)` |
+| `client.sync().start()` / `SyncHandle` | supprimé en 0.11 → `client.sync(SyncSettings)` |
+| `sync_stream()` | c'est un `async fn` : `.await` puis `.next()` |
+| crate `olm` | remplacée par **`vodozemac`** (`OlmMachine` reste le nom public) |
+| `Room::unread_notifications()` | supprimé en 0.17 → `client.event_cache()` |
+| `matrix-sdk-ui-room-list*` | consolidés dans `matrix-sdk-ui` (`RoomListService`) |
+| re-export `OlmMachine` depuis `matrix_sdk_crypto` | supprimé en 0.13 → `client.encryption()` |
+| feature `qrcode` | **pas** par défaut (docs.rs se trompe : c'est le feature `docsrs`) |
+| `Room::send` | réel : `room.send(RoomMessageEventContent::text_plain(…))` |
+
+**Points API confirmés pour la suite :**
+- Login persistant : `.request_refresh_token()` — **off par défaut**, à activer
+  sinon pas de re-login autonome après expiration du token.
+- `sync()` ne retourne jamais : `tokio::select!` avec `ctrl_c()`.
+  Alternative : `sync_with_callback(settings, ..)` → `LoopCtrl`, ideal pour un TUI.
+- `SyncSettings::token(impl Into<SyncToken>)` existe toujours.
+- `Encryption` : `wait_for_e2ee_initialization_tasks()` **obligatoire** avant tout
+  appel crypto (sinon no-op silencieux). `cross_signing_status()`,
+  `bootstrap_cross_signing(Option<AuthData>)` (gère l'UIAA en boucle).
+  Les clés device sont uploadées **automatiquement** par le SDK — ne pas écrire
+  de chemin d'upload manuel.
+- **Cross-signing n'est PAS turnkey** : c'est le plus gros morceau du projet.
+- Pas d'API publique d'**évaluation** des push rules (seulement de gestion :
+  `set_room_notification_mode`, `add_keyword`, …). Il faut écrire son évaluateur
+  au-dessus de `ruma_common::push::Ruleset` si on veut respecter le mute.
+- Pas de client push-gateway dans le SDK → **inutile ici** : on est toujours
+  connectés, on notifie depuis la boucle de sync.
+- Pas de backend ratatui GPU maintenu (`ratatui-gpu`, `tui-wgpu`… n'existent pas).
+  ratatui + crossterm est le bon choix.
+
+---
+
+## 4. Architecture
+
+Raison du daemon : le store sqlite + l'Olm machine de `matrix-sdk` ne peuvent pas
+avoir deux propriétaires. Un seul processus les possède, et il survit à la
+fermeture du TUI — ce qui est exactement ce qu'exigent la bar et les notifs.
+
+```
+aura-daemon (Rust, headless — systemd --user)
+├── Client matrix-sdk + sqlite store + vodozemac   ← propriétaire unique
+├── sync() continu → compteurs non-lus par room
+├── écrit ~/.local/state/aura/state.json (écriture in-place)
+├── notifs via D-Bus + hints omarchy-glyph / omarchy-exec-argv
+└── Unix socket $XDG_RUNTIME_DIR/aura.sock (JSON, newline-delimited)
+
+aura (TUI — ratatui 0.30 + crossterm 0.29)
+└── client IPC du daemon, ou `aura --standalone` en dev
+
+~/.config/omarchy/plugins/aura.matrix/  (QML)
+├── BarWidget.qml : icône + pilule de compteurs
+└── Process + SplitParser → `aura status --stream` (JSON lignes)
+```
+
+Le TUI et la bar sont deux **clients** du même daemon.
+Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
+
+## 5. Décisions de conception
+
+- **UX vim hybride** : composer toujours visible, modes partout ailleurs.
+- **Keymap dans un fichier TOML**, override modal / insert / visual.
+- **Rendu seulement sur événement** (pas de boucle 60 fps).
+- `aura-theme` reste **sans ratatui** : le convertisseur vit dans `aura-tui`,
+  ce qui garde le résolveur de palette testable hors terminal.
+
+---
+
+## 6. Roadmap
+
+- [x] **Phase 0** — workspace cargo, module de thème, shell ratatui, config
+  - [x] workspace 4 crates
+  - [x] `color.rs` : parseur + mixage aligné sur `omarchy-theme-set-templates`
+  - [x] `palette.rs` : parseur colors.toml + cascade de résolution
+  - [x] `theme.rs` : struct sémantique
+  - [x] `watcher.rs` : inotify sur `current/theme.name` + repli polling
+  - [x] tests unitaires du résolveur (37)
+  - [x] `aura-core` : état + protocole IPC + config (20 tests)
+  - [x] `aura-tui` : shell thémé + keymap modal (46 tests)
+  - [x] `aura-daemon` : stub + matrix-sdk 0.19 compile (2 tests)
+  - [x] `keymap.toml` réellement chargé au démarrage
+  - [x] prompt composer / `:` / `/` rendu avec curseur réel
+- [x] **Phase 1** — daemon + login + sync + room list + timeline + mark-read
+  - [x] `aura login/logout/doctor/status` dans `aura-cli` ; le TUI renommé `aura-tui`
+  - [x] serveur Unix : snapshot à l'attachement, focus, open/mark-read/leave/resync/relogin
+  - [x] publication de `status.json` déclenchée par les compteurs **et** par les changements d'état
+  - [x] statut `connected: false` publié à l'arrêt du sync (une session morte ne doit pas laisser un badge vert)
+  - [x] `Event::OpenRoom` : un clic dans la bar ramène le TUI sur la bonne room
+  - [x] timeline réelle dans le TUI (`Message`, historique 500, scrollback, placeholder de déchiffrement)
+  - [ ] **envoi de messages** : le composer est encore local, aucun `Command::Send`
+  - [ ] **backfill** : pas d'historique chargé à l'attachement tardif, seulement le preview
+  - [ ] **réactions** : reconnues puis ignorées ; `Activity` reste en mémoire
+- [ ] **Phase 2** — UX vim : keymap modal, motions, composer unicode, edit/reply/react/redact
+- [ ] **Phase 3** — E2EE : chiffrement, cross-signing, déchiffrement, flow SasV1
+- [x] **Phase 4** — Omarchy : plugin QML de bar
+  - [x] `omarchy/aura.matrix/` : `BarWidget.qml`, `Panel.qml`, `RoomRow.qml`, `Model.js`, `manifest.json`
+  - [x] badge (mentions > unreads), socket `Command::Open`, retry quand le daemon est absent
+  - [x] `node tests/model.test.mjs` (10 tests) : parsing de `status.json`, fichier tronqué, champs absents
+  - [ ] **notifs D-Bus** + hook `theme-set`
+  - [ ] **installation réelle** dans `~/.config/omarchy/plugins/` (non écrite sans approbation)
+- [ ] **Phase 5** — Polish : fuzzy, markdown, threads, `/` autocomplete, images
+
+État vérifié : `cargo test --workspace` = **172 tests verts** (23 core, 44 daemon,
+37 theme, 67 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
+warning** ; `cargo fmt --all` appliqué. `node omarchy/aura.matrix/tests/model.test.mjs`
+= 10 verts. `qmllint` : 35 avertissements, tous de la même classe que ceux des
+plugins first-party (`Style.font.*` / `bar` en `QObject`).
+
+Bloquant restant : aucun trafic Matrix réel. `aura doctor` confirme qu'aucune
+`session.json` n'existe sur cette machine, donc le login, le sync et le
+déchiffrement n'ont été validés que par tests.
+
+### 6.1 Prochaine étape : Phase 1
+
+Le squelette est en place mais **aucun trafic Matrix réel** : le daemon construit
+le client et publie un `status.json` vide, le TUI affiche `offline: daemon not
+running`. Ordre d'attaque :
+
+1. Login persistant : `.request_refresh_token()`, login au premier lancement,
+   store sqlite existant ensuite.
+2. `client.sync(SyncSettings::default())` dans une tâche de fond, avec
+   `sync_with_callback` si on veut piloter depuis la boucle TUI.
+3. Unix socket `$XDG_RUNTIME_DIR/aura.sock` (JSON délimité par `\n`, déjà codé
+   dans `aura-core/src/ipc.rs`) + client dans le TUI.
+4. Room list depuis `client.event_cache()`, publication de `Status` (les
+   compteurs existent déjà côté core), `recompute_totals` est déjà câblé.
+5. `Effect::OpenRoom` / `Effect::MarkRead` sont déjà émis par le TUI : il n'y a
+   plus qu'à les router vers le daemon.
+
+### 6.2 Bugs trouvés et corrigés en Phase 0 (à ne pas rejouer)
+
+Conséquence du fait que `Keymap` était un simple `HashMap` : **le tableau de
+bindings pouvait être cohérent et mort**. Trois défauts de cette classe ont passé
+la compilation et étaient invisibles sans lancer le binaire.
+
+1. **Bindings inatteignables.** Les défauts écrivaient `Key::Named("ctrl-d")`,
+   `Key::Named("ctrl-u")`, `Key::Named("ctrl-r")`, `Key::Named("ctrl-w")` et
+   `Key::Named("slash")`, alors que `translate()` ne produit que
+   `Key::Modified{modifier:"ctrl",…}` et `Key::Char('/')`. Ces touches
+   n'existaient qu'à l'écran dans le popup d'aide.
+   *Garde-fou :* `every_default_binding_is_reachable_from_a_real_key_event`
+   rejoue chaque binding à travers un vrai `KeyEvent` crossterm.
+2. **Aucune touche de sortie.** `q` n'était lié nulle part : le TUI ne pouvait
+   être quitté qu'avec Ctrl-c.
+3. **`i` n'entrait pas en Insert.** `Action::Insert` réaffectait `mode = Normal`,
+   donc taper dans le composer déclenchait les bindings de navigation au lieu
+   d'insérer du texte. `pane`, `mode` et la cible du curseur étaient désaccordés
+   (le composer n'était même pas rendu).
+
+Autres corrigés au passage : `PageUp` incrémentait le scrollback au lieu de le
+décrémenter, `g` et `G` faisaient la même chose, `Esc` ne fermait pas la
+recherche `/`, Backspace ne supprimait rien, le `keymap.toml` n'était jamais lu,
+la ligne `:` s'affichait deux fois, `XDG_STATE_HOME` cassait la détection de
+thème (voir 6.3).
+
+### 6.3 Piège vérifié : `XDG_STATE_HOME` cassait le thème
+
+`resolve_state_dir` faisait
+`dirs_state_dir().join(".local/state/omarchy/current")` alors que
+`XDG_STATE_HOME` **est déjà** le répertoire d'état. Résultat sur cette machine :
+
+```
+/home/nawalalao/.local/state/.local/state/omarchy/current   ← inexistant
+```
+
+Le daemon journalisait `no active Omarchy theme found` alors que le thème
+`hackerman` était perfectly installed. Le bug n'apparaissait qu'avec
+`XDG_STATE_HOME` défini — donc pas du tout dans les tests. Corrigé et couvert par
+`xdg_state_home_and_home_resolve_to_the_same_directory`, qui compare les deux
+branches sans toucher à l'environnement.
+
+### 6.4 Vérification manuelle du TUI
+
+`script -qec` ne suffit pas : sans tty, la taille est 0×0 et le test ne prouve
+rien. Utiliser un vrai pty :
+
+```bash
+cargo build -p aura-tui
+python3 - <<'PY'
+import fcntl, os, pty, select, struct, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm-256color"
+    os.execv("./target/debug/aura", ["aura"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+time.sleep(1.5)
+os.write(fd, b"i")            # entrer dans le composer
+for c in b"bonjour": os.write(fd, bytes([c])); time.sleep(0.05)
+os.write(fd, b"\x1b?q")       # fermer, aide, quitter
+print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+```
+
+Un code de sortie 0 après `q` est la preuve que la touche de sortie existe
+vraiment — c'est le test qui a débusqué le bug 2 ci-dessus.
+
+## 7. Risques / limites connues
+
+1. **Churn API matrix-sdk** → résolu. Toutes les dépendances sont épinglées avec
+   `=` sur la version réellement résolue et testée (`matrix-sdk =0.19.1`,
+   `tokio =1.53.2`, `anyhow =1.0.104`, `serde =1.0.229`, `serde_json =1.0.151`,
+   `ratatui =0.30.2`, `crossterm =0.29.0`, `notify =8.2.0`). Épingler sur le
+   minimum écrit à la main est un piège : `tokio = "=1.48"` est insatisfiable,
+   matrix-sdk exige `^1.53.1`. Toujours lire `Cargo.lock` avant d'épingler.
+2. **Cross-signing** : l'orchestration est à écrire, le SDK ne fait rien tout seul.
+3. **IME dans un TUI** : pas d'UI de candidats (chinois/japonais). Saisie Latin,
+   français et kana direct OK ; les langues CJK seront limitées.
+   Nécessite `unicode-width` + `unicode-segmentation` (largeurs CJK, emoji).
+4. `aura-theme` doit surveiller `current/theme.name` et **jamais**
+   `current/theme/colors.toml` (répertoire détruit à chaque changement).
+5. Le `shell.json` d'Omarchy **ne fusionne pas** : il est canonique s'il existe,
+   et `/usr/share/omarchy/config/omarchy/shell.json` n'est qu'un défaut.
+   Ne pas le supprimer accidentellement.
+# Phase 1 — session, sync et publication de status
+
+## 8. Ce qui est en place
+
+- `aura_core::session_path()` + `StatePaths.session` : `session.json` en `0600`,
+  écrit par `aura login`, jamais par le daemon.
+- `session::{load_session, save_session, forget_session, restore, login}`.
+  `login` demande le refresh token (`request_refresh_token`), sinon le SDK le
+  jette et la session devient inexpirable.
+- `messages.rs` : un événement de timeline → texte affichable.
+- `rooms.rs` : `collect_facts` lit le SDK, `summarise` applique les règles de tri
+  et de plafonnement, `build_status` produit le `Status` publié.
+- `sync.rs` : boucle `/sync` + publication conditionnelle du `status.json`.
+- `main.rs` démarre la boucle ; sans session il échoue avec un message actionnable
+  au lieu de demander un mot de passe.
+
+## 9. Trois fautes d'API matrix-sdk qui ont coûté du temps
+
+Toutes trouvées en lisant le source de `matrix-sdk` / `ruma`, pas la documentation.
+
+1. **`SyncResponse.rooms.joined[*].timeline.events` est déjà `Vec<TimelineEvent>`
+   déchiffré**, pas des événements bruts. Supposer le contraire fait passer par
+   l'event cache, qui demande un `subscribe()` et des verrous — inutile ici.
+   Le preview de la room list vient de `Room::latest_event()`, qui renvoie un
+   `LatestEventValue::Remote(TimelineEvent)`.
+
+2. **`AnySyncMessageLikeEvent::RoomMessage` contient un `SyncMessageLikeEvent<C>`**,
+   c'est-à-dire un enum à deux variantes (`Original` / `Redacted`). `sender`,
+   `event_id` et `origin_server_ts` sont des **champs** de
+   `OriginalSyncMessageLikeEvent`, pas des méthodes, et `content.relates_to` est
+   inaccessible tant qu'on n'a pas déballé le wrapper.
+
+3. **Une réaction n'est pas une relation de message.** `Relation` n'a que
+   `Reply`, `Replacement` et `Thread` ; `m.reaction` est son propre type
+   d'événement (`AnySyncMessageLikeEvent::Reaction`). Écrire
+   `Relation::Annotation` ne compile pas.
+
+Corollaire : `ruma` est atteint par le re-export de `matrix_sdk::ruma`, jamais
+en dépendance directe. Une seconde copie de ruma dans le graphe produit des
+types qui ont l'air identiques et ne s'unifient pas.
+
+## 10. Décisions de conception
+
+- **Le mute bat la mention.** Le tri commence par la dépriorisation, avant les
+  mentions. Une room mutée qui vous mentionne resterait sinon épinglée en haut de
+  la liste, exactement ce que le mute sert à éviter. La room reste visible et
+  garde ses compteurs : couler n'est pas cacher.
+- **Les rooms mutées gardent leurs compteurs.** `muting_beats_a_mention` vérifie
+  les deux propriétés, sinon le test ne prouve rien.
+- **Publication déclenchée, pas périodique.** La boucle `/sync` ne fait que
+  `mark_dirty()` ; une tâche séparée reconstruit. Reconstruire exige de lire
+  membres et heroes par room : à chaque réponse de sync, un compte passif
+  deviendrait du trafic base permanent. `Notify` garde un permis, donc un
+  changement arrivé pendant la reconstruction n'est pas perdu.
+- **Pas d'écriture si rien ne change.** `status == previous` court-circuite :
+  le widget QML surveille le fichier et une écriture inutile relance un rendu.
+- **`MutexGuard` jamais tenu à travers un `await`.** Ce n'est pas `Send`. L'activity
+  est clonée avant la boucle de lecture des rooms.
+- **Poisoning récupéré, pas propagé.** Un `Mutex` standard ne protège que des
+  timestamps en cache : une panique dans une tâche sans rapport ne doit pas
+  arrêter le sync.
+- **Le buffer d'événements est borné, et perd le vieux.** Un TUI coincé ne peut
+  pas faire grossir le daemon sans limite. Perdre les messages récents serait
+  pire : une room active cesserait silencieusement de se mettre à jour.
+- **Les événements indéchiffrables ont une ligne.** « ⚠ cannot decrypt: room key
+  not received yet » honnête vaut mieux qu'une room qui a l'air vide.
+  `UnableToDecryptReason` dérive `Debug` mais pas `Display`, donc le mapper
+  traduit les cas actionnables et ne laisse fuir aucun nom de variante.
+
+## 11. Tests
+
+`cargo test --workspace` → **134 verts** (20 core, 30 daemon, 37 theme, 46 TUI,
+1 watcher). `cargo clippy --workspace --all-targets` → aucun warning hors
+`dead_code` du code pas encore branché (`login`, `save_session`,
+`Options::socket`).
+
+Ce que les tests refusent de laisser passer, et qui serait invisible à l'œil :
+
+- une room mutée qui remonte grâce à une mention ;
+- un `origin_server_ts` aberrant qui ferait passer une room en tête de liste ;
+- un TUI lent qui perdrait les messages récents au lieu des vieux ;
+- un avertissement de déchiffrement qui afficherait `MissingMegolmSession { .. }` ;
+- un message vide qui deviendrait une ligne de timeline.
