@@ -212,7 +212,14 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
     ligne ; `render_event` renvoie `Rendered::{Row,Edit,Reaction}` en une seule
     passe, `Event::Edit` réécrit le corps de la ligne cible, file d'attente bornée
     pour un edit arrivé avant son message
-- [ ] **Phase 2** — UX vim : keymap modal, motions, composer unicode, edit/reply/react/redact
+- [x] **Phase 2** — UX vim : keymap modal, motions, composer unicode, edit/reply/react/redact
+  - [x] **motions** : `gg`/`G` et PageUp/PageDown déplacent le curseur, la vue le révèle
+  - [x] **edit/reply/delete sur le curseur** : `e` édite, `R` répond, `d` supprime (rouge) ; `r` réagit
+  - [x] **aide groupée par catégories** (Navigation / Messages / Composer / Recherche / Divers)
+  - [x] **`aura` sans argument** ouvre le TUI (login d'abord si aucune session)
+  - [x] **en-tête `@user:server`** + état de connexion explicite (connexion / synchro / live / erreur)
+  - [x] **fond opaque** garanti même en thème personnalisé (test de non-régression)
+  - [x] Phase 2 validée en réel sur matrix.org (voir 14)
 - [ ] **Phase 3** — E2EE : chiffrement, cross-signing, déchiffrement, flow SasV1
 - [x] **Phase 4** — Omarchy : plugin QML de bar
   - [x] `omarchy/aura.matrix/` : `BarWidget.qml`, `Panel.qml`, `RoomRow.qml`, `Model.js`, `manifest.json`
@@ -222,32 +229,34 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [ ] **installation réelle** dans `~/.config/omarchy/plugins/` (non écrite sans approbation)
 - [ ] **Phase 5** — Polish : fuzzy, markdown, threads, `/` autocomplete, images
 
-État vérifié : `cargo test --workspace` = **243 tests verts** (24 core, 64 daemon,
-37 theme, 117 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
+État vérifié : `cargo test --workspace` = **260 tests verts** (24 core, 65 daemon,
+37 theme, 133 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
 warning** ; `cargo fmt --all` appliqué. `node omarchy/aura.matrix/tests/model.test.mjs`
 = 10 verts. `qmllint` : 35 avertissements, tous de la même classe que ceux des
 plugins first-party (`Style.font.*` / `bar` en `QObject`).
 
-Bloquant restant : aucun trafic Matrix réel. `aura doctor` confirme qu'aucune
-`session.json` n'existe sur cette machine, donc le login, le sync et le
-déchiffrement n'ont été validés que par tests.
+Le vrai trafic Matrix est désormais validé (voir 6.1 et 14) : session restaurée,
+sync jusqu'à l'état `live`, room list, ouverture d'une room, backfill sur
+PageUp. Restent à valider en réel : l'envoi d'un message / d'une réaction, les
+edits/replies, et l'E2EE (Phase 3).
 
 ### 6.1 Prochaine étape
 
-Phase 1 est livrée côté code, la réaction se déclenche depuis le TUI, et le
-login a été validé en réel sur matrix.org. Ce qui reste :
+Phase 2 est livrée et validée en réel. Ce qui reste :
 
-1. **Validation Matrix réelle plus large.** Session restaurée et sync
-   fonctionnels, mais pas encore : backfill, E2EE, envoi réel d'un message /
-   d'une réaction, et le comportement sur un réveil réseau. `aura doctor`
-   reste l'outil de contrôle.
-2. **Étendre le curseur en motions.** `j`/`k` existent mais pas encore gg/G,
-   PageUp/PageDown ne font que scroller (décision prise : le curseur est un
-   marqueur, il ne traîne pas la vue). Le même curseur doit ensuite porter
-   edit, reply et delete. `Action::ToggleReaction` reste un alias inexploité.
+1. **Valider en réel ce qui n'a été vu qu'en lecture.** Le sync, la room list,
+   l'ouverture d'une room et le backfill sont confirmés contre matrix.org
+   (`@nawalalao:matrix.org`). Pas encore exercés en vrai : envoi d'un message,
+   réaction, edit, reply, delete, et le comportement sur un réveil réseau.
+   `aura doctor` / `aura status` restent les outils de contrôle.
+2. **Phase 3 — E2EE.** Chiffrement, cross-signing, déchiffrement réel, flow
+   SasV1. C'est le gros morceau restant avant que le client serve à autre chose
+   que les rooms publiques.
+3. **Phase 4, reste** : notifications D-Bus + hook `theme-set`, et l'installation
+   réelle du plugin dans `~/.config/omarchy/plugins/` (à ne pas écrire sans
+   approbation).
 
-Phase 2 (UX vim : motions, composer unicode, edit/reply/redact sur la
-sélection) reste entière.
+Phase 5 (fuzzy, markdown, threads, `/` autocomplete, images) reste entière.
 
 ### 6.2 Bugs trouvés et corrigés en Phase 0 (à ne pas rejouer)
 
@@ -494,3 +503,60 @@ le réseau ; la logique du drapeau est couverte par `absorb`/`publish_once`.
 Instalé pour de vrai dans `~/.local/bin` (binaires debug, `strip` → 38 + 53 +
 3 Mo) : `aura`, `aura-daemon`, `aura-tui`. `aura login` marche donc de partout,
 mais phase d'installation Omarchy (Phase 4) reste à faire par ailleurs.
+
+## 14. Piège : `aura-tui` nu n'ouvrait aucun socket (corrigé le 2026-10-06)
+
+Premier test live de la Phase 2 : daemon lancé, `aura doctor` vert, `phase:
+live`, 11 rooms dans `status.json` — et pourtant le TUI affichait
+`connecting…`, « no rooms », et l'identité par défaut `aura` au lieu de
+`@nawalalao:matrix.org`.
+
+Le TUI paraissait bien connecté (`ss -x` montrait une socket `ESTAB` vers
+`aura.sock`). En fait non : ce `ESTAB` était un processus `aura-tui` resté d'une
+session précédente mal tuée, pas le binaire courant. Le binaire fraîchement
+construit, lui, ne se connectait pas du tout.
+
+**Cause.** `Options` dérivait `Default`, donc `follow` valait `false` par
+défaut ; seul `--no-follow` le touchait, et rien ne le passait jamais à `true`.
+Or `run` choisit le client ainsi :
+
+```rust
+let (client, incoming) = if options.follow { Client::connect(socket) } else { Client::detached() };
+```
+
+Comme aucun argument ne met `follow` à `true`, le compilateur **prouve la branche
+`Client::connect` morte et la supprime** (DCE), avec `pump`, `serve`,
+`deliver` et tous leurs littéraux. Un `aura-tui` nu utilise donc toujours
+`Client::detached()` : pas de socket, aucun snapshot, l'en-tête figé sur
+« connecting… ». `--preview` n'aidait pas non plus : il ne touchait pas
+`follow`, donc il ne pouvait pas non plus « prendre le relais » comme
+l'annonce l'usage.
+
+**Le diagnostic a été trompeur** parce que le binaire *demande* à compiler :
+`cargo build` réussit, les tests passent (`detached()`/`recording()` couvrent
+toute la logique), et le code de connexion a bel et bien existé dans les
+commits. La preuve qu'il était supprimé :
+
+```
+$ nm -C target/debug/aura-tui | grep -c 'client::serve'   # 0
+$ grep -a -o 'daemon closed the socket' target/debug/aura-tui   # rien
+```
+
+alors que `grep` sur `ui.rs` (`connecting…`) trouvait bien son littéral. Un
+binaire sans le littéral `daemon closed the socket` ne contient pas `serve` :
+le linker l'a retiré comme du code mort.
+
+**Correction** : `impl Default for Options` explicite, `follow: true`. Un
+`aura-tui` nu est un client ; seul `--no-follow` demande le fixture intouchable.
+Test de régression `a_plain_launch_follows_the_daemon`.
+
+**Leçon à retenir** : quand un comportement runtime « impossible » survit à
+`cargo build` et aux tests, chercher du **code mort éliminé par le compilateur**
+(un drapeau toujours faux, un `cfg` jamais actif). Le symptôme est un littéral
+ou un symbole absent du binaire (`nm`, `grep -a`), pas une erreur de build.
+
+**Vérifié en réel après correction** (daemon + TUI, matrix.org) : l'en-tête
+affiche `@nawalalao:matrix.org` + nom de room + `connected`, les 11 rooms se
+chargent, `Tab` change de room, `Enter` ouvre `#test:matrix.org`, PageUp
+remonte l'historique, l'aide groupée s'affiche. Le cycle de phase du daemon
+est confirmé : `syncing` (~70 s) → `live`, `connected` qui suit.
