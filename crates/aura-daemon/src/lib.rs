@@ -7,6 +7,11 @@
 //! processes opening the same sqlite store is exactly what `matrix-sdk` cannot
 //! tolerate.
 
+// The per-command async handlers nest several SDK futures (send, edit, reply,
+// backfill) inside one per-connection future, and rustc's layout query overflows
+// the default depth limit on that stack.
+#![recursion_limit = "256"]
+
 pub mod messages;
 pub mod rooms;
 pub mod server;

@@ -7,7 +7,7 @@
 //! session, and it has to outlive the TUI: the bar badge and desktop toasts must
 //! keep working when no terminal is open.
 
-use aura_core::{Config, Status};
+use aura_core::{Config, Phase, Status};
 use aura_theme::{Paths, load_detailed};
 use matrix_sdk::Client;
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -206,6 +206,8 @@ pub fn publish_disconnected(options: &Options, reason: &str) {
         totals: previous.totals,
         rooms: previous.rooms,
         warnings: vec![reason.to_string()],
+        user_id: previous.user_id.clone(),
+        phase: Phase::Error,
     };
 
     if let Err(error) = write_status(&options.state.status, &status) {
@@ -229,9 +231,20 @@ pub fn publish_initial(options: &Options) -> anyhow::Result<Status> {
         None => tracing::warn!("no active Omarchy theme found, using the built-in palette"),
     }
 
+    // The account is known before the first sync lands: a session is a promise
+    // of *which* account the daemon is about to restore, so the header never
+    // has to wait for the network to show who is logged in. A session that does
+    // not parse is skipped; the daemon reports it a moment later anyway.
+    let user_id = load_session(&options.state.session)
+        .ok()
+        .flatten()
+        .map(|session| session.meta.user_id.to_string())
+        .unwrap_or_default();
+
     let status = Status {
         connected: false,
         revision: 1,
+        user_id,
         ..Status::default()
     };
 
@@ -302,6 +315,7 @@ mod tests {
             last_sync: 1_700_000_000,
             client_attached: true,
             rooms: vec![room()],
+            user_id: "@me:example.org".into(),
             ..Status::default()
         };
         healthy.recompute_totals();
@@ -316,6 +330,10 @@ mod tests {
         assert!(
             parsed.revision > healthy.revision,
             "the revision has to move so a reader can tell the files apart"
+        );
+        assert_eq!(
+            parsed.user_id, healthy.user_id,
+            "dropping the connection must not drop the account identity"
         );
         assert!(!parsed.client_attached, "a dead daemon has no TUI attached");
         assert_eq!(

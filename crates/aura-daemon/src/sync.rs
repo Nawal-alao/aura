@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::messages;
 use crate::rooms::{self, Activity};
 use crate::session::write_status;
-use aura_core::{Event, Status};
+use aura_core::{Event, Phase, Status};
 use matrix_sdk::Client;
 use matrix_sdk::LoopCtrl;
 use matrix_sdk::config::SyncSettings;
@@ -103,6 +103,28 @@ impl Shared {
             .store(connected, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Overrides the phase the next publication will carry.
+    ///
+    /// The phase lives in the last published [`Status`] (one mutex, shared with
+    /// the publisher); writing it here and marking the status dirty lets the
+    /// loop set "syncing"/"live"/"error" without a second piece of state to
+    /// drift apart from what `status.json` actually says.
+    fn set_phase(&self, phase: Phase) {
+        self.published().phase = phase;
+    }
+
+    /// Marks the last sync as failed and records why, for the header and for
+    /// `aura status`.
+    fn record_error(&self, reason: String) {
+        let mut status = self.published();
+        status.phase = Phase::Error;
+        status.warnings = vec![reason];
+    }
+
+    fn phase(&self) -> Phase {
+        self.published().phase
+    }
+
     fn published(&self) -> MutexGuard<'_, Status> {
         self.published
             .lock()
@@ -175,26 +197,40 @@ pub async fn run(
         .ignore_timeout_on_first_sync(true);
     let reconnect = SyncSettings::new().ignore_timeout_on_first_sync(true);
 
+    // The session is restored by this point, so the honest phase is "syncing",
+    // not the "connecting" the daemon started with: someone attaching now has to
+    // know the earlier publishes were just the daemon warming up.
+    shared.set_phase(Phase::Syncing);
+    shared.mark_dirty();
+
     let mut delay = BACKOFF_INITIAL;
     let mut settings = first;
     loop {
         let result = client.sync_with_callback(settings.clone(), &callback).await;
-        match &result {
+        let failure = match &result {
             Ok(()) => {
                 // A `LoopCtrl::Break` despite a callback that always says
                 // Continue; treat a clean stop the same as a failed one and
                 // keep talking to the homeserver.
                 tracing::warn!("sync loop stopped without an error, reconnecting");
+                Some("sync loop stopped".to_string())
             }
             Err(error) => {
                 tracing::warn!(%error, "sync stopped, reconnecting");
+                // A homeserver rejection names the outage, so the header and
+                // `aura status` can say why instead of just "offline".
+                Some(format!("{error:#}"))
             }
-        }
+        };
 
         // Never leave `connected: true` in the file while nothing is flowing:
-        // the retry backoff is an outage, not a live connection.
-        if shared.is_connected() {
+        // the retry backoff is an outage, not a live connection. The first
+        // failure flips the phase too; later ones keep the same message so an
+        // outage is one status rewrite, not one per backoff tick.
+        let reason = failure.expect("a sync result is always a failure here");
+        if shared.is_connected() || shared.phase() != Phase::Error {
             shared.set_connected(false);
+            shared.record_error(reason);
             shared.mark_dirty();
         }
 
@@ -275,11 +311,13 @@ fn absorb(
         .collect();
     shared.forget_missing(&live);
 
-    // A response is proof of connection: flip the flag and wake the publisher
-    // so a successful reconnect republishes a live status. The `!is_connected`
-    // half also covers an empty account that never changes anything else.
+    // A response is proof of connection: flip the flag, mark the phase live and
+    // wake the publisher so a successful reconnect republishes a live status.
+    // The `!is_connected` half also covers an empty account that never changes
+    // anything else.
     if changed || !shared.is_connected() {
         shared.set_connected(true);
+        shared.set_phase(Phase::Live);
         shared.mark_dirty();
     }
 }
@@ -362,6 +400,16 @@ pub async fn publish_once(client: &Client, path: &Path, shared: &Shared) -> anyh
 
     let mut previous = shared.published();
     let status = rooms::build_status(facts, &previous, now_seconds(), shared.is_connected());
+    // The session that actually restored is the source of truth for the
+    // account: after a re-login to a different homeserver the status built from
+    // `previous` would keep advertising the old ID forever.
+    let status = match client.user_id() {
+        Some(user_id) => Status {
+            user_id: user_id.to_string(),
+            ..status
+        },
+        None => status,
+    };
 
     // An unchanged account must not rewrite the file: the QML widget watches it,
     // and a needless write restarts a render for no reason.
@@ -383,7 +431,7 @@ fn now_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVENT_BUFFER, Shared, newest_timestamp, now_seconds, state_changed};
+    use super::{EVENT_BUFFER, Phase, Shared, newest_timestamp, now_seconds, state_changed};
     use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
     use matrix_sdk::ruma::UInt;
     use matrix_sdk::ruma::serde::Raw;
@@ -391,6 +439,24 @@ mod tests {
 
     fn stamp(millis: u64) -> MilliSecondsSinceUnixEpoch {
         MilliSecondsSinceUnixEpoch(UInt::try_from(millis).expect("fits"))
+    }
+
+    #[test]
+    fn the_phase_helpers_are_the_single_source_the_publisher_reads() {
+        let shared = Shared::default();
+        assert_eq!(shared.published_status().phase, Phase::Connecting);
+
+        shared.set_phase(Phase::Syncing);
+        assert_eq!(shared.published_status().phase, Phase::Syncing);
+
+        shared.record_error("401: token missing".to_string());
+        let status = shared.published_status();
+        assert_eq!(status.phase, Phase::Error, "a failed sync says so");
+        assert_eq!(
+            status.warnings,
+            vec!["401: token missing".to_string()],
+            "`aura status` must be able to say why"
+        );
     }
 
     #[test]

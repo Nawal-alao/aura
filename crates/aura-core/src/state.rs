@@ -56,6 +56,26 @@ pub enum RoomKind {
     LowPriority,
 }
 
+/// Where the daemon is, told by the daemon itself.
+///
+/// The TUI used to guess: a blank room list with "connecting…" was ambiguous
+/// between "the socket is coming up" and "the account is mid-first-sync and will
+/// take a while". The phase is the daemon's own word, so the header, the bar
+/// widget, `aura doctor` and `aura status` all describe the same thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    /// The daemon is starting: no session restored, no sync attempted yet.
+    #[default]
+    Connecting,
+    /// The session is restored and the first full sync is still in flight.
+    Syncing,
+    /// A sync loop is flowing; the daemon has received at least one response.
+    Live,
+    /// The last sync stopped; `warnings` carries the reason it stopped.
+    Error,
+}
+
 /// The daemon's published state. Written to `status.json` and polled by the bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -65,6 +85,12 @@ pub struct Status {
     /// Whether a session is logged in at all.
     #[serde(default)]
     pub connected: bool,
+    /// The logged-in Matrix ID, `@user:server`, when the daemon knows it.
+    #[serde(default)]
+    pub user_id: String,
+    /// What the sync loop is doing right now.
+    #[serde(default)]
+    pub phase: Phase,
     /// True while a TUI is attached and focused, which suppresses toasts.
     #[serde(default)]
     pub client_attached: bool,
@@ -170,6 +196,27 @@ pub enum Command {
     /// else's event, so the command names one event rather than a room: a
     /// broad "undo" would be both wrong and unimplementable.
     Redact { room_id: String, event_id: String },
+    /// Replace the body of one of the user's own messages.
+    ///
+    /// An edit is not a new send: the wire form is a replacement event whose
+    /// target, not its text, is what other clients use to rewrite the row.
+    /// Authoring is checked in the daemon because only the session knows who
+    /// the sender really is.
+    Edit {
+        room_id: String,
+        event_id: String,
+        new_body: String,
+    },
+    /// Answer a message below it.
+    ///
+    /// A reply in Matrix is a normal message quoting its target; the daemon
+    /// builds the fallback from the target it fetches, so the TUI only has to
+    /// pass the message it is answering and what the user typed.
+    Reply {
+        room_id: String,
+        target_event_id: String,
+        body: String,
+    },
 }
 
 /// One row of a timeline, as carried inside [`Event::History`].

@@ -3,6 +3,11 @@
 //! All the logic lives in the library so `aura login` and `aura doctor` can share
 //! it; this binary only wires the pieces together and owns process lifetime.
 
+// The per-command async handlers nest several SDK futures (send, edit, reply,
+// backfill) inside one per-connection future, and rustc's layout query overflows
+// the default depth limit on that stack.
+#![recursion_limit = "256"]
+
 use anyhow::Context;
 use aura_daemon::sync::Shared;
 use aura_daemon::{server, session, sync};

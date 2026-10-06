@@ -23,10 +23,14 @@ use matrix_sdk::Client;
 use matrix_sdk::Room;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::Receipts;
+use matrix_sdk::room::edit::EditedContent;
+use matrix_sdk::room::reply::{EnforceThread, Reply};
 use matrix_sdk::ruma::UInt;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::room::message::{
+    AddMentions, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+};
 use matrix_sdk::ruma::{EventId, RoomId};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -355,6 +359,22 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             redact(&hub.client, &room_id, &event_id).await?;
             Ok(Outcome::default())
         }
+        Command::Edit {
+            room_id,
+            event_id,
+            new_body,
+        } => {
+            send_edit(&hub.client, &room_id, &event_id, &new_body).await?;
+            Ok(Outcome::default())
+        }
+        Command::Reply {
+            room_id,
+            target_event_id,
+            body,
+        } => {
+            send_reply(&hub.client, &room_id, &target_event_id, &body).await?;
+            Ok(Outcome::default())
+        }
     }
 }
 
@@ -469,6 +489,78 @@ async fn redact(client: &Client, room_id: &str, event_id: &str) -> anyhow::Resul
     // reason still removes the event for everyone.
     room.redact(&target, None, None).await?;
     tracing::info!(room_id, event_id, "redacted an event");
+    Ok(())
+}
+
+/// Replaces the body of one of the user's own messages.
+///
+/// The SDK fetches the original event to prove authorship before building the
+/// replacement, so an edit of a message that was never ours fails here with a
+/// name the user can act on instead of a bare M_ rejection from the server.
+async fn send_edit(
+    client: &Client,
+    room_id: &str,
+    event_id: &str,
+    new_body: &str,
+) -> anyhow::Result<()> {
+    if !worth_sending(new_body) {
+        tracing::debug!(room_id, event_id, "empty edit ignored");
+        return Ok(());
+    }
+
+    let target = EventId::parse(event_id)
+        .map_err(|error| anyhow::anyhow!("{event_id} is not an event id: {error}"))?;
+
+    let Some(room) = lookup(client, room_id) else {
+        anyhow::bail!("cannot edit in {room_id}: the room is not joined");
+    };
+
+    let content =
+        EditedContent::RoomMessage(RoomMessageEventContentWithoutRelation::text_plain(new_body));
+    let edit = room.make_edit_event(&target, content).await?;
+    room.send(edit).await?;
+    tracing::info!(room_id, event_id, "edited a message");
+    Ok(())
+}
+
+/// Answers a message below it.
+///
+/// The SDK rebuilds the quoted fallback from the target it holds in its store,
+/// so the TUI never has to carry "what the other person wrote" across the wire
+/// -- it would be stale the moment the target is edited anyway. The reply keeps
+/// whatever thread relation the target already has, which is the least
+/// surprising shape for a flat chat client.
+async fn send_reply(
+    client: &Client,
+    room_id: &str,
+    target_event_id: &str,
+    body: &str,
+) -> anyhow::Result<()> {
+    if !worth_sending(body) {
+        tracing::debug!(room_id, target_event_id, "empty reply ignored");
+        return Ok(());
+    }
+
+    let target = EventId::parse(target_event_id)
+        .map_err(|error| anyhow::anyhow!("{target_event_id} is not an event id: {error}"))?;
+
+    let Some(room) = lookup(client, room_id) else {
+        anyhow::bail!("cannot reply in {room_id}: the room is not joined");
+    };
+
+    let reply = Reply {
+        event_id: target.to_owned(),
+        enforce_thread: EnforceThread::MaybeThreaded,
+        add_mentions: AddMentions::Yes,
+    };
+    let event = room
+        .make_reply_event(
+            RoomMessageEventContentWithoutRelation::text_plain(body),
+            reply,
+        )
+        .await?;
+    room.send(event).await?;
+    tracing::info!(room_id, target_event_id, "sent a reply");
     Ok(())
 }
 
@@ -1213,6 +1305,16 @@ mod tests {
             Command::Redact {
                 room_id: "!a:matrix.org".into(),
                 event_id: "$r1:matrix.org".into(),
+            },
+            Command::Edit {
+                room_id: "!a:matrix.org".into(),
+                event_id: "$m1:matrix.org".into(),
+                new_body: "dit à nouveau".into(),
+            },
+            Command::Reply {
+                room_id: "!a:matrix.org".into(),
+                target_event_id: "$m1:matrix.org".into(),
+                body: "tout à fait !".into(),
             },
         ] {
             let encoded = encode(&command);

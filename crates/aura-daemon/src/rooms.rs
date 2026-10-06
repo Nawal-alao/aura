@@ -162,6 +162,14 @@ pub fn build_status(facts: Vec<RoomFacts>, previous: &Status, now: u64, connecte
         last_sync: now,
         rooms: summarise(facts),
         warnings: previous.warnings.clone(),
+        // The account does not change under the loop's feet; keep the identity
+        // that was published when the session was restored.
+        user_id: previous.user_id.clone(),
+        // The sync loop owns the phase (it knows whether the first sync landed,
+        // whether the last one failed). `connected` is derived separately so the
+        // bar badge can stay honest; the phase is free to say "syncing" while
+        // `connected` is still false.
+        phase: previous.phase,
         ..Status::default()
     };
     status.recompute_totals();
