@@ -436,28 +436,39 @@ async fn leave(client: &Client, room_id: &str) -> anyhow::Result<()> {
 /// How many past messages a room switch loads.
 const BACKFILL_LIMIT: u64 = 50;
 
+/// The `/messages` query for a room the TUI just opened.
+///
+/// Factored out so the direction and the (absence of a) start token can be
+/// asserted: `from` wants a pagination token, and passing an event id instead is
+/// the kind of mistake that compiles, reads plausibly, and comes back as an empty
+/// timeline rather than as an error.
+fn history_options() -> MessagesOptions {
+    let mut options = MessagesOptions::backward();
+    // `limit` is a public field, not a builder method, and the struct is
+    // `#[non_exhaustive]`, so it has to be mutated after construction.
+    options.limit = UInt::new(BACKFILL_LIMIT).expect("50 is a safe JS integer");
+    options
+}
+
 /// Loads recent history for a room the TUI just opened.
 ///
 /// `/messages` rather than the event cache: the cache only holds what `/sync`
 /// has seen, so a client attaching on Monday morning would see no history at all
 /// for a quiet room -- the preview line from the room list and nothing else.
-/// Backward from the live token, which is the newest thing we know about.
+/// Backward from the end of the accessible timeline, which is the newest thing
+/// the server will show us.
 async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Event> {
     let Some(room) = lookup(client, room_id) else {
         anyhow::bail!("cannot load history for {room_id}: the room is not joined");
     };
 
-    let mut options = MessagesOptions::backward();
-    // `limit` is a public field, not a builder method, and the struct is
-    // `#[non_exhaustive]`, so it has to be mutated after construction.
-    options.limit = UInt::new(BACKFILL_LIMIT).expect("50 is a safe JS integer");
-    // `from` wants a token string. `latest_event` hands back an `EventId`, so
-    // render it: leaving it `None` would silently paginate from the other end
-    // and load the *oldest* fifty messages of the room instead of the newest.
-    if let Some(token) = room.latest_event().event_id() {
-        options = options.from(Some(token.as_str()));
-    }
-    let batch = room.messages(options).await?;
+    // Deliberately no `from`: `backward()` with no token starts at the end of
+    // the accessible timeline, which is exactly the newest fifty rows. `from`
+    // wants a `prev_batch` or a start/end token from a previous call, and
+    // feeding it `latest_event().event_id()` would send an EventId where the
+    // server expects a pagination token -- a request it can only reject or
+    // misread as matching nothing.
+    let batch = room.messages(history_options()).await?;
     let own_user_id = client.user_id().map_or("", |id| id.as_str());
 
     // `/messages` returns newest-first; a timeline reads oldest-first, and
@@ -722,6 +733,36 @@ mod tests {
 
         let parsed: Command = serde_json::from_slice(&line).expect("parse");
         assert_eq!(encode(&parsed), line);
+    }
+
+    /// Backfill must ask for the newest end of the timeline, and must not start
+    /// from a token it invented.
+    ///
+    /// Two failure modes live here. Starting `Forward` would load the room's
+    /// first fifty messages, which in a long-lived room is the join notice and
+    /// four years of nothing. And `from` takes a `prev_batch` or a start/end
+    /// token from a previous call -- not an event id -- so setting it to
+    /// `latest_event().event_id()` reads as a plausible line of code, compiles,
+    /// and comes back as an empty timeline rather than as an error.
+    #[test]
+    fn backfill_asks_for_the_newest_rows_and_invents_no_start_token() {
+        let options = history_options();
+
+        assert_eq!(
+            options.dir,
+            matrix_sdk::ruma::api::Direction::Backward,
+            "backward, so the batch ends at the present"
+        );
+        assert!(
+            options.from.is_none(),
+            "no token: the SDK starts at the end of the accessible timeline, which is
+             what a room switch wants"
+        );
+        assert_eq!(
+            u64::from(options.limit),
+            BACKFILL_LIMIT,
+            "a bounded batch, so one switch cannot pull a whole room"
+        );
     }
 
     #[test]

@@ -194,9 +194,12 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [x] statut `connected: false` publié à l'arrêt du sync (une session morte ne doit pas laisser un badge vert)
   - [x] `Event::OpenRoom` : un clic dans la bar ramène le TUI sur la bonne room
   - [x] timeline réelle dans le TUI (`Message`, historique 500, scrollback, placeholder de déchiffrement)
-  - [ ] **envoi de messages** : le composer est encore local, aucun `Command::Send`
-  - [ ] **backfill** : pas d'historique chargé à l'attachement tardif, seulement le preview
-  - [ ] **réactions** : reconnues puis ignorées ; `Activity` reste en mémoire
+  - [x] **envoi de messages** : `Command::Send` → `room.send()`, réponse `Event::Sent`, echo optimiste
+  - [x] **backfill** : `Command::History` au premier clic sur une room vide, 50 lignes
+    fusionnées par event-id (overlap `/sync`/`/messages`) et triées par timestamp
+  - [x] **réactions** : `Event::Reaction` plié dans la ligne cible, rendu groupé par clé
+    (`👍 ×2`), file d'attente bornée pour une réaction arrivée avant son message
+    — **l'envoi reste absent**
 - [ ] **Phase 2** — UX vim : keymap modal, motions, composer unicode, edit/reply/react/redact
 - [ ] **Phase 3** — E2EE : chiffrement, cross-signing, déchiffrement, flow SasV1
 - [x] **Phase 4** — Omarchy : plugin QML de bar
@@ -207,8 +210,8 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [ ] **installation réelle** dans `~/.config/omarchy/plugins/` (non écrite sans approbation)
 - [ ] **Phase 5** — Polish : fuzzy, markdown, threads, `/` autocomplete, images
 
-État vérifié : `cargo test --workspace` = **190 tests verts** (24 core, 47 daemon,
-37 theme, 81 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
+État vérifié : `cargo test --workspace` = **218 tests verts** (24 core, 56 daemon,
+37 theme, 100 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
 warning** ; `cargo fmt --all` appliqué. `node omarchy/aura.matrix/tests/model.test.mjs`
 = 10 verts. `qmllint` : 35 avertissements, tous de la même classe que ceux des
 plugins first-party (`Style.font.*` / `bar` en `QObject`).
@@ -217,22 +220,25 @@ Bloquant restant : aucun trafic Matrix réel. `aura doctor` confirme qu'aucune
 `session.json` n'existe sur cette machine, donc le login, le sync et le
 déchiffrement n'ont été validés que par tests.
 
-### 6.1 Prochaine étape : Phase 1
+### 6.1 Prochaine étape
 
-Le squelette est en place mais **aucun trafic Matrix réel** : le daemon construit
-le client et publie un `status.json` vide, le TUI affiche `offline: daemon not
-running`. Ordre d'attaque :
+Phase 1 est livrée côté code. Ce qui reste, dans l'ordre :
 
-1. Login persistant : `.request_refresh_token()`, login au premier lancement,
-   store sqlite existant ensuite.
-2. `client.sync(SyncSettings::default())` dans une tâche de fond, avec
-   `sync_with_callback` si on veut piloter depuis la boucle TUI.
-3. Unix socket `$XDG_RUNTIME_DIR/aura.sock` (JSON délimité par `\n`, déjà codé
-   dans `aura-core/src/ipc.rs`) + client dans le TUI.
-4. Room list depuis `client.event_cache()`, publication de `Status` (les
-   compteurs existent déjà côté core), `recompute_totals` est déjà câblé.
-5. `Effect::OpenRoom` / `Effect::MarkRead` sont déjà émis par le TUI : il n'y a
-   plus qu'à les router vers le daemon.
+1. **Envoyer une réaction.** `Event::Reaction` reçoit et rend ; il manque
+   `Command::React { room_id, target_event_id, key }` → `room.send(
+   ReactionEventContent::new(Annotation::new(..)))`, et le basculement (une
+   seconde fois = retirer) qui exige de connaître l'event-id de sa propre
+   annotation.
+2. **Les edits sont cassés en silence.** `message_from_event` renvoie le corps
+   remplacement d'un `m.replace` avec `is_edit: true`, mais `is_edit` n'est ni
+   transmis par `Event::Message` ni lu par le TUI : une édition apparaît donc
+   comme un *second* message du même auteur. Le champ existe côté daemon, le
+   chemin de fusion côté TUI n'existe pas.
+3. **Validation Matrix réelle.** C'est le seul vrai blocage : `aura doctor`
+   confirme qu'aucune `session.json` n'existe sur cette machine, donc login,
+   sync, backfill, E2EE et déchiffrement n'ont été validés que par tests.
+
+Phase 2 (UX vim : motions, composer unicode, reply/redact) reste entière.
 
 ### 6.2 Bugs trouvés et corrigés en Phase 0 (à ne pas rejouer)
 
