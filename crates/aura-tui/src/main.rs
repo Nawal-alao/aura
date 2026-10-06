@@ -689,6 +689,39 @@ mod tests {
         assert_eq!(app.composer, "");
     }
 
+    /// The Ctrl-c guard in `handle_key` has to work in every mode.
+    ///
+    /// It is the unconditional escape hatch, and the hint bar advertises it
+    /// next to `q`. But `q` only quits in Normal mode, so a user who typed into
+    /// the composer and then reached for Ctrl-c must not be trapped: that is the
+    /// whole reason the chord is checked before the keymap.
+    #[test]
+    fn ctrl_c_quits_from_every_mode() {
+        let event = KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+
+        for mode in [
+            crate::keymap::Mode::Normal,
+            crate::keymap::Mode::Insert,
+            crate::keymap::Mode::Command,
+        ] {
+            let mut app = App::new(aura_theme::Theme::default(), aura_core::Status::default());
+            app.mode = mode;
+            assert!(!app.should_quit, "precondition for {mode:?}");
+
+            handle_key(&mut app, event);
+
+            assert!(
+                app.should_quit,
+                "Ctrl-c must quit in {mode:?} mode; only Normal mode has the `q` binding"
+            );
+        }
+    }
+
     #[test]
     fn translates_plain_characters() {
         assert_eq!(translate(&press(KeyCode::Char('j'))), Some(Key::Char('j')));

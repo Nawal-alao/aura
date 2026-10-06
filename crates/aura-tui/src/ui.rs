@@ -939,6 +939,12 @@ fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" rooms  ", styles.help_text),
         Span::styled("?", styles.help_key),
         Span::styled(" help  ", styles.help_text),
+        // Both are real, for different reasons. `q` is the keymap binding in
+        // Normal mode; Ctrl-c is handled before the keymap so it quits in every
+        // mode. The earlier bar showed only Ctrl-c, which reads as "the only way
+        // out is a control chord" -- and the preview banner already said `q`.
+        Span::styled("q", styles.help_key),
+        Span::styled("/", styles.help_key),
         Span::styled("Ctrl-c", styles.help_key),
         Span::styled(" quit", styles.help_text),
     ];
@@ -1477,6 +1483,54 @@ mod tests {
         assert!(rendered.contains("Quartier"));
         // Both badge and hint bar are exercised.
         assert!(rendered.contains("rooms"));
+    }
+
+    /// Every shortcut in the hint bar has to be a binding that really quits.
+    ///
+    /// The bar used to advertise Ctrl-c only. It does work, but it is handled
+    /// outside the keymap, so a reader cross-checking the hint bar against the
+    /// bindings would conclude there was no way out that does not involve a
+    /// control chord -- and the preview banner already said `q`. Two sources of
+    /// truth that disagree is the failure this guards.
+    #[test]
+    fn every_quit_shortcut_in_the_hint_bar_actually_quits() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let hint = terminal.backend().to_string();
+        let bar = hint
+            .lines()
+            .find(|line| line.contains("quit"))
+            .unwrap_or_else(|| panic!("the hint bar has no quit hint:\n{hint}"));
+
+        // Whatever the bar claims has to be a real way out. `q` is the keymap
+        // binding in Normal mode.
+        let map = crate::keymap::defaults();
+        assert!(bar.contains("q"), "the bar should offer `q`: {bar}");
+        assert_eq!(
+            map.lookup(Mode::Normal, &Key::Char('q')),
+            Some(Action::Quit),
+            "`q` is advertised in Normal mode, so it must be the Quit binding"
+        );
+
+        // Ctrl-c is the other advertised exit, and it deliberately never reaches
+        // the keymap: `handle_key` intercepts it so it quits in every mode.
+        // `main.rs` drives that path through a real crossterm event; here it is
+        // enough that the two claims do not overlap, since a key bound in both
+        // places is a future bug waiting for whichever path runs second.
+        assert!(bar.contains("Ctrl-c"), "the bar should offer Ctrl-c: {bar}");
+        assert_eq!(
+            map.lookup(
+                Mode::Normal,
+                &Key::Modified {
+                    modifier: "ctrl".to_string(),
+                    key: "c".to_string(),
+                }
+            ),
+            None,
+            "Ctrl-c is handled outside the keymap; binding it here would give \
+             two paths a claim on the same key"
+        );
     }
 
     #[test]
