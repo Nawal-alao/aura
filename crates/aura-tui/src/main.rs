@@ -405,6 +405,20 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "send message");
             }
         }
+        Effect::React {
+            room_id,
+            target_event_id,
+            key,
+        } => {
+            if !client.react(&room_id, &target_event_id, &key) {
+                unreachable_daemon(app, "react");
+            }
+        }
+        Effect::Redact { room_id, event_id } => {
+            if !client.redact(&room_id, &event_id) {
+                unreachable_daemon(app, "redact");
+            }
+        }
         Effect::Resync => {
             if !client.resync() {
                 unreachable_daemon(app, "resync");

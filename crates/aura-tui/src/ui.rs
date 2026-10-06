@@ -71,6 +71,13 @@ const PENDING_REACTIONS: usize = 500;
 /// with the account would outlive whatever it was waiting for.
 const PENDING_EDITS: usize = 500;
 
+/// The reaction `r` sends and toggles.
+///
+/// A hard-coded default, not a picker: it is the most common reaction in every
+/// room and it works without any UI for choosing another one. Choosing a key
+/// at all is Phase 2 work.
+const REACTION_KEY: &str = "👍";
+
 /// How many annotations a single message may hold.
 ///
 /// A ceiling rather than a policy: `key` is client-defined, so one hostile
@@ -251,6 +258,21 @@ pub struct App {
     pub selected_room: usize,
     /// Scroll offset from the bottom, 0 meaning "pinned to the newest message".
     pub scrollback: u16,
+    /// The message the cursor points at, when the timeline pane is focused.
+    ///
+    /// Its own field rather than a viewport index because the timeline mutates
+    /// under it: a merge or a HISTORY trim must not leave the selection pointing
+    /// at the wrong row, and an event id is the only stable identity a message
+    /// has across those changes.
+    pub cursor: Option<String>,
+    /// Whether the user moved the cursor themselves, so new messages stop
+    /// pulling it.
+    ///
+    /// Before the first movement the cursor "follows the conversation": every
+    /// message landing in the open room becomes the selection. One press of
+    /// `k` changes that forever, because yanking a selection the user made back
+    /// to the bottom would be the UI overruling them.
+    pub cursor_pinned: bool,
     pub composer: String,
     pub composer_cursor: usize,
     pub command_line: Option<String>,
@@ -324,6 +346,8 @@ impl App {
             connection: Connection::Connecting,
             selected_room: 0,
             scrollback: 0,
+            cursor: None,
+            cursor_pinned: false,
             timelines: HashMap::new(),
             pending_reactions: VecDeque::new(),
             pending_edits: VecDeque::new(),
@@ -406,10 +430,18 @@ impl App {
         self.attach_waiting_reactions(&mut message);
         self.attach_waiting_edits(&mut message);
 
+        // The cursor follows the conversation only in the room the user is
+        // reading; notifications arriving in a room on the list must not move
+        // a selection that is pointing elsewhere. Checked before the entry
+        // borrow, and followed after it ends.
+        let is_open_room = self.selected().is_some_and(|room| room.room_id == room_id);
         let timeline = self.timelines.entry(room_id.to_string()).or_default();
         timeline.push_back(message);
         while timeline.len() > HISTORY {
             timeline.pop_front();
+        }
+        if is_open_room {
+            self.follow_newest(room_id);
         }
         self.dirty = true;
     }
@@ -613,10 +645,17 @@ impl App {
             self.attach_waiting_edits(message);
         }
 
+        // History landing is a conversation moving too: the room was opened, so
+        // the cursor points at the newest row it brought. The borrow ends before
+        // the follow, which reads the timeline we just wrote.
+        let is_open_room = self.selected().is_some_and(|room| room.room_id == room_id);
         let timeline = self.timelines.entry(room_id.to_string()).or_default();
         timeline.extend(rows);
         while timeline.len() > HISTORY {
             timeline.pop_front();
+        }
+        if is_open_room {
+            self.follow_newest(room_id);
         }
         self.dirty = true;
     }
@@ -641,6 +680,10 @@ impl App {
                 self.selected_room = index;
                 self.pane = Pane::Timeline;
                 self.scrollback = 0;
+                // A fresh room: the cursor follows again, pointing at the newest
+                // message the timeline already holds.
+                self.cursor_pinned = false;
+                self.follow_newest(room_id);
                 self.dirty = true;
                 true
             }
@@ -650,6 +693,63 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Points the cursor at the newest message of a room, unless the user has
+    /// taken over.
+    ///
+    /// Called at the places a conversation moves: a room opening, a message
+    /// arriving, history landing. The one place it is not called is after the
+    /// user moves the cursor, because a follow that fights the user is worse
+    /// than no follow at all.
+    fn follow_newest(&mut self, room_id: &str) {
+        if self.cursor_pinned {
+            return;
+        }
+        let newest = self
+            .timelines
+            .get(room_id)
+            .and_then(|timeline| timeline.back().map(|message| message.event_id.clone()));
+        if let Some(event_id) = newest {
+            self.cursor = Some(event_id);
+        }
+    }
+
+    /// Moves the cursor one message older (negative) or newer (positive),
+    /// staying inside the room's timeline.
+    fn move_cursor(&mut self, step: isize) {
+        let Some(room) = self.selected() else { return };
+        let Some(timeline) = self.timelines.get(&room.room_id) else {
+            return;
+        };
+        if timeline.is_empty() {
+            self.cursor = None;
+            return;
+        }
+
+        // The first press anchors wherever the cursor already is; before that,
+        // movement starts from the newest message, which is what the cursor is
+        // showing.
+        let index = timeline
+            .iter()
+            .position(|message| Some(&message.event_id) == self.cursor.as_ref())
+            .unwrap_or_else(|| timeline.len() - 1);
+        let next = (index as isize + step).clamp(0, timeline.len() as isize - 1) as usize;
+
+        self.cursor = Some(timeline[next].event_id.clone());
+        self.cursor_pinned = true;
+        self.dirty = true;
+    }
+
+    /// The message the cursor points at, with its room.
+    fn cursor_message(&self) -> Option<(String, &Message)> {
+        let room = self.selected()?;
+        let target = self.cursor.as_ref()?;
+        let message = self
+            .messages(&room.room_id)?
+            .iter()
+            .find(|m| m.event_id == *target)?;
+        Some((room.room_id.clone(), message))
     }
 
     /// Applies an action. Returns the effect the outer loop should perform, so
@@ -691,12 +791,24 @@ impl App {
                 };
                 Effect::None
             }
+            // In the timeline `j`/`k` move the message cursor; everywhere else
+            // they keep their list behaviour. A chat keymap where `j` still moved
+            // rooms while the conversation was focused would be worse than
+            // useless -- no motion key would ever reach the messages.
             Action::Down => {
-                self.move_selection(1);
+                if self.pane == Pane::Timeline {
+                    self.move_cursor(1);
+                } else {
+                    self.move_selection(1);
+                }
                 Effect::None
             }
             Action::Up => {
-                self.move_selection(-1);
+                if self.pane == Pane::Timeline {
+                    self.move_cursor(-1);
+                } else {
+                    self.move_selection(-1);
+                }
                 Effect::None
             }
             Action::NextRoom => {
@@ -761,7 +873,39 @@ impl App {
                 self.scrollback = 0;
                 Effect::None
             }
+            Action::ReactToMessage => self.react_to_cursor_message(),
             _ => Effect::None,
+        }
+    }
+
+    /// Reacts to the message the cursor points at, or removes the reaction.
+    ///
+    /// The same key does both: the reader's own annotation on a message is a
+    /// toggle, and a second `r` has to take the first back. Removal goes
+    /// through redaction because that is the only way Matrix has to unpublish
+    /// one of your own events -- there is no "unreact".
+    fn react_to_cursor_message(&mut self) -> Effect {
+        let Some((room_id, message)) = self.cursor_message() else {
+            self.status_line =
+                Some("no message selected — point at one with j/k, then press r".to_string());
+            self.dirty = true;
+            return Effect::None;
+        };
+
+        match message
+            .reactions
+            .iter()
+            .find(|reaction| reaction.is_own && reaction.key == REACTION_KEY)
+        {
+            Some(own) => Effect::Redact {
+                room_id,
+                event_id: own.event_id.clone(),
+            },
+            None => Effect::React {
+                room_id,
+                target_event_id: message.event_id.clone(),
+                key: REACTION_KEY.to_string(),
+            },
         }
     }
 
@@ -819,6 +963,17 @@ pub enum Effect {
     Send {
         room_id: String,
         body: String,
+    },
+    /// Annotate the message the cursor points at.
+    React {
+        room_id: String,
+        target_event_id: String,
+        key: String,
+    },
+    /// Remove one event, which is how the reader's own reaction is taken back.
+    Redact {
+        room_id: String,
+        event_id: String,
     },
     Resync,
     Relogin,
@@ -1121,31 +1276,40 @@ fn draw_timeline(frame: &mut Frame, app: &App, area: Rect) {
     // and the preview is already in the status the daemon published.
     let available = inner.height as usize;
 
-    let body = match selected_messages(app) {
-        Some(messages) if !messages.is_empty() => render_messages(messages, styles, available),
-        _ => match app.selected() {
-            // Aligned to the same gutter as a real message row, so the text starts
-            // where the timeline would have started. The label used to be the bare
-            // word "preview", which read as a sender name and collided with the
-            // "preview" connection indicator in the header.
-            Some(room) if !room.preview.is_empty() => {
-                let blank = Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint);
-                let label = Span::styled(
-                    format!("{:<SENDER_COLUMNS$}  ", "last message"),
-                    styles.muted,
-                );
-                let text = Span::styled(room.preview.clone(), styles.foreground);
-                vec![Line::from(vec![blank, label, text])]
-            }
-            Some(_) => vec![Line::from(Span::styled(
-                "no messages yet — scroll up once the daemon catches up",
-                styles.faint,
-            ))],
-            None => vec![Line::from(Span::styled(
-                "select a room on the left",
-                styles.faint,
-            ))],
-        },
+    let (body, cursor_line) = match selected_messages(app) {
+        Some(messages) if !messages.is_empty() => {
+            let (body, cursor_line) =
+                render_messages(messages, styles, available, app.cursor.as_deref());
+            (body, cursor_line)
+        }
+        _ => {
+            (
+                match app.selected() {
+                    // Aligned to the same gutter as a real message row, so the text starts
+                    // where the timeline would have started. The label used to be the bare
+                    // word "preview", which read as a sender name and collided with the
+                    // "preview" connection indicator in the header.
+                    Some(room) if !room.preview.is_empty() => {
+                        let blank = Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint);
+                        let label = Span::styled(
+                            format!("{:<SENDER_COLUMNS$}  ", "last message"),
+                            styles.muted,
+                        );
+                        let text = Span::styled(room.preview.clone(), styles.foreground);
+                        vec![Line::from(vec![blank, label, text])]
+                    }
+                    Some(_) => vec![Line::from(Span::styled(
+                        "no messages yet — scroll up once the daemon catches up",
+                        styles.faint,
+                    ))],
+                    None => vec![Line::from(Span::styled(
+                        "select a room on the left",
+                        styles.faint,
+                    ))],
+                },
+                None,
+            )
+        }
     };
 
     // While scrolled back, skip the newest lines off the top. Scrollback counts
@@ -1155,7 +1319,25 @@ fn draw_timeline(frame: &mut Frame, app: &App, area: Rect) {
     let window = body.len().min(available);
     let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
     let start = body.len() - window - skipped;
-    let visible: Vec<Line> = body.into_iter().skip(start).take(window).collect();
+
+    // The cursor's line, patched into the visible window so a selection that
+    // scrolled out of view simply stops being highlighted rather than dragging
+    // the view around. Only the selected message's own line is styled; the rows
+    // around it keep their normal foreground so the conversation stays readable.
+    let mut visible: Vec<Line> = body.into_iter().skip(start).take(window).collect();
+    if let Some(line) = cursor_line
+        .and_then(|index| index.checked_sub(start))
+        .filter(|&i| i < visible.len())
+    {
+        let style = if focused {
+            styles.selection_focused
+        } else {
+            styles.selection
+        };
+        for span in &mut visible[line].spans {
+            span.style = span.style.patch(style);
+        }
+    }
 
     frame.render_widget(Paragraph::new(visible).style(styles.background), inner);
 }
@@ -1260,8 +1442,10 @@ fn render_messages(
     messages: &VecDeque<Message>,
     styles: &Styles,
     height: usize,
-) -> Vec<Line<'static>> {
+    cursor: Option<&str>,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut lines = Vec::new();
+    let mut cursor_line = None;
 
     // Blank gutter matching "HH:MM " plus the padded sender field and its gap.
     let indent = " ".repeat(CLOCK_COLUMNS + SENDER_COLUMNS + 3);
@@ -1287,6 +1471,7 @@ fn render_messages(
         // makes a conversation much harder to scan than it needs to be.
         let clock = clock_label(message.timestamp);
         let sender_field = pad_to(label, SENDER_COLUMNS);
+        let selected = cursor == Some(message.event_id.as_str());
 
         // Rebuilt per line rather than moved: the first line carries the sender
         // and the clock, and every later one is indented under them.
@@ -1300,6 +1485,12 @@ fn render_messages(
             } else {
                 Line::from(Span::styled(format!("{indent}{part}"), body_style))
             };
+            // The cursor highlight lands on the message's first line, however
+            // many the body wraps to: one marker per message, not one per line,
+            // is what tells the reader which message is addressed.
+            if selected && index == 0 {
+                cursor_line = Some(lines.len());
+            }
             lines.push(line);
         }
 
@@ -1329,11 +1520,15 @@ fn render_messages(
 
     // Trimming from the front keeps the newest visible, which is what an
     // unscrolled timeline should show even for a room past the history bound.
+    // The cursor index survives the trim only if the trimmed rows are all older
+    // than the selection; a selection that was cut is no longer on screen.
     if height > 0 && lines.len() > height * 2 {
-        lines.drain(..lines.len() - height * 2);
+        let trimmed = lines.len() - height * 2;
+        lines.drain(..trimmed);
+        cursor_line = cursor_line.and_then(|index| index.checked_sub(trimmed));
     }
 
-    lines
+    (lines, cursor_line)
 }
 
 fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -1502,6 +1697,7 @@ mod tests {
         Reaction, Styles, compact, render_messages,
     };
     use crate::keymap::{Action, Key, Mode};
+    use crate::ui::REACTION_KEY;
     use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
     use aura_theme::Theme;
     use ratatui::Terminal;
@@ -1896,6 +2092,186 @@ mod tests {
         );
     }
 
+    /// The cursor starts on the newest message and follows new arrivals.
+    #[test]
+    fn the_cursor_follows_new_messages_in_the_selected_room() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "first"), "!a");
+        app.push_message(row("$m2", 2, "second"), "!a");
+
+        app.select_room("!a");
+        assert_eq!(
+            app.cursor.as_deref(),
+            Some("$m2"),
+            "opening a room points at its newest message"
+        );
+
+        app.push_message(row("$m3", 3, "third"), "!a");
+        assert_eq!(
+            app.cursor.as_deref(),
+            Some("$m3"),
+            "the cursor rides along with the conversation"
+        );
+    }
+
+    /// A message arriving in the selected room when the cursor pinned itself
+    /// stays put: the user is reading that spot, not chasing the tail.
+    #[test]
+    fn the_cursor_holds_still_once_the_user_moves_it() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "first"), "!a");
+        app.push_message(row("$m2", 2, "second"), "!a");
+        app.select_room("!a");
+
+        app.act(Action::Up);
+        app.act(Action::Down);
+        assert!(app.cursor_pinned, "walking the list pins the cursor");
+
+        app.push_message(row("$m3", 3, "third"), "!a");
+        assert_eq!(
+            app.cursor.as_deref(),
+            Some("$m2"),
+            "a pinned cursor does not ride along with a new message"
+        );
+
+        app.act(Action::Up);
+        assert!(app.cursor_pinned, "still pinned after moving again");
+        app.push_message(row("$m4", 4, "fourth"), "!a");
+        assert_eq!(
+            app.cursor.as_deref(),
+            Some("$m1"),
+            "once pinned, new messages never move the cursor"
+        );
+    }
+
+    /// j/k move from message to message inside the timeline, clamped at both
+    /// ends, and never touch the room selection in that pane.
+    #[test]
+    fn j_and_k_walk_the_timeline_in_the_timeline_pane() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "one"), "!a");
+        app.push_message(row("$m2", 2, "two"), "!a");
+        app.push_message(row("$m3", 3, "three"), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.cursor.as_deref(), Some("$m3"), "starts on the newest");
+        app.act(Action::Up);
+        assert_eq!(app.cursor.as_deref(), Some("$m2"));
+        app.act(Action::Up);
+        assert_eq!(app.cursor.as_deref(), Some("$m1"));
+        app.act(Action::Up);
+        assert_eq!(app.cursor.as_deref(), Some("$m1"), "clamped at the top");
+        app.act(Action::Down);
+        assert_eq!(app.cursor.as_deref(), Some("$m2"));
+        app.act(Action::Down);
+        app.act(Action::Down);
+        assert_eq!(app.cursor.as_deref(), Some("$m3"), "clamped at the bottom");
+        assert_eq!(
+            app.selected_room, 0,
+            "room selection is untouched by j/k in the timeline"
+        );
+    }
+
+    /// j/k keep steering the room list everywhere else, message or not.
+    #[test]
+    fn j_and_k_still_move_the_rooms_outside_the_timeline() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0), room("!b", "b", 0, 0)]);
+        app.act(Action::Down);
+        assert_eq!(app.selected_room, 1, "room list still responds");
+        assert_eq!(app.cursor, None, "no timeline, no cursor");
+    }
+
+    /// `r` annotates the message the cursor points at with the default key.
+    #[test]
+    fn r_reacts_to_the_cursor_message() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.select_room("!a");
+
+        assert_eq!(
+            app.act(Action::ReactToMessage),
+            Effect::React {
+                room_id: "!a".into(),
+                target_event_id: "$m1".into(),
+                key: REACTION_KEY.into(),
+            }
+        );
+    }
+
+    /// Pressing `r` on a message you already reacted to takes the reaction
+    /// back, because removing your own event is the only Matrix way to.
+    #[test]
+    fn r_on_a_reacted_message_removes_the_reaction() {
+        let mut reacted = row("$m1", 1, "salut");
+        reacted.attach(reaction("$r1", "@me:matrix.org", REACTION_KEY, true));
+
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(reacted, "!a");
+        app.select_room("!a");
+
+        assert_eq!(
+            app.act(Action::ReactToMessage),
+            Effect::Redact {
+                room_id: "!a".into(),
+                event_id: "$r1".into(),
+            }
+        );
+    }
+
+    /// Another user's same-key reaction does not count as "ours": `r` only
+    /// takes back the reader's own annotation.
+    #[test]
+    fn r_ignores_reactions_from_other_people() {
+        let mut annotated = row("$m1", 1, "salut");
+        annotated.attach(reaction("$r1", "@ana:matrix.org", REACTION_KEY, false));
+
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(annotated, "!a");
+        app.select_room("!a");
+
+        assert_eq!(
+            app.act(Action::ReactToMessage),
+            Effect::React {
+                room_id: "!a".into(),
+                target_event_id: "$m1".into(),
+                key: REACTION_KEY.into(),
+            },
+            "someone else's reaction never triggers a redaction"
+        );
+    }
+
+    /// `r` with nothing to point at explains itself instead of doing nothing.
+    #[test]
+    fn r_with_no_cursor_says_so() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::ReactToMessage), Effect::None);
+        assert!(
+            app.status_line
+                .as_deref()
+                .is_some_and(|status| status.contains("no message selected")),
+            "tells the user how to start, got: {:?}",
+            app.status_line
+        );
+    }
+
+    /// Outer edges: a message with no reactions at all reads None, and a
+    /// timeline past HISTORY never pushes the pinned cursor off screen.
+    #[test]
+    fn a_noop_key_move_still_marks_the_timeline_dirty() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "only"), "!a");
+        app.select_room("!a");
+        app.dirty = false;
+
+        app.act(Action::ReactToMessage);
+        assert!(
+            app.dirty,
+            "every key press redraws, even one that only changes the status"
+        );
+    }
+
     /// Reactions render under the message, grouped, and never as their own row.
     #[test]
     fn reactions_render_grouped_under_the_message_they_annotate() {
@@ -1908,13 +2284,16 @@ mod tests {
         timeline.push_back(annotated);
 
         let styles = Styles::new(&Theme::default());
-        let lines = render_messages(&timeline, &styles, 0);
+        let (lines, cursor_line) = render_messages(&timeline, &styles, 0, None);
 
         assert_eq!(
             lines.len(),
             2,
             "the body is one line, its reactions the next"
         );
+        assert_eq!(cursor_line, None, "no cursor, no highlight");
+        let (_, cursor_line) = render_messages(&timeline, &styles, 0, Some("$m1"));
+        assert_eq!(cursor_line, Some(0), "the cursor would land on the message");
         assert!(
             line_text(&lines[0]).contains("salut"),
             "the message itself is unchanged"

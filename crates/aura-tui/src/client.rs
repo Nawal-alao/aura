@@ -158,6 +158,23 @@ impl Client {
         })
     }
 
+    /// Annotates a message with an emoji.
+    pub fn react(&self, room_id: &str, target_event_id: &str, key: &str) -> bool {
+        self.send(Command::React {
+            room_id: room_id.to_string(),
+            target_event_id: target_event_id.to_string(),
+            key: key.to_string(),
+        })
+    }
+
+    /// Removes one event, which is how the reader's own reaction is taken back.
+    pub fn redact(&self, room_id: &str, event_id: &str) -> bool {
+        self.send(Command::Redact {
+            room_id: room_id.to_string(),
+            event_id: event_id.to_string(),
+        })
+    }
+
     /// Asks for recent history of a room the user just opened.
     pub fn load_history(&self, room_id: &str) -> bool {
         self.send(Command::History {
