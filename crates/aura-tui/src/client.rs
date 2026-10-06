@@ -175,6 +175,24 @@ impl Client {
         })
     }
 
+    /// Replaces the body of one of the user's own messages.
+    pub fn edit_message(&self, room_id: &str, event_id: &str, new_body: &str) -> bool {
+        self.send(Command::Edit {
+            room_id: room_id.to_string(),
+            event_id: event_id.to_string(),
+            new_body: new_body.to_string(),
+        })
+    }
+
+    /// Answers a message below it.
+    pub fn reply(&self, room_id: &str, target_event_id: &str, body: &str) -> bool {
+        self.send(Command::Reply {
+            room_id: room_id.to_string(),
+            target_event_id: target_event_id.to_string(),
+            body: body.to_string(),
+        })
+    }
+
     /// Asks for recent history of a room the user just opened.
     pub fn load_history(&self, room_id: &str) -> bool {
         self.send(Command::History {

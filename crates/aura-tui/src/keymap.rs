@@ -194,6 +194,93 @@ impl Action {
     }
 }
 
+/// The group a binding is shown under in the help pane.
+///
+/// Display order is the declaration order: navigation first, then the chat
+/// verbs, the composer, search, and everything else. A help pane sorted purely
+/// by description would scatter "react", "reply" and "search" across the whole
+/// screen, which reads as a random list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    Navigation,
+    Messages,
+    Composer,
+    Search,
+    Misc,
+}
+
+impl Category {
+    /// Every category, in display order.
+    pub fn all() -> [Category; 5] {
+        [
+            Category::Navigation,
+            Category::Messages,
+            Category::Composer,
+            Category::Search,
+            Category::Misc,
+        ]
+    }
+
+    /// Header shown above the group.
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Navigation => "Navigation",
+            Category::Messages => "Messages",
+            Category::Composer => "Composer",
+            Category::Search => "Recherche",
+            Category::Misc => "Divers",
+        }
+    }
+}
+
+impl Action {
+    /// Which help-pane group this action belongs to.
+    pub fn category(self) -> Category {
+        use Category::*;
+        match self {
+            Self::Down
+            | Self::Up
+            | Self::PageDown
+            | Self::PageUp
+            | Self::Top
+            | Self::Bottom
+            | Self::FocusLeft
+            | Self::FocusRight
+            | Self::NextRoom
+            | Self::PrevRoom
+            | Self::OpenRoom
+            | Self::MarkRead
+            | Self::ToggleRoomInfo => Navigation,
+            Self::ReactToMessage
+            | Self::ReplyToMessage
+            | Self::EditMessage
+            | Self::DeleteMessage
+            | Self::ToggleReaction
+            | Self::Yank
+            | Self::Undo => Messages,
+            Self::Insert
+            | Self::Append
+            | Self::NewLine
+            | Self::Send
+            | Self::DeleteWord
+            | Self::DeleteLine
+            | Self::KillLine
+            | Self::Paste
+            | Self::ToggleCompose
+            | Self::Accept => Composer,
+            Self::Search | Self::SearchNext | Self::SearchPrev => Search,
+            Self::EnterCommand
+            | Self::Esc
+            | Self::ToggleHelp
+            | Self::Quit
+            | Self::ForceQuit
+            | Self::Resync
+            | Self::Relogin
+            | Self::Redraw => Misc,
+        }
+    }
+}
+
 /// Actions triggered by a key press. Keys with no binding yield `None`.
 /// Bindings, keyed by `(mode, key)`.
 #[derive(Debug, Clone, Default)]
@@ -221,7 +308,7 @@ impl Keymap {
         self.entries.remove(&(mode, key.clone()));
     }
 
-    /// Every binding for `mode`, sorted, for the help pane.
+    /// Every binding for `mode`, sorted by description, for the help pane.
     pub fn bindings(&self, mode: Mode) -> Vec<(Key, Action)> {
         let mut out: Vec<_> = self
             .entries
@@ -231,6 +318,24 @@ impl Keymap {
             .collect();
         out.sort_by_key(|(_, action)| action.describe());
         out
+    }
+
+    /// Every binding for `mode`, grouped under its help-pane category and
+    /// sorted by description inside the group.
+    pub fn bindings_by_category(&self, mode: Mode) -> Vec<(Category, Vec<(Key, Action)>)> {
+        let all = self.bindings(mode);
+        Category::all()
+            .into_iter()
+            .map(|category| {
+                let mut entries: Vec<_> = all
+                    .iter()
+                    .filter(|&(_, action)| action.category() == category)
+                    .cloned()
+                    .collect();
+                entries.sort_by_key(|(_, action)| action.describe());
+                (category, entries)
+            })
+            .collect()
     }
 
     /// Applies a user overlay from `keymap.toml`.
@@ -323,6 +428,9 @@ pub fn defaults() -> Keymap {
     map.bind(Mode::Normal, Key::Char('D'), Action::DeleteLine);
     map.bind(Mode::Normal, Key::Char('e'), Action::EditMessage);
     map.bind(Mode::Normal, Key::Char('r'), Action::ReactToMessage);
+    // `R` for reply keeps the single-letter reply key next to the other chat
+    // verbs; Shift survives, so `r` (react) and `R` (reply) do not collide.
+    map.bind(Mode::Normal, Key::Char('R'), Action::ReplyToMessage);
     map.bind(Mode::Normal, Key::Char('y'), Action::Yank);
     map.bind(Mode::Normal, Key::Char('p'), Action::Paste);
     map.bind(
@@ -428,7 +536,7 @@ pub enum Binding {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Key, KeymapConfig, Mode, defaults};
+    use super::{Action, Category, Key, KeymapConfig, Mode, defaults};
 
     fn lookup(mode: Mode, key: &str) -> Option<Action> {
         let map = defaults();
@@ -441,6 +549,8 @@ mod tests {
         assert_eq!(lookup(Mode::Normal, "k"), Some(Action::Up));
         assert_eq!(lookup(Mode::Normal, "G"), Some(Action::Bottom));
         assert_eq!(lookup(Mode::Normal, "g"), Some(Action::Top));
+        assert_eq!(lookup(Mode::Normal, "R"), Some(Action::ReplyToMessage));
+        assert_eq!(lookup(Mode::Normal, "r"), Some(Action::ReactToMessage));
         assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));
         assert_eq!(lookup(Mode::Normal, ":"), Some(Action::EnterCommand));
         assert_eq!(lookup(Mode::Normal, "esc"), None);
@@ -522,6 +632,28 @@ mod tests {
         // `insert` must be reachable in normal mode, so it is worth confirming
         // the listing is not accidentally empty per mode.
         assert!(bindings.iter().any(|(_, a)| *a == Action::Insert));
+    }
+
+    #[test]
+    fn help_grouping_covers_every_category_in_order() {
+        let groups = defaults().bindings_by_category(Mode::Normal);
+        // The order is fixed so the help pane does not reshuffle when a binding
+        // is rebound: categories come first, then descriptions within them.
+        let categories: Vec<_> = groups.iter().map(|(c, _)| *c).collect();
+        assert_eq!(categories, Category::all().to_vec());
+
+        // Nothing is orphaned: every binding lands under exactly one header.
+        let total: usize = groups.iter().map(|(_, b)| b.len()).sum();
+        assert_eq!(total, defaults().bindings(Mode::Normal).len());
+
+        // Each category must actually be represented, so the headers in the
+        // help pane are never dangling.
+        for (category, bindings) in &groups {
+            assert!(
+                !bindings.is_empty(),
+                "{category:?} is unreachable from the keymap"
+            );
+        }
     }
 
     #[test]

@@ -219,7 +219,12 @@ fn run(
 fn apply_incoming(app: &mut App, client: &Client, incoming: &std::sync::mpsc::Receiver<Incoming>) {
     while let Ok(item) = incoming.try_recv() {
         match item {
-            Incoming::Connected => app.set_connection(Connection::Live),
+            Incoming::Connected => {
+                // The socket being up says nothing about whether the account has
+                // synced. The daemon's phase -- carried on the snapshot that
+                // always follows -- drives the header, so "connected" never
+                // flashes for a session whose initial sync is still running.
+            }
             Incoming::Disconnected(reason) => {
                 // An empty reason means "the socket just came up", which is a
                 // separate `Connected` message; a real one explains itself.
@@ -417,6 +422,24 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
         Effect::Redact { room_id, event_id } => {
             if !client.redact(&room_id, &event_id) {
                 unreachable_daemon(app, "redact");
+            }
+        }
+        Effect::Edit {
+            room_id,
+            event_id,
+            new_body,
+        } => {
+            if !client.edit_message(&room_id, &event_id, &new_body) {
+                unreachable_daemon(app, "edit message");
+            }
+        }
+        Effect::Reply {
+            room_id,
+            target_event_id,
+            body,
+        } => {
+            if !client.reply(&room_id, &target_event_id, &body) {
+                unreachable_daemon(app, "reply");
             }
         }
         Effect::Resync => {

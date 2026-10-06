@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use aura_core::{RoomKind, RoomSummary, Snapshot, Status};
+use aura_core::{Phase, RoomKind, RoomSummary, Snapshot, Status};
 use aura_theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -34,6 +34,11 @@ pub enum Pane {
 #[allow(dead_code)] // Live/Connecting become reachable once the socket lands.
 pub enum Connection {
     Connecting,
+    /// The daemon is talking to the homeserver but the first full sync has not
+    /// landed yet. Its own variant rather than `Connecting`, because an account
+    /// restoring a big history looks identical to a stuck daemon if "connecting
+    /// to the network" and "mid-initial-sync" share a label.
+    Syncing,
     Live,
     /// Socket or daemon missing.
     Offline(String),
@@ -242,7 +247,36 @@ impl Message {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Extra context that turns the composer from "new message" into "edit" or
+/// "reply".
+///
+/// The note survives until the send or an Esc, so the draft the user types is
+/// aimed at the exact message that was under the cursor when they committed,
+/// even if the room list moved underneath.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerNote {
+    /// Rewriting a message the user already sent. The composer holds the old
+    /// body; Enter sends an edit in place of a new message.
+    Editing { room_id: String, event_id: String },
+    /// Answering a message under the cursor. The composer holds the reply
+    /// text; Enter sends a reply quoting the target.
+    Reply {
+        room_id: String,
+        target_event_id: String,
+        /// Who wrote the message being answered, for the composer's label.
+        sender: String,
+    },
+}
+
+impl ComposerNote {
+    /// The room a send in this state belongs to.
+    fn room_id(&self) -> &str {
+        match self {
+            ComposerNote::Editing { room_id, .. } | ComposerNote::Reply { room_id, .. } => room_id,
+        }
+    }
+}
+
 pub struct App {
     pub theme: Theme,
     pub styles: Styles,
@@ -258,6 +292,10 @@ pub struct App {
     pub selected_room: usize,
     /// Scroll offset from the bottom, 0 meaning "pinned to the newest message".
     pub scrollback: u16,
+    /// Latched by a cursor motion and consumed by the render pass, which is the
+    /// only place the window height is known. When it is set and the cursor
+    /// lands outside the visible window, the view re-anchors on it.
+    pub view_follows_cursor: bool,
     /// The message the cursor points at, when the timeline pane is focused.
     ///
     /// Its own field rather than a viewport index because the timeline mutates
@@ -275,6 +313,8 @@ pub struct App {
     pub cursor_pinned: bool,
     pub composer: String,
     pub composer_cursor: usize,
+    /// What the composer is doing, when it is more than a plain new message.
+    pub composer_note: Option<ComposerNote>,
     pub command_line: Option<String>,
     pub command_cursor: usize,
     pub search: Option<String>,
@@ -346,6 +386,7 @@ impl App {
             connection: Connection::Connecting,
             selected_room: 0,
             scrollback: 0,
+            view_follows_cursor: false,
             cursor: None,
             cursor_pinned: false,
             timelines: HashMap::new(),
@@ -354,6 +395,7 @@ impl App {
             focused_room: None,
             composer: String::new(),
             composer_cursor: 0,
+            composer_note: None,
             command_line: None,
             command_cursor: 0,
             search: None,
@@ -387,6 +429,23 @@ impl App {
     /// bug upstream cannot leave the badge disagreeing with the room list.
     pub fn set_status(&mut self, mut status: Status) {
         status.recompute_totals();
+        // The phase is the daemon's own word for where it is, so the header
+        // follows it rather than guessing from "the room list is empty" or
+        // "the socket came up a moment ago". A live socket with a still-empty
+        // room list is an initial sync, not a stalled connection.
+        match status.phase {
+            Phase::Connecting => self.connection = Connection::Connecting,
+            Phase::Syncing => self.connection = Connection::Syncing,
+            Phase::Live => self.connection = Connection::Live,
+            Phase::Error => {
+                let reason = status
+                    .warnings
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "the daemon stopped syncing".to_string());
+                self.connection = Connection::Offline(reason);
+            }
+        }
         self.status = status;
         // The selection must stay on a room that still exists.
         let last = self.status.rooms.len().saturating_sub(1);
@@ -738,7 +797,44 @@ impl App {
 
         self.cursor = Some(timeline[next].event_id.clone());
         self.cursor_pinned = true;
+        self.view_follows_cursor = true;
         self.dirty = true;
+    }
+
+    /// Points the cursor at a specific message in the room's timeline.
+    ///
+    /// Like [`move_cursor`], this pins the cursor and asks the render pass to
+    /// re-anchor the view on it.
+    fn move_cursor_to(&mut self, index: usize) {
+        let Some(room) = self.selected() else { return };
+        let Some(timeline) = self.timelines.get(&room.room_id) else {
+            return;
+        };
+        if timeline.is_empty() {
+            return;
+        }
+        let index = index.min(timeline.len() - 1);
+        self.cursor = Some(timeline[index].event_id.clone());
+        self.cursor_pinned = true;
+        self.view_follows_cursor = true;
+        self.dirty = true;
+    }
+
+    /// `g`: the oldest message we hold.
+    fn move_cursor_to_first(&mut self) {
+        self.move_cursor_to(0);
+    }
+
+    /// `G`: the newest message we hold.
+    fn move_cursor_to_last(&mut self) {
+        let Some(room_id) = self.selected().map(|room| room.room_id.clone()) else {
+            return;
+        };
+        let last = self
+            .timelines
+            .get(&room_id)
+            .map_or(0, |timeline| timeline.len().saturating_sub(1));
+        self.move_cursor_to(last);
     }
 
     /// The message the cursor points at, with its room.
@@ -779,6 +875,14 @@ impl App {
                 Effect::FocusComposer
             }
             Action::Esc => {
+                // Leaving an edit or reply abandons it entirely: keeping the
+                // draft in the composer would re-send it as a fresh message the
+                // next time Enter is pressed in a plain composer. A plain draft
+                // is kept, as it has always been.
+                if self.composer_note.take().is_some() {
+                    self.composer = String::new();
+                    self.composer_cursor = 0;
+                }
                 self.mode = Mode::Normal;
                 self.command_line = None;
                 self.command_cursor = 0;
@@ -855,24 +959,42 @@ impl App {
             Action::Resync => Effect::Resync,
             Action::Relogin => Effect::Relogin,
             // scrollback counts lines *away* from the newest message, so
-            // PageUp (towards the present) has to subtract.
+            // PageUp (towards the present) has to subtract. The cursor rides
+            // along on a page hop, so the selection never points at thin air
+            // once the view settles.
             Action::PageDown => {
                 self.scrollback = self.scrollback.saturating_add(PAGE);
+                if self.pane == Pane::Timeline {
+                    self.move_cursor(-(PAGE as isize));
+                }
                 Effect::None
             }
             Action::PageUp => {
                 self.scrollback = self.scrollback.saturating_sub(PAGE);
+                if self.pane == Pane::Timeline {
+                    self.move_cursor(PAGE as isize);
+                }
                 Effect::None
             }
             Action::Top => {
                 // `g` jumps to the oldest message we hold.
                 self.scrollback = u16::MAX;
+                if self.pane == Pane::Timeline {
+                    self.move_cursor_to_first();
+                }
                 Effect::None
             }
             Action::Bottom => {
+                // `G` jumps to the newest message we hold.
                 self.scrollback = 0;
+                if self.pane == Pane::Timeline {
+                    self.move_cursor_to_last();
+                }
                 Effect::None
             }
+            Action::DeleteMessage => self.delete_cursor_message(),
+            Action::EditMessage => self.edit_cursor_message(),
+            Action::ReplyToMessage => self.reply_to_cursor_message(),
             Action::ReactToMessage => self.react_to_cursor_message(),
             _ => Effect::None,
         }
@@ -909,6 +1031,97 @@ impl App {
         }
     }
 
+    /// Redacts the message the cursor points at, when it is the user's own.
+    ///
+    /// The authorship check is duplicated here and in the SDK's edit path for a
+    /// reason: redaction has no such check, and pressing `d` on someone else's
+    /// message would otherwise round-trip to the server only to be refused --
+    /// confusing just when the user is sure they did nothing wrong.
+    fn delete_cursor_message(&mut self) -> Effect {
+        let Some((room_id, message)) = self.cursor_message() else {
+            self.status_line =
+                Some("no message selected — point at one with j/k, then press d".to_string());
+            self.dirty = true;
+            return Effect::None;
+        };
+        if !message.is_own {
+            self.status_line = Some("only your own messages can be deleted".to_string());
+            self.dirty = true;
+            return Effect::None;
+        }
+        Effect::Redact {
+            room_id,
+            event_id: message.event_id.clone(),
+        }
+    }
+
+    /// Starts rewriting the message under the cursor, if it is the user's own.
+    ///
+    /// The old body becomes the draft so the user edits what is on screen
+    /// instead of retyping it. Enter then sends an edit (see
+    /// [`App::send_composer`]); Esc throws the draft away.
+    fn edit_cursor_message(&mut self) -> Effect {
+        let Some((room_id, message)) = self.cursor_message() else {
+            self.status_line =
+                Some("no message selected — point at one with j/k, then press e".to_string());
+            self.dirty = true;
+            return Effect::None;
+        };
+        if !message.is_own {
+            self.status_line = Some("only your own messages can be edited".to_string());
+            self.dirty = true;
+            return Effect::None;
+        }
+
+        // Copy the row out before borrowing `self` mutably below: the cursor
+        // borrow ends here, so the draft and the target are owned strings.
+        let draft = message.body.clone();
+        let event_id = message.event_id.clone();
+        self.composer = draft.clone();
+        self.composer_cursor = draft.chars().count();
+        self.composer_note = Some(ComposerNote::Editing { room_id, event_id });
+        self.pane = Pane::Composer;
+        self.mode = Mode::Insert;
+        Effect::FocusComposer
+    }
+
+    /// Starts answering the message under the cursor.
+    ///
+    /// The composer starts empty; Enter sends the reply and Esc cancels it.
+    fn reply_to_cursor_message(&mut self) -> Effect {
+        let Some((room_id, message)) = self.cursor_message() else {
+            self.status_line =
+                Some("no message selected — point at one with j/k, then press R".to_string());
+            self.dirty = true;
+            return Effect::None;
+        };
+
+        // Own the target before touching `self` mutably: `cursor_message`
+        // borrows `self`, and the composer write below needs it exclusively.
+        let target_event_id = message.event_id.clone();
+        let sender = message.sender.clone();
+        self.composer = String::new();
+        self.composer_cursor = 0;
+        self.composer_note = Some(ComposerNote::Reply {
+            room_id,
+            target_event_id,
+            sender,
+        });
+        self.pane = Pane::Composer;
+        self.mode = Mode::Insert;
+        Effect::FocusComposer
+    }
+
+    /// Label shown before the draft when the composer is rewriting or answering
+    /// a message, so an edit is not mistaken for a fresh send.
+    fn composer_note_label(&self) -> Option<String> {
+        match &self.composer_note {
+            Some(ComposerNote::Editing { .. }) => Some("editing: ".to_string()),
+            Some(ComposerNote::Reply { sender, .. }) => Some(format!("reply to {sender}: ")),
+            None => None,
+        }
+    }
+
     /// Emits a send effect for whatever is in the composer.
     ///
     /// The draft is cleared here rather than after the daemon acks, because the
@@ -917,7 +1130,11 @@ impl App {
     /// already see on screen. Refusing an empty send is the same rule the daemon
     /// applies, so Enter on an empty composer does not leave Insert mode.
     fn send_composer(&mut self) -> Effect {
-        let Some(room) = self.selected().map(|room| room.room_id.clone()) else {
+        let note_room = self.composer_note.as_ref().map(ComposerNote::room_id);
+        let Some(room) = note_room
+            .map(str::to_string)
+            .or_else(|| self.selected().map(|room| room.room_id.clone()))
+        else {
             self.status_line = Some("no room selected".to_string());
             return Effect::None;
         };
@@ -931,9 +1148,27 @@ impl App {
         // Back to Normal on a real send only: the user is done typing and
         // leaving the cursor in the composer would invite a second message.
         self.mode = Mode::Normal;
-        Effect::Send {
-            room_id: room,
-            body,
+        match self.composer_note.take() {
+            // The target room and event are the ones recorded when the edit or
+            // reply started, not whichever room is selected now.
+            Some(ComposerNote::Editing { room_id, event_id }) => Effect::Edit {
+                room_id,
+                event_id,
+                new_body: body,
+            },
+            Some(ComposerNote::Reply {
+                room_id,
+                target_event_id,
+                ..
+            }) => Effect::Reply {
+                room_id,
+                target_event_id,
+                body,
+            },
+            None => Effect::Send {
+                room_id: room,
+                body,
+            },
         }
     }
 
@@ -974,6 +1209,21 @@ pub enum Effect {
     Redact {
         room_id: String,
         event_id: String,
+    },
+    /// Replace the body of a message the user already sent.
+    ///
+    /// `new_body` is the rewritten text; the daemon builds the replacement
+    /// event and checks authorship against the real session.
+    Edit {
+        room_id: String,
+        event_id: String,
+        new_body: String,
+    },
+    /// Answer a message the cursor points at.
+    Reply {
+        room_id: String,
+        target_event_id: String,
+        body: String,
     },
     Resync,
     Relogin,
@@ -1037,6 +1287,21 @@ fn draw_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let mut spans = vec![Span::styled(marker, styles.accent)];
+    // An edit or reply spends the whole composing pass in a second mode; the
+    // label says so up front, instead of leaving a bare draft that could pass
+    // for a new message.
+    let note = if marker.is_empty() {
+        app.composer_note_label()
+    } else {
+        None
+    };
+    let note_width = note
+        .as_ref()
+        .map(|label| UnicodeWidthStr::width(label.as_str()))
+        .unwrap_or(0);
+    if let Some(label) = &note {
+        spans.push(Span::styled(label.clone(), styles.muted));
+    }
     if !focused && text.is_empty() {
         spans.push(Span::styled(
             if marker.is_empty() {
@@ -1061,7 +1326,7 @@ fn draw_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let prefix = &text[..cursor.min(text.len())];
-    let cells = UnicodeWidthStr::width(marker) + UnicodeWidthStr::width(prefix);
+    let cells = UnicodeWidthStr::width(marker) + note_width + UnicodeWidthStr::width(prefix);
     let x = (area.x as usize + cells).min(area.x as usize + area.width.saturating_sub(1) as usize)
         as u16;
     frame.set_cursor_position((x, area.y));
@@ -1070,13 +1335,21 @@ fn draw_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
-    let left = match app.selected() {
-        Some(room) => room.name.clone(),
-        None => "aura".to_string(),
+    let left = app.selected().map(|room| room.name.clone());
+
+    // The brand slot is the account, not the app: the header already says what
+    // this window is (a Matrix client), so the identity is the useful part.
+    // Before the daemon has reported a session the MXID is unknown and "aura"
+    // is the honest stand-in.
+    let identity = if app.status.user_id.is_empty() {
+        "aura".to_string()
+    } else {
+        app.status.user_id.clone()
     };
 
     let right = match &app.connection {
         Connection::Live => Span::styled("connected", styles.own),
+        Connection::Syncing => Span::styled("synchro initiale…", styles.muted),
         Connection::Connecting => Span::styled("connecting…", styles.muted),
         Connection::Offline(reason) => Span::styled(format!("offline: {reason}"), styles.danger),
         Connection::Preview => Span::styled("preview", styles.muted),
@@ -1085,8 +1358,8 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let badges = build_badges(app);
 
     let mut spans = vec![
-        Span::styled(" aura ", styles.accent),
-        Span::styled(left, styles.foreground),
+        Span::styled(format!(" {identity} "), styles.accent),
+        Span::styled(left.unwrap_or_default(), styles.foreground),
         Span::raw(" "),
     ];
     spans.extend(badges);
@@ -1097,8 +1370,13 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(widget, area);
 
     // Right-align the connection state by rendering it into a fixed-width chunk
-    // on the right, rather than trying to pad a single paragraph.
-    let width = 14.min(area.width as usize);
+    // on the right, rather than trying to pad a single paragraph. Sized to the
+    // label itself (plus a margin) so "synchro initiale…" is never silently
+    // clipped down to "synchro initia".
+    let label_cells = UnicodeWidthStr::width(right.content.as_ref());
+    let width = (label_cells.saturating_add(1))
+        .max(14)
+        .min(area.width as usize);
     if width > 0 {
         let right_area = Rect {
             x: area.x + area.width - width as u16,
@@ -1246,7 +1524,7 @@ fn room_item<'a>(app: &App, index: usize, room: &'a RoomSummary, focused: bool) 
     ListItem::new(Line::from(spans))
 }
 
-fn draw_timeline(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let styles = &app.styles;
     let focused = app.pane == Pane::Timeline;
 
@@ -1317,6 +1595,37 @@ fn draw_timeline(frame: &mut Frame, app: &App, area: Rect) {
     // A pane shorter than its own content still has to draw something, so the
     // window start is clamped rather than allowed to underflow.
     let window = body.len().min(available);
+    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let start = body.len() - window - skipped;
+
+    // A motion can leave the cursor outside the window: a page hop, a jump to
+    // oldest or newest, or a `j`/`k` that runs while the selection sits at an
+    // edge. The window height only exists here, in the render pass, so this is
+    // the one place the view re-anchors on the cursor -- and it is gated by a
+    // flag latched by the motion itself, so a plain scroll or an arriving
+    // message never yanks the view around on its own.
+    if app.view_follows_cursor && window > 0 {
+        if let Some(line) = cursor_line {
+            if line < start {
+                // Cursor above the window: pull the view up to it, cursor on
+                // the top line.
+                app.scrollback = (body.len() - window - line) as u16;
+            } else if line >= start + window {
+                // Cursor below the window: push the view down to it, cursor on
+                // the bottom line. `start + window` is the row after the last
+                // visible one, so a cursor at the very bottom edge already sits
+                // inside the window and needs no fix.
+                let anchored = line
+                    .saturating_add(1)
+                    .saturating_sub(window)
+                    .min(body.len().saturating_sub(window));
+                app.scrollback = (body.len() - window - anchored) as u16;
+            }
+        }
+        // Consumed here, whether or not the cursor needed moving: the motion
+        // that latched it has already been answered.
+        app.view_follows_cursor = false;
+    }
     let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
     let start = body.len() - window - skipped;
 
@@ -1586,17 +1895,22 @@ pub fn render_key(key: &crate::keymap::Key) -> String {
     }
 }
 
-/// Lays the bindings out in `HELP_COLUMNS` columns, top to bottom then across.
+/// Lays the help out, category by category, in `HELP_COLUMNS` columns per
+/// group (top to bottom then across).
 ///
-/// A single column overflowed the popup and silently dropped most of the
-/// bindings: ratatui clips the overflow, so the last few keys simply did not
-/// exist as far as anyone reading the help could tell.
+/// A single ungrouped column overflowed the popup and silently dropped most of
+/// the bindings: ratatui clips the overflow, so the last few keys simply did
+/// not exist as far as anyone reading the help could tell. Grouping keeps each
+/// category compact enough to stay out of the popup's overflow while staying
+/// browsable.
 fn help_lines(
-    bindings: &[(crate::keymap::Key, crate::keymap::Action)],
+    groups: &[(
+        crate::keymap::Category,
+        Vec<(crate::keymap::Key, crate::keymap::Action)>,
+    )],
     styles: &Styles,
     column_width: usize,
 ) -> Vec<Line<'static>> {
-    let per_column = bindings.len().div_ceil(HELP_COLUMNS).max(1);
     let key_width = HELP_KEY_COLUMN.min(column_width.saturating_sub(1));
     let text_width = column_width.saturating_sub(key_width + 1);
 
@@ -1605,28 +1919,40 @@ fn help_lines(
         Line::from(Span::raw("")),
     ];
 
-    for row in 0..per_column {
-        let mut spans = Vec::new();
-        for column in 0..HELP_COLUMNS {
-            let Some((key, action)) = bindings.get(row + column * per_column) else {
-                break;
-            };
-            if column > 0 {
-                // Pad out the previous cell before opening the next one, so the
-                // second column starts at a fixed offset.
-                let used = key_width + text_width;
-                spans.push(Span::raw(" ".repeat(column_width.saturating_sub(used))));
-            }
-            spans.push(Span::styled(
-                format!("{:<key_width$}", render_key(key)),
-                styles.help_key,
-            ));
-            spans.push(Span::styled(
-                format!("{:<text_width$}", action.describe()),
-                styles.help_text,
-            ));
+    for (category, bindings) in groups {
+        if bindings.is_empty() {
+            continue;
         }
-        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::styled(
+            format!(" {}", category.label()),
+            styles.accent,
+        )));
+
+        let per_column = bindings.len().div_ceil(HELP_COLUMNS).max(1);
+        for row in 0..per_column {
+            let mut spans = Vec::new();
+            for column in 0..HELP_COLUMNS {
+                let Some((key, action)) = bindings.get(row + column * per_column) else {
+                    break;
+                };
+                if column > 0 {
+                    // Pad out the previous cell before opening the next one, so the
+                    // second column starts at a fixed offset.
+                    let used = key_width + text_width;
+                    spans.push(Span::raw(" ".repeat(column_width.saturating_sub(used))));
+                }
+                spans.push(Span::styled(
+                    format!("{:<key_width$}", render_key(key)),
+                    styles.help_key,
+                ));
+                spans.push(Span::styled(
+                    format!("{:<text_width$}", action.describe()),
+                    styles.help_text,
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(Span::raw("")));
     }
 
     lines
@@ -1634,12 +1960,18 @@ fn help_lines(
 
 fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
-    let bindings = app.keymap.bindings(app.mode);
-    let per_column = bindings.len().div_ceil(HELP_COLUMNS).max(1);
-    // Two header rows plus a row per binding line, inside the border.
-    let wanted = per_column + 4;
-
+    // A grouped listing: a header row per category plus its entries, so the
+    // height depends on the rendered lines rather than a flat binding count.
     let width = area.width.saturating_sub(4).max(20);
+    let column_width =
+        usize::from(width.saturating_sub(2) / HELP_COLUMNS as u16).max(HELP_KEY_COLUMN + 2);
+    let lines = help_lines(
+        &app.keymap.bindings_by_category(app.mode),
+        styles,
+        column_width,
+    );
+    // The border eats two rows on top of the lines themselves.
+    let wanted = lines.len() + 2;
     let height = (wanted as u16).min(area.height.saturating_sub(2).max(8));
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
@@ -1648,14 +1980,12 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         height,
     };
 
-    let column_width =
-        usize::from(width.saturating_sub(2) / HELP_COLUMNS as u16).max(HELP_KEY_COLUMN + 2);
-    let lines = help_lines(&bindings, styles, column_width);
-
-    // Clear so the popup does not show the room list through its own background.
+    // Clear so the popup does not show the room list through its own background,
+    // and give the paragraph the surface itself so every row of text sits on an
+    // opaque fill even where the border alone would not carry one.
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines).block(
+        Paragraph::new(lines).style(styles.surface).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(ratatui::widgets::BorderType::Rounded)
@@ -1693,12 +2023,12 @@ fn compact(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, Connection, Edit, Effect, HISTORY, Message, PENDING_EDITS, PENDING_REACTIONS, Pane,
-        Reaction, Styles, compact, render_messages,
+        App, Connection, Edit, Effect, HISTORY, Message, PAGE, PENDING_EDITS, PENDING_REACTIONS,
+        Pane, Reaction, Styles, compact, render_messages,
     };
     use crate::keymap::{Action, Key, Mode};
     use crate::ui::REACTION_KEY;
-    use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
+    use aura_core::{Phase, RoomCounts, RoomKind, RoomSummary, Status};
     use aura_theme::Theme;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2196,6 +2526,206 @@ mod tests {
                 key: REACTION_KEY.into(),
             }
         );
+    }
+
+    /// `G` and `g` point the cursor at the newest and oldest message, and pin
+    /// the view there too.
+    #[test]
+    fn g_and_big_g_move_the_cursor_to_the_edges_of_the_timeline() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "one"), "!a");
+        app.push_message(row("$m2", 2, "two"), "!a");
+        app.push_message(row("$m3", 3, "three"), "!a");
+        app.select_room("!a");
+
+        app.act(Action::Bottom);
+        assert_eq!(app.cursor.as_deref(), Some("$m3"), "G points at the newest");
+        assert_eq!(app.scrollback, 0, "G shows the newest lines");
+
+        app.act(Action::Top);
+        assert_eq!(app.cursor.as_deref(), Some("$m1"), "g points at the oldest");
+        assert_eq!(app.scrollback, u16::MAX, "g shows the oldest lines");
+    }
+
+    /// A page hop moves the cursor with the view, so the selection is still on
+    /// a real message once the window settles.
+    #[test]
+    fn a_page_hop_drives_the_cursor_too() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..40 {
+            app.push_message(row(&format!("$m{index}"), index, "x"), "!a");
+        }
+        app.select_room("!a");
+
+        app.act(Action::PageDown);
+        assert_eq!(app.cursor.as_deref(), Some("$m29"), "page away from newest");
+        assert_eq!(app.scrollback, PAGE);
+
+        app.act(Action::PageUp);
+        assert_eq!(
+            app.cursor.as_deref(),
+            Some("$m39"),
+            "page back toward newest"
+        );
+        assert_eq!(app.scrollback, 0);
+    }
+
+    /// Moving the cursor beyond the visible window is fine -- the selection
+    /// just stops being highlighted until a draw can re-anchor the view. The
+    /// draw is where the window height is known, so that is where the reveal
+    /// happens, and only when a motion latched the follow flag.
+    #[test]
+    fn a_motion_beyond_the_window_reveals_the_cursor_in_the_next_draw() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..40 {
+            app.push_message(row(&format!("$m{index}"), index, "x"), "!a");
+        }
+        app.select_room("!a");
+        app.act(Action::PageDown); // cursor $m29, view one page back
+        for _ in 0..22 {
+            app.act(Action::Up); // cursor $m7, view not redrawn between presses
+        }
+        assert_eq!(app.scrollback, PAGE, "no draw, no reveal yet");
+        assert!(app.view_follows_cursor);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 26)).expect("terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .expect("draw");
+
+        // Header and hint eat two rows, the timeline borders two more, so the
+        // window is 22 lines tall (all 40 lines fit, nothing is trimmed). With
+        // scrollback 10 the window ran from line 8, while the cursor sat at
+        // line 7, one row above. The draw pulls the view up by one.
+        assert_eq!(app.scrollback, 11, "the draw re-anchors on the cursor");
+        assert!(!app.view_follows_cursor, "the draw consumes the flag");
+    }
+
+    /// `d` redacts the message under the cursor, but only the user's own: a
+    /// deletion is a redaction, and the server would refuse someone else's.
+    #[test]
+    fn d_redacts_only_the_users_own_message() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(message("@me:matrix.org", "bonjour", true), "!a");
+        app.select_room("!a");
+
+        assert_eq!(
+            app.act(Action::DeleteMessage),
+            Effect::Redact {
+                room_id: "!a".into(),
+                event_id: "$e-@me:matrix.org-bonjour".into(),
+            }
+        );
+    }
+
+    /// `d` on someone else's message explains the rule instead of sending a
+    /// redaction the server will throw back.
+    #[test]
+    fn d_refuses_to_delete_someone_elses_message() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "à moi"), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::DeleteMessage), Effect::None);
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("only your own messages can be deleted")
+        );
+    }
+
+    /// `d` without a selection explains itself rather than doing nothing.
+    #[test]
+    fn d_without_a_selection_explains_itself() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        assert_eq!(app.act(Action::DeleteMessage), Effect::None);
+        assert!(
+            app.status_line
+                .as_deref()
+                .unwrap_or("")
+                .contains("no message selected")
+        );
+    }
+
+    /// `e` seeds the composer with the old body and flips it into edit mode;
+    /// Enter then sends an edit instead of a new message, and the note is
+    /// consumed so the conversation is not stuck re-editing forever.
+    #[test]
+    fn e_edits_the_users_own_message_and_enter_sends_the_edit() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(message("@me:matrix.org", "bonjour", true), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::EditMessage), Effect::FocusComposer);
+        assert_eq!(app.composer, "bonjour");
+        assert_eq!(app.mode, Mode::Insert);
+
+        app.composer = "bonjour !".into();
+        assert_eq!(
+            app.act(Action::Send),
+            Effect::Edit {
+                room_id: "!a".into(),
+                event_id: "$e-@me:matrix.org-bonjour".into(),
+                new_body: "bonjour !".into(),
+            }
+        );
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.composer_note, None);
+    }
+
+    /// `e` on someone else's message refuses to start: the SDK would fetch the
+    /// original and complain about authorship, but naming the rule here is
+    /// clearer than a round trip to the server.
+    #[test]
+    fn e_refuses_to_edit_someone_elses_message() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "à moi"), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::EditMessage), Effect::None);
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("only your own messages can be edited")
+        );
+        assert_eq!(app.composer, "", "composer untouched for another's message");
+    }
+
+    /// `R` readies a reply to any message -- reading is not limited to your own
+    /// rows -- and Enter sends the reply.
+    #[test]
+    fn big_r_readies_a_reply_and_enter_sends_it() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::ReplyToMessage), Effect::FocusComposer);
+        assert_eq!(app.composer, "", "reply starts as a blank draft");
+
+        app.composer = "tout à fait !".into();
+        assert_eq!(
+            app.act(Action::Send),
+            Effect::Reply {
+                room_id: "!a".into(),
+                target_event_id: "$m1".into(),
+                body: "tout à fait !".into(),
+            }
+        );
+        assert_eq!(app.composer_note, None);
+    }
+
+    /// Esc abandons an edit or reply entirely: keeping the draft in the
+    /// composer would re-send it as a fresh message after the next `i`.
+    #[test]
+    fn escape_abandons_an_edit_or_reply_draft() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(message("@me:matrix.org", "bonjour", true), "!a");
+        app.select_room("!a");
+        app.act(Action::EditMessage);
+
+        app.act(Action::Esc);
+        assert_eq!(app.composer_note, None);
+        assert_eq!(app.composer, "", "no stale draft to misfire later");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pane, Pane::Rooms);
     }
 
     /// Pressing `r` on a message you already reacted to takes the reaction
@@ -2766,6 +3296,129 @@ mod tests {
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
     }
 
+    /// Every drawn cell must carry a real background colour.
+    ///
+    /// A translucent terminal (compositor alpha is common under Omarchy) shows
+    /// through any cell left at `Color::Reset`, so text lands on whatever blur
+    /// the window manager put behind the terminal instead of on the theme. The
+    /// backdrop paints the whole screen first, which is what makes the UI work
+    /// on such a terminal; this guards against any later widget -- most easily
+    /// the `Clear` in the help popup -- clearing a patch back to the default.
+    #[test]
+    fn every_drawn_cell_has_an_opaque_background() {
+        let mut app = app_with(vec![room("!a", "Ana", 3, 1)]);
+        app.show_help = true;
+        app.search = Some("h".to_string());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let transparent: Vec<String> = buffer
+            .content()
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.bg == ratatui::style::Color::Reset)
+            .map(|(index, cell)| format!("{index}: {:?}", cell.symbol()))
+            .collect();
+        assert!(
+            transparent.is_empty(),
+            "{} cells have no background, so a transparent terminal would \
+             show through: {}",
+            transparent.len(),
+            transparent
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    #[test]
+    fn the_phase_drives_the_connection_indicator() {
+        // A plain `set_status` must follow the daemon's word, not guess from
+        // emptiness: an empty room list with a live socket is a still-running
+        // initial sync, which reads as "synchro initiale", not "connected".
+        let mut app = app_with(vec![]);
+
+        let status = Status {
+            phase: Phase::Syncing,
+            ..Status::default()
+        };
+        app.set_status(status);
+        assert_eq!(app.connection, Connection::Syncing);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("synchro initiale"),
+            "the header should say the initial sync is running: {rendered}"
+        );
+
+        // A failed sync hands over its reason: the header has to say *why* it
+        // is stuck, not just that it stopped being live.
+        let mut failing = app_with(vec![]);
+
+        let status = Status {
+            phase: Phase::Error,
+            warnings: vec!["401: token missing".to_string()],
+            ..Status::default()
+        };
+        failing.set_status(status);
+        assert_eq!(
+            failing.connection,
+            Connection::Offline("401: token missing".to_string())
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| super::draw(frame, &mut failing))
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("401: token missing"),
+            "the header should carry the failure reason: {rendered}"
+        );
+    }
+
+    #[test]
+    fn header_names_the_account_when_the_daemon_has_reported_one() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.status.user_id = "@me:example.org".into();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        // The brand slot is the account, so a reader is never left asking which
+        // `@me` a room belongs to. The room name still follows it, and the
+        // selected room does not disappear from the header.
+        let first_line = rendered.lines().next().expect("a header row");
+        assert!(
+            first_line.contains("@me:example.org"),
+            "header should show the account: {first_line}"
+        );
+        assert!(
+            first_line.contains("Ana"),
+            "header should still name the selected room: {first_line}"
+        );
+
+        // Without a reported account the app name is the fallback, so the
+        // offline and preview states stay readable.
+        let mut anonymous = app_with(vec![]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| super::draw(frame, &mut anonymous))
+            .unwrap();
+        let anonymous_rendered = terminal.backend().to_string();
+        let header = anonymous_rendered.lines().next().expect("a header row");
+        assert!(
+            header.contains("aura"),
+            "the app name should stand in before a session exists: {header}"
+        );
+    }
+
     #[test]
     fn draws_the_room_list_and_marks_unread_rooms() {
         let mut app = app_with(vec![room("!a", "Ana", 3, 1), room("!b", "Quartier", 2, 0)]);
@@ -2845,6 +3498,26 @@ mod tests {
             rendered.contains("scroll down") || rendered.contains("scroll up"),
             "expected at least one binding description in the popup"
         );
+    }
+
+    #[test]
+    fn help_popup_is_grouped_by_category() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        // Every category that has at least one binding must appear as a
+        // header, in display order, so the popup is browsable rather than one
+        // long alphabetical list.
+        for category in crate::keymap::Category::all() {
+            assert!(
+                rendered.contains(category.label()),
+                "help should show the {} group",
+                category.label()
+            );
+        }
     }
 
     #[test]

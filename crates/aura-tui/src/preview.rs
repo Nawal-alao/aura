@@ -197,6 +197,11 @@ pub fn load(app: &mut App) {
         last_sync: clock - 30,
         totals: RoomCounts::default(),
         rooms,
+        // A preview has no account to show; the header falls back to the app
+        // name, which is exactly what a fixture should look like. The phase is
+        // explicitly not Live: nothing here came from a sync.
+        user_id: String::new(),
+        phase: aura_core::Phase::Connecting,
         warnings: vec!["aperçu : données fictives, aucun daemon connecté".to_string()],
     };
     status.recompute_totals();
