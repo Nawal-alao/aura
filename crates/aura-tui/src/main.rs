@@ -305,6 +305,27 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 },
             );
         }
+        // Not a row either: the reader wants the existing line rewritten, and
+        // a second line from the same author saying the same thing twice is
+        // exactly what rendering an edit as a message produced.
+        Event::Edit {
+            target_event_id,
+            event_id,
+            sender,
+            body,
+            decrypted,
+            ..
+        } => {
+            app.apply_edit(
+                target_event_id,
+                ui::Edit {
+                    event_id: event_id.clone(),
+                    sender: sender.clone(),
+                    body: body.clone(),
+                    decrypted: *decrypted,
+                },
+            );
+        }
         Event::SyncError { message } => {
             // A status line, not a dialog: the daemon losing sync is something the
             // user may want to ignore for a while.

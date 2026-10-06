@@ -203,6 +203,28 @@ pub enum Event {
         #[serde(default)]
         is_own: bool,
     },
+    /// An existing message was rewritten by its author.
+    ///
+    /// Separate from [`Event::Message`] because it is not new activity: it must
+    /// replace a row that is already on screen rather than add one. Sending it
+    /// as a message would show the same author saying the same thing twice,
+    /// which is what the code did while `is_edit` was computed in the daemon and
+    /// then dropped before it reached the wire.
+    Edit {
+        room_id: String,
+        /// The message being rewritten, not the edit event itself.
+        target_event_id: String,
+        /// The edit event's own id, so a resync redelivering it is a no-op.
+        event_id: String,
+        sender: String,
+        /// The replacement text, already unwrapped from the edit marker.
+        body: String,
+        #[serde(default)]
+        decrypted: bool,
+        timestamp: u64,
+        #[serde(default)]
+        is_own: bool,
+    },
     /// Counters changed.
     Status(Box<Status>),
     /// The daemon was asked to open a room, usually because the bar widget was

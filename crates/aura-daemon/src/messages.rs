@@ -18,9 +18,10 @@ use matrix_sdk::deserialized_responses::{
 // and a second copy of ruma in the graph yields types that look identical and
 // do not unify.
 use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
-use matrix_sdk::ruma::events::room::message::{MessageType, Relation, RoomMessageEventContent};
+use matrix_sdk::ruma::events::reaction::ReactionEventContent;
+use matrix_sdk::ruma::events::room::message::{MessageType, Relation};
 use matrix_sdk::ruma::events::{
-    AnySyncMessageLikeEvent, AnySyncTimelineEvent, OriginalSyncMessageLikeEvent,
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
 };
 
 /// The longest reaction key worth rendering.
@@ -41,8 +42,42 @@ pub struct Message {
     pub decrypted: bool,
     pub timestamp: u64,
     pub is_own: bool,
-    /// The event replaces an earlier message.
-    pub is_edit: bool,
+}
+
+/// A rewrite of an earlier message, carried on its own.
+///
+/// Not a row: what the reader needs is the *same* line showing different text.
+/// Sending it as a message is what the code did while `is_edit` was computed
+/// here and then dropped before it reached the wire -- the visible result was
+/// the same author saying the same thing twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub room_id: String,
+    /// The message being rewritten, which is what identifies the row.
+    pub target_event_id: String,
+    /// The edit event's own id, so a resync redelivering it is a no-op.
+    pub event_id: String,
+    pub sender: String,
+    /// The replacement text, already unwrapped from the edit marker.
+    pub body: String,
+    pub decrypted: bool,
+    pub timestamp: u64,
+    pub is_own: bool,
+}
+
+impl Edit {
+    pub fn to_event(&self) -> Event {
+        Event::Edit {
+            room_id: self.room_id.clone(),
+            target_event_id: self.target_event_id.clone(),
+            event_id: self.event_id.clone(),
+            sender: self.sender.clone(),
+            body: self.body.clone(),
+            decrypted: self.decrypted,
+            timestamp: self.timestamp,
+            is_own: self.is_own,
+        }
+    }
 }
 
 /// An annotation on an existing message, rather than a timeline row.
@@ -118,123 +153,110 @@ impl Message {
     }
 }
 
-/// Extracts the parts of a message event Aura renders.
+/// What one timeline event turned out to be once decoded.
 ///
-/// Returns `None` for events that carry no user-visible text, which is the
-/// overwhelming majority of a busy room.
-pub fn message_from_event(
-    room_id: &str,
-    event: &TimelineEvent,
-    own_user_id: &str,
-) -> Option<Message> {
-    let (message, decrypted) = match &event.kind {
+/// Three shapes from a single parse, because an event is exactly one of them.
+/// Trying a message path, then an edit path, then a reaction path would
+/// deserialize the same payload three times and let the order of the call sites
+/// decide the outcome whenever an event matched more than one.
+#[derive(Debug)]
+pub enum Rendered {
+    /// A line of the conversation.
+    Row(Message),
+    /// A rewrite of a line, by the person who wrote it.
+    Edit(Edit),
+    /// An annotation to fold into an existing line.
+    Reaction(Reaction),
+}
+
+/// Decodes a timeline event into the one thing it can mean to a reader.
+///
+/// Returns `None` for the overwhelming majority of a busy room: receipts,
+/// typing notices, state changes and redactions are all invisible here.
+pub fn render_event(room_id: &str, event: &TimelineEvent, own_user_id: &str) -> Option<Rendered> {
+    let raw: AnySyncTimelineEvent = match &event.kind {
         // A decrypted event still arrives wrapped in its raw, encrypted payload,
         // so it needs the same deserialization as a plain-text one.
         TimelineEventKind::Decrypted(decrypted_event) => {
-            let raw: AnySyncTimelineEvent = decrypted_event.event.cast_ref().deserialize().ok()?;
-            (message_content(raw)?, true)
+            decrypted_event.event.cast_ref().deserialize().ok()?
         }
-        TimelineEventKind::PlainText { event } => {
-            let raw: AnySyncTimelineEvent = event.deserialize().ok()?;
-            (message_content(raw)?, true)
-        }
+        TimelineEventKind::PlainText { event } => event.deserialize().ok()?,
         // An undecryptable event still deserves a row in the timeline: showing
         // "cannot decrypt" is honest, showing nothing makes a room look empty
-        // and hides a real delivery problem.
+        // and hides a real delivery problem. Which of the three it would have
+        // been is unknowable, and a row is the only honest rendering of "there
+        // was an event here".
         TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
-            return Some(undecryptable(room_id, event, utd_info));
+            return Some(Rendered::Row(undecryptable(room_id, event, utd_info)));
         }
     };
 
-    // `sender`, `event_id` and `origin_server_ts` live on the event wrapper,
-    // not on its content, because they are cleartext even for encrypted events.
-    let sender = message.sender.to_string();
-    let event_id = message.event_id.to_string();
-    let timestamp = seconds(event.timestamp);
-    let is_own = sender == own_user_id;
-
-    if let Some(Relation::Replacement(replacement)) = &message.content.relates_to {
-        // The replacement event body is the edit marker (`* salut`); the text the
-        // user actually wants is in `new_content`. Sending the marker instead
-        // would show a stream of `*` prefixed stale texts.
-        return Some(Message {
-            room_id: room_id.to_string(),
-            event_id,
-            sender,
-            body: replacement.new_content.msgtype.body().to_string(),
-            decrypted,
-            timestamp,
-            is_own,
-            is_edit: true,
-        });
-    }
-
-    // A reply is otherwise an ordinary message: the body is the reply text and
-    // the quote lives in a separate event. Falling through to the normal path
-    // shows the reply's own text, which is what the reader wants. Rendering the
-    // quote marker here instead would replace every reply with the word "reply".
-
-    Some(Message {
-        room_id: room_id.to_string(),
-        event_id,
-        sender,
-        body: renderable_body(&message.content.msgtype),
-        decrypted,
-        timestamp,
-        is_own,
-        is_edit: false,
-    })
-}
-
-/// Reduces a sync event to a message content, discarding everything else.
-///
-/// Reactions are their own event type rather than a relation on a message, so
-/// they are recognised here instead of in the caller.
-fn message_content(
-    raw: AnySyncTimelineEvent,
-) -> Option<OriginalSyncMessageLikeEvent<RoomMessageEventContent>> {
     let AnySyncTimelineEvent::MessageLike(message_like) = raw else {
         // State events change names and avatars; they are not timeline rows.
         return None;
     };
 
+    // `sender`, `event_id` and `origin_server_ts` live on the event wrapper,
+    // not on its content, because they are cleartext even for encrypted events.
+    let timestamp = seconds(event.timestamp);
+
     match message_like {
-        AnySyncMessageLikeEvent::RoomMessage(event) => {
+        AnySyncMessageLikeEvent::Reaction(reaction) => {
+            reaction_of(room_id, reaction, own_user_id, timestamp).map(Rendered::Reaction)
+        }
+        AnySyncMessageLikeEvent::RoomMessage(message) => {
             // A redacted message has had its content stripped by the server.
             // Nothing is left to show.
-            event.as_original().cloned()
+            let message = message.as_original()?;
+            let sender = message.sender.to_string();
+            let is_own = sender == own_user_id;
+
+            if let Some(Relation::Replacement(replacement)) = &message.content.relates_to {
+                // The replacement event's own body is the edit marker
+                // (`* salut`); the text the reader wants is in `new_content`.
+                // Sending the marker would show a stream of `*` prefixed stale
+                // texts.
+                return Some(Rendered::Edit(Edit {
+                    room_id: room_id.to_string(),
+                    target_event_id: replacement.event_id.to_string(),
+                    event_id: message.event_id.to_string(),
+                    sender,
+                    body: replacement.new_content.msgtype.body().to_string(),
+                    decrypted: true,
+                    timestamp,
+                    is_own,
+                }));
+            }
+
+            // A reply is otherwise an ordinary message: the body is the reply
+            // text and the quote lives in a separate event. Falling through to
+            // the normal path shows the reply's own text, which is what the
+            // reader wants. Rendering the quote marker here instead would
+            // replace every reply with the word "reply".
+            Some(Rendered::Row(Message {
+                room_id: room_id.to_string(),
+                event_id: message.event_id.to_string(),
+                sender,
+                body: renderable_body(&message.content.msgtype),
+                decrypted: true,
+                timestamp,
+                is_own,
+            }))
         }
-        // `m.reaction` carries the emoji and the annotated event id, not text.
-        // Handled by `reaction_from_event`, which is a separate entry point
-        // because a reaction is not a row.
-        AnySyncMessageLikeEvent::Reaction(_) => None,
         _ => None,
     }
 }
 
-/// Extracts an annotation from a reaction event.
+/// The annotation half of [`render_event`].
 ///
-/// Returns `None` for anything else, so the caller can try this and the
-/// message path without matching twice.
-pub fn reaction_from_event(
+/// Split out because it is the only shape whose content is not a message, and
+/// because its `key` is the one field a sender controls outright.
+fn reaction_of(
     room_id: &str,
-    event: &TimelineEvent,
+    reaction: SyncMessageLikeEvent<ReactionEventContent>,
     own_user_id: &str,
+    timestamp: u64,
 ) -> Option<Reaction> {
-    let raw: AnySyncTimelineEvent = match &event.kind {
-        TimelineEventKind::Decrypted(decrypted_event) => {
-            decrypted_event.event.cast_ref().deserialize().ok()?
-        }
-        TimelineEventKind::PlainText { event } => event.deserialize().ok()?,
-        // A reaction that stayed encrypted is unreadable, not absent: the row it
-        // would have annotated is missing a count. There is no emoji to render,
-        // so there is nothing honest to show.
-        TimelineEventKind::UnableToDecrypt { .. } => return None,
-    };
-
-    let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(reaction)) = raw else {
-        return None;
-    };
     let original = reaction.as_original()?;
 
     // `key` is client-defined and the spec only says clients should render a
@@ -254,7 +276,7 @@ pub fn reaction_from_event(
         target_event_id: original.content.relates_to.event_id.to_string(),
         sender,
         key: original.content.relates_to.key.clone(),
-        timestamp: seconds(Some(original.origin_server_ts)),
+        timestamp,
         is_own,
     })
 }
@@ -282,7 +304,6 @@ fn undecryptable(room_id: &str, event: &TimelineEvent, utd_info: &UnableToDecryp
         decrypted: false,
         timestamp: seconds(event.timestamp),
         is_own: false,
-        is_edit: false,
     }
 }
 
@@ -351,12 +372,12 @@ fn seconds(timestamp: Option<MilliSecondsSinceUnixEpoch>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Message, REACTION_KEY_LIMIT, decrypt_reason, message_from_event, reaction_from_event,
+        Edit, Message, REACTION_KEY_LIMIT, Reaction, Rendered, decrypt_reason, render_event,
         renderable_body, seconds,
     };
     use aura_core::Event;
     use matrix_sdk::deserialized_responses::{TimelineEvent, UnableToDecryptReason};
-    use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 
     fn sync_event(content: serde_json::Value) -> AnySyncTimelineEvent {
@@ -419,16 +440,66 @@ mod tests {
         }))
     }
 
+    /// The three shapes [`render_event`] can produce, without the guessing.
+    ///
+    /// Each helper asserts the shape it is named after, so a test that wanted a
+    /// row fails loudly if the parse starts handing back something else.
+    fn row_of(json: serde_json::Value) -> Message {
+        match render_event("!a:matrix.org", &timeline_event(json), "@me:matrix.org") {
+            Some(Rendered::Row(message)) => message,
+            other => panic!("expected a row, got {other:?}"),
+        }
+    }
+
+    fn edit_of(json: serde_json::Value) -> Edit {
+        match render_event("!a:matrix.org", &timeline_event(json), "@me:matrix.org") {
+            Some(Rendered::Edit(edit)) => edit,
+            other => panic!("expected an edit, got {other:?}"),
+        }
+    }
+
+    fn annotation_of(json: serde_json::Value) -> Option<Reaction> {
+        annotation_of_json(&timeline_event(json))
+    }
+
+    fn annotation_of_json(event: &TimelineEvent) -> Option<Reaction> {
+        match render_event("!a:matrix.org", event, "@me:matrix.org") {
+            Some(Rendered::Reaction(reaction)) => Some(reaction),
+            Some(other) => panic!("expected a reaction, got {other:?}"),
+            None => None,
+        }
+    }
+
+    fn message_event(content: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$e1",
+            "sender": "@ana:matrix.org",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": content
+        })
+    }
+
     /// A reaction's whole value is the two ids it joins.
     ///
     /// Rendering `👍` without knowing which message it belongs to would attach it
     /// to whichever row happened to be next, which is worse than dropping it.
     #[test]
     fn a_reaction_carries_the_message_it_annotates() {
-        let event = reaction_event("👍", "$original:matrix.org");
-
-        let reaction = reaction_from_event("!a:matrix.org", &event, "@me:matrix.org")
-            .expect("a reaction event parses");
+        let reaction = annotation_of(serde_json::json!({
+            "type": "m.reaction",
+            "event_id": "$reaction:matrix.org",
+            "sender": "@ana:matrix.org",
+            "origin_server_ts": 1_700_000_100,
+            "content": {
+                "m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "event_id": "$original:matrix.org",
+                    "key": "👍"
+                }
+            }
+        }))
+        .expect("a reaction event parses");
 
         assert_eq!(reaction.target_event_id, "$original:matrix.org");
         assert_eq!(reaction.key, "👍");
@@ -440,10 +511,15 @@ mod tests {
     /// The reader's own reaction is the one they need to find again.
     #[test]
     fn the_readers_own_reaction_is_flagged() {
-        let event = reaction_event("🎉", "$original:matrix.org");
-
-        let reaction = reaction_from_event("!a:matrix.org", &event, "@ana:matrix.org")
-            .expect("a reaction event parses");
+        let reaction = render_event(
+            "!a:matrix.org",
+            &reaction_event("🎉", "$original:matrix.org"),
+            "@ana:matrix.org",
+        )
+        .expect("a reaction event parses");
+        let Rendered::Reaction(reaction) = reaction else {
+            panic!("a reaction event is not a row")
+        };
 
         assert!(reaction.is_own, "the annotation was sent by the reader");
     }
@@ -451,12 +527,14 @@ mod tests {
     /// A reaction is not a row, and never becomes one.
     #[test]
     fn a_reaction_is_not_a_message() {
-        let event = reaction_event("👍", "$original:matrix.org");
-
-        assert!(
-            message_from_event("!a:matrix.org", &event, "@me:matrix.org").is_none(),
-            "an annotation has no body, so it must not appear in the timeline"
-        );
+        match render_event(
+            "!a:matrix.org",
+            &reaction_event("👍", "$x"),
+            "@me:matrix.org",
+        ) {
+            Some(Rendered::Reaction(_)) => {}
+            other => panic!("an annotation is its own shape, got {other:?}"),
+        }
     }
 
     /// `key` is client-defined, so it is the one field a hostile client can
@@ -471,7 +549,7 @@ mod tests {
         let event = reaction_event(&"x".repeat(REACTION_KEY_LIMIT + 1), "$original:matrix.org");
 
         assert!(
-            reaction_from_event("!a:matrix.org", &event, "@me:matrix.org").is_none(),
+            annotation_of_json(&event).is_none(),
             "an oversized key is not a reaction worth rendering"
         );
     }
@@ -482,7 +560,7 @@ mod tests {
         let event = reaction_event("👍", "$original:matrix.org");
 
         assert!(
-            reaction_from_event("!a:matrix.org", &event, "@me:matrix.org").is_some(),
+            annotation_of_json(&event).is_some(),
             "the ceiling must not reject the one- and two-codepoint keys that are all
              any real client sends"
         );
@@ -527,21 +605,58 @@ mod tests {
         );
     }
 
+    /// An edit names the message it rewrites, not its own event id.
+    ///
+    /// This is the whole point of the shape: `$e0`'s body is `* salut`, the edit
+    /// marker plus the stale text, and the row the reader already has is `$e0`.
     #[test]
     fn an_edit_shows_the_new_text_not_the_edit_marker() {
-        let content = content_of(&sync_event(serde_json::json!({
+        let edit = edit_of(message_event(serde_json::json!({
             "msgtype": "m.text",
             "body": "* salut",
             "m.new_content": { "msgtype": "m.text", "body": "salut Ana" },
             "m.relates_to": { "rel_type": "m.replace", "event_id": "$e0" }
         })));
 
-        let Some(Relation::Replacement(replacement)) = &content.relates_to else {
-            panic!("expected a replacement relation")
-        };
-        // This is the whole point: `$e0`'s body is `* salut`, which is the edit
-        // marker plus the stale text. The text a user wants is `new_content`.
-        assert_eq!(replacement.new_content.msgtype.body(), "salut Ana");
+        assert_eq!(edit.target_event_id, "$e0");
+        assert_eq!(edit.body, "salut Ana");
+        assert_eq!(edit.event_id, "$e1");
+        assert_eq!(edit.sender, "@ana:matrix.org");
+        assert!(!edit.is_own, "someone else corrected their message");
+    }
+
+    /// The regression this shape exists to prevent: an edit used to come back
+    /// as a `Message`, and the wire event it built was `Event::Message`, so the
+    /// same author appeared twice saying the same thing twice.
+    #[test]
+    fn an_edit_is_never_a_row() {
+        let rendered = render_event(
+            "!a:matrix.org",
+            &timeline_event(message_event(serde_json::json!({
+                "msgtype": "m.text",
+                "body": "* salut",
+                "m.new_content": { "msgtype": "m.text", "body": "salut Ana" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$e0" }
+            }))),
+            "@me:matrix.org",
+        );
+
+        assert!(
+            matches!(rendered, Some(Rendered::Edit(_))),
+            "a replacement must not be rendered as its own line"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_message_still_becomes_a_row() {
+        let row = row_of(message_event(serde_json::json!({
+            "msgtype": "m.text",
+            "body": "salut"
+        })));
+
+        assert_eq!(row.body, "salut");
+        assert_eq!(row.event_id, "$e1");
+        assert_eq!(row.timestamp, seconds(Some(ms(1_700_000_100))));
     }
 
     #[test]
@@ -642,7 +757,6 @@ mod tests {
             decrypted: true,
             timestamp: 1_700_000_000,
             is_own: false,
-            is_edit: false,
         }
     }
 }

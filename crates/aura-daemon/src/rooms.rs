@@ -217,9 +217,15 @@ pub async fn collect_facts(room: &Room, activity: &Activity) -> RoomFacts {
     let latest = room.latest_event();
     let (preview, last_activity) = match &latest {
         LatestEventValue::Remote(timeline_event) => (
-            messages::message_from_event(&room_id, timeline_event, room.own_user_id().as_str())
-                .filter(|message| message.has_body())
-                .map(|message| message.body),
+            messages::render_event(&room_id, timeline_event, room.own_user_id().as_str()).and_then(
+                |rendered| match rendered {
+                    // An edit as the newest event still says what the room is
+                    // about, and it is more current than the text it replaced.
+                    messages::Rendered::Row(message) if message.has_body() => Some(message.body),
+                    messages::Rendered::Edit(edit) => Some(edit.body),
+                    _ => None,
+                },
+            ),
             timeline_event
                 .timestamp
                 .map_or(0, |stamp| u64::from(stamp.get()) / 1000),

@@ -64,6 +64,13 @@ const HISTORY: usize = 500;
 /// otherwise grow with the account rather than with what is on screen.
 const PENDING_REACTIONS: usize = 500;
 
+/// How many corrections may wait for a message that has not arrived.
+///
+/// The same bound as [`PENDING_REACTIONS`], for the same reason: an edit
+/// arrives for every joined room while only one is open, so a table that grew
+/// with the account would outlive whatever it was waiting for.
+const PENDING_EDITS: usize = 500;
+
 /// How many annotations a single message may hold.
 ///
 /// A ceiling rather than a policy: `key` is client-defined, so one hostile
@@ -88,6 +95,24 @@ pub struct Reaction {
     pub sender: String,
     pub key: String,
     pub is_own: bool,
+}
+
+/// One correction to an already-rendered message.
+///
+/// Carried on its own rather than as a row, which is the whole point: the
+/// reader wants the *same* line showing different text, and a second line from
+/// the same author is what a message-shaped edit renders as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    /// The edit event's own id, so a resync redelivering it is a no-op.
+    pub event_id: String,
+    pub sender: String,
+    /// The replacement text, already unwrapped from the edit marker.
+    pub body: String,
+    /// Whether the replacement itself was readable. An edit applied to a row
+    /// that failed to decrypt has to clear that row's placeholder, or the new
+    /// text is written and never shown.
+    pub decrypted: bool,
 }
 
 /// One rendered line in the timeline.
@@ -151,6 +176,17 @@ impl Message {
             return;
         }
         self.reactions.push(reaction);
+    }
+
+    /// Replaces this message's text with a later version of it.
+    ///
+    /// The event id is deliberately untouched: the row is still the same
+    /// event, and identity is what a second edit or a resync has to find it by.
+    pub fn rewrite(&mut self, edit: Edit) {
+        // Never downgrade a row that already decrypted. An edit that arrived
+        // readable is the one that can clear a placeholder, not the reverse.
+        self.decrypted |= edit.decrypted;
+        self.body = edit.body;
     }
 
     /// Builds a message from a daemon event.
@@ -244,6 +280,12 @@ pub struct App {
     /// runs. Oldest first, which is the right direction -- the newest reactions
     /// are the ones a live conversation still needs.
     pending_reactions: VecDeque<(String, Reaction)>,
+    /// Corrections waiting on a row, keyed by the message they rewrite.
+    ///
+    /// Same shape as the reaction table for the same reason: an edit can arrive
+    /// before the message it points at, and dropping it would leave the row
+    /// showing text the sender has already retracted.
+    pending_edits: VecDeque<(String, Edit)>,
 
     /// Room the user last opened, sent to the daemon so it knows what is on
     /// screen and can suppress the matching notification.
@@ -284,6 +326,7 @@ impl App {
             scrollback: 0,
             timelines: HashMap::new(),
             pending_reactions: VecDeque::new(),
+            pending_edits: VecDeque::new(),
             focused_room: None,
             composer: String::new(),
             composer_cursor: 0,
@@ -361,6 +404,7 @@ impl App {
     /// report focus, and looking it up twice would be wasteful on the hot path.
     pub fn push_message(&mut self, mut message: Message, room_id: &str) {
         self.attach_waiting_reactions(&mut message);
+        self.attach_waiting_edits(&mut message);
 
         let timeline = self.timelines.entry(room_id.to_string()).or_default();
         timeline.push_back(message);
@@ -390,6 +434,29 @@ impl App {
             }
         }
         self.pending_reactions = still_waiting;
+    }
+
+    /// Rewrites this message with every correction waiting on it, leaving the
+    /// rest queued.
+    ///
+    /// Draining rather than matching once: several corrections can point at the
+    /// same row, and they are applied in arrival order so the last one wins --
+    /// which is the only order the sender's successive edits ever had.
+    fn attach_waiting_edits(&mut self, message: &mut Message) {
+        if self.pending_edits.is_empty() {
+            return;
+        }
+
+        let mut still_waiting = VecDeque::new();
+        let mut waited = std::mem::take(&mut self.pending_edits);
+        for (target, edit) in waited.drain(..) {
+            if target == message.event_id {
+                message.rewrite(edit);
+            } else {
+                still_waiting.push_back((target, edit));
+            }
+        }
+        self.pending_edits = still_waiting;
     }
 
     /// Applies an annotation, now or as soon as the message it points at lands.
@@ -428,6 +495,43 @@ impl App {
         // arriving right now, and neither is worth holding forever.
         while self.pending_reactions.len() > PENDING_REACTIONS {
             self.pending_reactions.pop_front();
+        }
+    }
+
+    /// Rewrites a message, now or as soon as the message it points at lands.
+    ///
+    /// An edit for a row nobody has is not a mistake: the row it corrects can be
+    /// older than the sync window, or still in flight from backfill. Queuing it
+    /// is what stops an edit arriving a moment early from disappearing.
+    pub fn apply_edit(&mut self, target: &str, edit: Edit) {
+        if let Some(message) = self
+            .timelines
+            .values_mut()
+            .flat_map(|timeline| timeline.iter_mut())
+            .find(|message| message.event_id == target)
+        {
+            message.rewrite(edit);
+            self.dirty = true;
+            return;
+        }
+
+        // Already queued for the same correction: a resync redelivering an edit
+        // would otherwise push a second copy, and both would then be applied to
+        // the row when it finally arrives. Harmless, but it costs a scan of the
+        // table on every redelivery.
+        if self
+            .pending_edits
+            .iter()
+            .any(|(waiting, queued)| waiting == target && queued.event_id == edit.event_id)
+        {
+            return;
+        }
+
+        self.pending_edits.push_back((target.to_string(), edit));
+        // Oldest first: a correction nobody ever claims is worth less than one
+        // arriving right now, and neither is worth holding forever.
+        while self.pending_edits.len() > PENDING_EDITS {
+            self.pending_edits.pop_front();
         }
     }
 
@@ -470,33 +574,46 @@ impl App {
             self.attach_waiting_reactions(message);
         }
 
-        let timeline = self.timelines.entry(room_id.to_string()).or_default();
+        let mut rows = {
+            let timeline = self.timelines.entry(room_id.to_string()).or_default();
+            let merged: Vec<Message> = timeline.drain(..).chain(incoming).collect();
 
-        let merged: Vec<Message> = timeline.drain(..).chain(incoming).collect();
-
-        // First occurrence wins for the row itself. The live rows come first in
-        // the chain, so a backfilled copy of an event the TUI already has is the
-        // one dropped -- but its annotations are not dropped with it, since the
-        // two copies can have been annotated independently before they met here.
-        let mut seen: HashMap<String, usize> = HashMap::with_capacity(merged.len());
-        let mut rows: Vec<Message> = Vec::with_capacity(merged.len());
-        for message in merged {
-            match seen.get(&message.event_id) {
-                Some(&index) => {
-                    for reaction in message.reactions {
-                        rows[index].attach(reaction);
+            // First occurrence wins for the row itself. The live rows come first
+            // in the chain, so a backfilled copy of an event the TUI already has
+            // is the one dropped -- but its annotations are not dropped with it,
+            // since the two copies can have been annotated independently before
+            // they met here.
+            let mut seen: HashMap<String, usize> = HashMap::with_capacity(merged.len());
+            let mut rows: Vec<Message> = Vec::with_capacity(merged.len());
+            for message in merged {
+                match seen.get(&message.event_id) {
+                    Some(&index) => {
+                        for reaction in message.reactions {
+                            rows[index].attach(reaction);
+                        }
+                    }
+                    None => {
+                        seen.insert(message.event_id.clone(), rows.len());
+                        rows.push(message);
                     }
                 }
-                None => {
-                    seen.insert(message.event_id.clone(), rows.len());
-                    rows.push(message);
-                }
             }
+
+            // Stable, so two events sharing a timestamp keep their arrival order.
+            rows.sort_by_key(|message| message.timestamp);
+            rows
+        };
+
+        // Backfill is the usual thing that finally supplies a row an earlier
+        // live correction was pointing at, so the wait table is drained here
+        // too. After the dedup, not before: a correction applied to a copy that
+        // then loses the merge would leave the surviving row showing the old
+        // text, and there would be no second chance to apply it.
+        for message in &mut rows {
+            self.attach_waiting_edits(message);
         }
 
-        // Stable, so two events sharing a timestamp keep their arrival order.
-        rows.sort_by_key(|message| message.timestamp);
-
+        let timeline = self.timelines.entry(room_id.to_string()).or_default();
         timeline.extend(rows);
         while timeline.len() > HISTORY {
             timeline.pop_front();
@@ -1381,8 +1498,8 @@ fn compact(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, Connection, Effect, HISTORY, Message, PENDING_REACTIONS, Pane, Reaction, Styles,
-        compact, render_messages,
+        App, Connection, Edit, Effect, HISTORY, Message, PENDING_EDITS, PENDING_REACTIONS, Pane,
+        Reaction, Styles, compact, render_messages,
     };
     use crate::keymap::{Action, Key, Mode};
     use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
@@ -1474,6 +1591,15 @@ mod tests {
             sender: sender.into(),
             key: key.into(),
             is_own,
+        }
+    }
+
+    fn edit(event_id: &str, body: &str) -> Edit {
+        Edit {
+            event_id: event_id.into(),
+            sender: "@ana:matrix.org".into(),
+            body: body.into(),
+            decrypted: true,
         }
     }
 
@@ -1607,6 +1733,151 @@ mod tests {
             app.pending_reactions
                 .iter()
                 .any(|(target, _)| target == &format!("$never-{}", PENDING_REACTIONS + 9)),
+            "and the newest is still held"
+        );
+    }
+
+    /// The whole point of the shape: the reader's line changes, and nothing
+    /// new appears above or below it.
+    #[test]
+    fn an_edit_rewrites_the_message_it_points_at() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert_eq!(messages.len(), 1, "an edit is not a new line");
+        assert_eq!(messages[0].body, "salut Ana");
+        assert_eq!(
+            messages[0].event_id, "$m1",
+            "the row is still the event it always was"
+        );
+    }
+
+    /// An edit whose target is older than the sync window, or still in flight,
+    /// is not a mistake. Dropping it would leave the row showing text the sender
+    /// has already retracted.
+    #[test]
+    fn an_edit_arriving_before_its_message_waits_for_it() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+        assert!(
+            app.messages("!a").is_none(),
+            "nothing to rewrite yet, and no fake row either"
+        );
+
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        let messages = app.messages("!a").expect("the message has landed");
+        assert_eq!(messages.len(), 1, "still one line, with the new text");
+        assert_eq!(messages[0].body, "salut Ana");
+    }
+
+    /// Backfill is the usual thing that finally supplies a row an earlier live
+    /// correction was pointing at, so the merge has to drain the wait table too.
+    #[test]
+    fn an_edit_waiting_when_history_arrives_lands_on_the_backfilled_row() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        app.apply_edit("$old", edit("$e1", "corrected"));
+        app.merge_history("!a", vec![row("$old", 1, "stale")]);
+
+        let messages = app.messages("!a").expect("backfill landed");
+        assert_eq!(messages[0].body, "corrected");
+    }
+
+    /// Backfill overlaps what already arrived, and the older copy loses. An
+    /// edit applied to the copy that then loses the merge would vanish with it,
+    /// which is why the wait table is drained after the dedup.
+    #[test]
+    fn an_edit_lands_on_the_surviving_row_after_a_backfill_merge() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+        // A resync delivering an edit before a duplicate of the row it targets.
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+
+        app.merge_history("!a", vec![row("$m1", 1, "salut")]);
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert_eq!(messages.len(), 1, "the merge keeps one copy");
+        assert_eq!(
+            messages[0].body, "salut Ana",
+            "the copy that lost kept the edit"
+        );
+    }
+
+    /// A resync redelivers the batch it just delivered. Re-applying is harmless
+    /// for one edit, but the wait table would grow a copy every time.
+    #[test]
+    fn the_same_edit_delivered_twice_is_a_no_op() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+
+        assert_eq!(app.pending_edits.len(), 1, "one queued correction, not two");
+    }
+
+    /// Two corrections to the same message are the sender changing their mind;
+    /// the last one wins, in the order they arrived.
+    #[test]
+    fn successive_edits_stack_in_arrival_order() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+        app.apply_edit("$m1", edit("$e2", "salut Ana, comment ça va ?"));
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert_eq!(messages[0].body, "salut Ana, comment ça va ?");
+    }
+
+    /// A row that failed to decrypt shows a placeholder, so an edit applied to
+    /// it has to clear that flag or the replacement text is written and never
+    /// shown.
+    #[test]
+    fn an_edit_can_clear_a_decryption_placeholder() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let mut placeholder = row("$m1", 1, "");
+        placeholder.decrypted = false;
+        app.push_message(placeholder, "!a");
+
+        app.apply_edit("$m1", edit("$e1", "salut Ana"));
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert!(messages[0].decrypted, "the replacement itself decrypted");
+        assert_eq!(messages[0].body, "salut Ana");
+    }
+
+    /// The wait table is bounded, and the newest corrections are the ones kept.
+    #[test]
+    fn waiting_edits_are_bounded_and_drop_the_oldest() {
+        // Edits arrive for every joined room while only one is open, so a
+        // correction whose message never arrives would otherwise accumulate for
+        // as long as the TUI runs.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        for index in 0..(PENDING_EDITS + 10) {
+            app.apply_edit(
+                &format!("$never-{index}"),
+                edit(&format!("$e{index}"), "waiting"),
+            );
+        }
+
+        assert_eq!(app.pending_edits.len(), PENDING_EDITS);
+        assert!(
+            !app.pending_edits
+                .iter()
+                .any(|(target, _)| target == "$never-0"),
+            "the oldest waiting correction is the one released"
+        );
+        assert!(
+            app.pending_edits
+                .iter()
+                .any(|(target, _)| target == &format!("$never-{}", PENDING_EDITS + 9)),
             "and the newest is still held"
         );
     }

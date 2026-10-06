@@ -182,7 +182,7 @@ async fn serve_client(
                         // A reply goes to the client that asked, never to every
                         // attached client. Broadcasting it would reset the room
                         // selection in unrelated TUIs on other monitors.
-                        if let Some(event) = outcome.reply {
+                        for event in outcome.reply {
                             let mut line = Vec::new();
                             encode(&mut line, &event)?;
                             if write_half.write_all(&line).await.is_err() {
@@ -267,8 +267,13 @@ where
 struct Outcome {
     /// The new focus visibility, if the command changed it.
     visibility: Option<bool>,
-    /// An event for the requesting client alone.
-    reply: Option<Event>,
+    /// Events for the requesting client alone.
+    ///
+    /// A list because one command can legitimately need more than one: history
+    /// arrives as a batch of rows plus the edits that rewrite some of them, and
+    /// folding those into a single event would mean a wire type whose only
+    /// caller had to know the ordering rules.
+    reply: Vec<Event>,
 }
 
 /// Applies one command.
@@ -284,7 +289,7 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             // ones on a different monitor reading a different room -- onto
             // whichever room this one happened to ask about.
             Ok(Outcome {
-                reply: Some(Event::Snapshot(Box::new(snapshot(hub).await))),
+                reply: vec![Event::Snapshot(Box::new(snapshot(hub).await))],
                 ..Outcome::default()
             })
         }
@@ -333,7 +338,7 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
         // looking at a different room, and a batch of fifty rows landing in a
         // room nobody opened is pure noise.
         Command::History { room_id } => Ok(Outcome {
-            reply: Some(backfill(&hub.client, &room_id).await?),
+            reply: backfill(&hub.client, &room_id).await?,
             ..Outcome::default()
         }),
     }
@@ -457,7 +462,7 @@ fn history_options() -> MessagesOptions {
 /// for a quiet room -- the preview line from the room list and nothing else.
 /// Backward from the end of the accessible timeline, which is the newest thing
 /// the server will show us.
-async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Event> {
+async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Vec<Event>> {
     let Some(room) = lookup(client, room_id) else {
         anyhow::bail!("cannot load history for {room_id}: the room is not joined");
     };
@@ -473,22 +478,44 @@ async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Event> {
 
     // `/messages` returns newest-first; a timeline reads oldest-first, and
     // reversing here means the TUI can prepend the batch without re-sorting.
-    let mut messages: Vec<messages::Message> = batch
+    let mut batch: Vec<messages::Rendered> = batch
         .chunk
         .iter()
-        .filter_map(|event| messages::message_from_event(room_id, event, own_user_id))
-        .filter(|message| message.has_body())
+        .filter_map(|event| messages::render_event(room_id, event, own_user_id))
         .collect();
-    messages.reverse();
+    batch.reverse();
 
-    tracing::debug!(room_id, count = messages.len(), "backfilled history");
-    Ok(Event::History {
+    // Rows first, edits after: an edit can only rewrite a row, and handing them
+    // over in the other order would leave the TUI queueing an edit for a line it
+    // is about to receive anyway.
+    let mut events = Vec::new();
+    let mut messages = Vec::new();
+    let mut edits = Vec::new();
+    for rendered in batch {
+        match rendered {
+            messages::Rendered::Row(message) if message.has_body() => messages.push(message),
+            messages::Rendered::Edit(edit) => edits.push(edit),
+            // A blank row, or a reaction: the reader's own reactions are not
+            // part of history, and a blank row is nothing to prepend.
+            _ => {}
+        }
+    }
+
+    tracing::debug!(
+        room_id,
+        count = messages.len(),
+        edits = edits.len(),
+        "backfilled history"
+    );
+    events.push(Event::History {
         room_id: room_id.to_string(),
         messages: messages
             .iter()
             .map(messages::Message::to_timeline_message)
             .collect(),
-    })
+    });
+    events.extend(edits.into_iter().map(|edit| edit.to_event()));
+    Ok(events)
 }
 
 /// Resolves a room id from the wire into a room the client still holds.

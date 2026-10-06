@@ -197,9 +197,13 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [x] **envoi de messages** : `Command::Send` → `room.send()`, réponse `Event::Sent`, echo optimiste
   - [x] **backfill** : `Command::History` au premier clic sur une room vide, 50 lignes
     fusionnées par event-id (overlap `/sync`/`/messages`) et triées par timestamp
-  - [x] **réactions** : `Event::Reaction` plié dans la ligne cible, rendu groupé par clé
-    (`👍 ×2`), file d'attente bornée pour une réaction arrivée avant son message
-    — **l'envoi reste absent**
+  - [x] **réactions reçues** : `Event::Reaction` plié dans la ligne cible, rendu
+    groupé par clé (`👍 ×2`), file d'attente bornée pour une réaction arrivée avant
+    son message — **l'envoi reste absent**
+  - [x] **edits** : `m.replace` reconnu comme une *correction* et non comme une
+    ligne ; `render_event` renvoie `Rendered::{Row,Edit,Reaction}` en une seule
+    passe, `Event::Edit` réécrit le corps de la ligne cible, file d'attente bornée
+    pour un edit arrivé avant son message
 - [ ] **Phase 2** — UX vim : keymap modal, motions, composer unicode, edit/reply/react/redact
 - [ ] **Phase 3** — E2EE : chiffrement, cross-signing, déchiffrement, flow SasV1
 - [x] **Phase 4** — Omarchy : plugin QML de bar
@@ -210,8 +214,8 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [ ] **installation réelle** dans `~/.config/omarchy/plugins/` (non écrite sans approbation)
 - [ ] **Phase 5** — Polish : fuzzy, markdown, threads, `/` autocomplete, images
 
-État vérifié : `cargo test --workspace` = **218 tests verts** (24 core, 56 daemon,
-37 theme, 100 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
+État vérifié : `cargo test --workspace` = **228 tests verts** (24 core, 58 daemon,
+37 theme, 108 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
 warning** ; `cargo fmt --all` appliqué. `node omarchy/aura.matrix/tests/model.test.mjs`
 = 10 verts. `qmllint` : 35 avertissements, tous de la même classe que ceux des
 plugins first-party (`Style.font.*` / `bar` en `QObject`).
@@ -229,12 +233,7 @@ Phase 1 est livrée côté code. Ce qui reste, dans l'ordre :
    ReactionEventContent::new(Annotation::new(..)))`, et le basculement (une
    seconde fois = retirer) qui exige de connaître l'event-id de sa propre
    annotation.
-2. **Les edits sont cassés en silence.** `message_from_event` renvoie le corps
-   remplacement d'un `m.replace` avec `is_edit: true`, mais `is_edit` n'est ni
-   transmis par `Event::Message` ni lu par le TUI : une édition apparaît donc
-   comme un *second* message du même auteur. Le champ existe côté daemon, le
-   chemin de fusion côté TUI n'existe pas.
-3. **Validation Matrix réelle.** C'est le seul vrai blocage : `aura doctor`
+2. **Validation Matrix réelle.** C'est le seul vrai blocage : `aura doctor`
    confirme qu'aucune `session.json` n'existe sur cette machine, donc login,
    sync, backfill, E2EE et déchiffrement n'ont été validés que par tests.
 
@@ -333,7 +332,8 @@ vraiment — c'est le test qui a débusqué le bug 2 ci-dessus.
 - `session::{load_session, save_session, forget_session, restore, login}`.
   `login` demande le refresh token (`request_refresh_token`), sinon le SDK le
   jette et la session devient inexpirable.
-- `messages.rs` : un événement de timeline → texte affichable.
+- `messages.rs` : `render_event` → `Rendered::{Row, Edit, Reaction}`, une seule
+  désérialisation pour les trois formes qu'un événement peut prendre.
 - `rooms.rs` : `collect_facts` lit le SDK, `summarise` applique les règles de tri
   et de plafonnement, `build_status` produit le `Status` publié.
 - `sync.rs` : boucle `/sync` + publication conditionnelle du `status.json`.
@@ -395,8 +395,8 @@ types qui ont l'air identiques et ne s'unifient pas.
 
 ## 11. Tests
 
-Recompte vérifié le 2026-10-06 : `cargo test --workspace` → **190 verts** (24 core,
-47 daemon, 37 theme, 81 TUI, 1 watcher), `cargo clippy --workspace --all-targets`
+Recompte vérifié le 2026-10-06 : `cargo test --workspace` → **228 verts** (24 core,
+58 daemon, 37 theme, 108 TUI, 1 watcher), `cargo clippy --workspace --all-targets`
 → 0 warning.
 
 Les tests de `server.rs` ne compilaient pas du tout avant cette date — voir 12.
@@ -407,7 +407,8 @@ Ce que les tests refusent de laisser passer, et qui serait invisible à l'œil :
 - un `origin_server_ts` aberrant qui ferait passer une room en tête de liste ;
 - un TUI lent qui perdrait les messages récents au lieu des vieux ;
 - un avertissement de déchiffrement qui afficherait `MissingMegolmSession { .. }` ;
-- un message vide qui deviendrait une ligne de timeline.
+- un message vide qui deviendrait une ligne de timeline ;
+- une édition (`m.replace`) qui redeviendrait une *seconde* ligne du même auteur.
 
 ## 12. Piège : `cargo test` ≠ « le code compile » (corrigé le 2026-10-06)
 
