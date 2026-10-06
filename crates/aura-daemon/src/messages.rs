@@ -23,6 +23,14 @@ use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, OriginalSyncMessageLikeEvent,
 };
 
+/// The longest reaction key worth rendering.
+///
+/// `key` is client-defined: the spec only asks that a long one be "rendered in a
+/// sensible manner". Matrix reactions are one or two emoji, so anything past
+/// this is not a reaction a user applied, and letting it into the row would let
+/// a single event reflow every line under it.
+const REACTION_KEY_LIMIT: usize = 32;
+
 /// One rendered message, before it becomes an IPC event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -35,8 +43,44 @@ pub struct Message {
     pub is_own: bool,
     /// The event replaces an earlier message.
     pub is_edit: bool,
-    /// The event is an emoji reaction or annotation.
-    pub is_reaction: bool,
+}
+
+/// An annotation on an existing message, rather than a timeline row.
+///
+/// A reaction has no body and no place in the conversation's order, so it is
+/// carried separately and folded into the row it points at. Keeping it its own
+/// type is what stops it from being mistaken for a message: the previous code
+/// had `is_reaction: bool` on `Message`, permanently false and read by nobody,
+/// which is the shape a dropped feature leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub room_id: String,
+    /// The reaction event, not the message it annotates.
+    ///
+    /// The same annotation arrives twice whenever the client resyncs, so this is
+    /// what makes folding idempotent.
+    pub event_id: String,
+    /// The message being annotated.
+    pub target_event_id: String,
+    pub sender: String,
+    /// The emoji or short text exactly as sent.
+    pub key: String,
+    pub timestamp: u64,
+    pub is_own: bool,
+}
+
+impl Reaction {
+    pub fn to_event(&self) -> Event {
+        Event::Reaction {
+            room_id: self.room_id.clone(),
+            event_id: self.event_id.clone(),
+            target_event_id: self.target_event_id.clone(),
+            sender: self.sender.clone(),
+            key: self.key.clone(),
+            timestamp: self.timestamp,
+            is_own: self.is_own,
+        }
+    }
 }
 
 impl Message {
@@ -122,7 +166,6 @@ pub fn message_from_event(
             timestamp,
             is_own,
             is_edit: true,
-            is_reaction: false,
         });
     }
 
@@ -140,7 +183,6 @@ pub fn message_from_event(
         timestamp,
         is_own,
         is_edit: false,
-        is_reaction: false,
     })
 }
 
@@ -163,10 +205,58 @@ fn message_content(
             event.as_original().cloned()
         }
         // `m.reaction` carries the emoji and the annotated event id, not text.
-        // The TUI folds these into the target message, so no standalone row.
+        // Handled by `reaction_from_event`, which is a separate entry point
+        // because a reaction is not a row.
         AnySyncMessageLikeEvent::Reaction(_) => None,
         _ => None,
     }
+}
+
+/// Extracts an annotation from a reaction event.
+///
+/// Returns `None` for anything else, so the caller can try this and the
+/// message path without matching twice.
+pub fn reaction_from_event(
+    room_id: &str,
+    event: &TimelineEvent,
+    own_user_id: &str,
+) -> Option<Reaction> {
+    let raw: AnySyncTimelineEvent = match &event.kind {
+        TimelineEventKind::Decrypted(decrypted_event) => {
+            decrypted_event.event.cast_ref().deserialize().ok()?
+        }
+        TimelineEventKind::PlainText { event } => event.deserialize().ok()?,
+        // A reaction that stayed encrypted is unreadable, not absent: the row it
+        // would have annotated is missing a count. There is no emoji to render,
+        // so there is nothing honest to show.
+        TimelineEventKind::UnableToDecrypt { .. } => return None,
+    };
+
+    let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(reaction)) = raw else {
+        return None;
+    };
+    let original = reaction.as_original()?;
+
+    // `key` is client-defined and the spec only says clients should render a
+    // long one sensibly. Matrix emoji reactions are short, so an unreasonably
+    // long key is some other event type abusing the relation rather than a
+    // reaction, and dropping it is better than letting it reflow the row.
+    if original.content.relates_to.key.chars().count() > REACTION_KEY_LIMIT {
+        return None;
+    }
+
+    let sender = original.sender.to_string();
+    let is_own = sender == own_user_id;
+
+    Some(Reaction {
+        room_id: room_id.to_string(),
+        event_id: original.event_id.to_string(),
+        target_event_id: original.content.relates_to.event_id.to_string(),
+        sender,
+        key: original.content.relates_to.key.clone(),
+        timestamp: seconds(Some(original.origin_server_ts)),
+        is_own,
+    })
 }
 
 /// A placeholder row for an event the daemon could not decrypt.
@@ -193,7 +283,6 @@ fn undecryptable(room_id: &str, event: &TimelineEvent, utd_info: &UnableToDecryp
         timestamp: seconds(event.timestamp),
         is_own: false,
         is_edit: false,
-        is_reaction: false,
     }
 }
 
@@ -261,9 +350,12 @@ fn seconds(timestamp: Option<MilliSecondsSinceUnixEpoch>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Message, decrypt_reason, renderable_body, seconds};
+    use super::{
+        Message, REACTION_KEY_LIMIT, decrypt_reason, message_from_event, reaction_from_event,
+        renderable_body, seconds,
+    };
     use aura_core::Event;
-    use matrix_sdk::deserialized_responses::UnableToDecryptReason;
+    use matrix_sdk::deserialized_responses::{TimelineEvent, UnableToDecryptReason};
     use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
     use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 
@@ -300,6 +392,100 @@ mod tests {
         matrix_sdk::ruma::MilliSecondsSinceUnixEpoch(
             matrix_sdk::ruma::UInt::try_from(value).expect("fits in a u64"),
         )
+    }
+
+    /// A whole `m.reaction` event as a homeserver would deliver it.
+    fn timeline_event(json: serde_json::Value) -> TimelineEvent {
+        use matrix_sdk::ruma::serde::Raw;
+        let raw = Raw::from_json(
+            serde_json::value::to_raw_value(&json).expect("the fixture is serializable"),
+        );
+        TimelineEvent::from_plaintext_with_max_timestamp(raw, ms(1_700_000_100))
+    }
+
+    fn reaction_event(key: &str, target: &str) -> TimelineEvent {
+        timeline_event(serde_json::json!({
+            "type": "m.reaction",
+            "event_id": "$reaction:matrix.org",
+            "sender": "@ana:matrix.org",
+            "origin_server_ts": 1_700_000_100,
+            "content": {
+                "m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "event_id": target,
+                    "key": key
+                }
+            }
+        }))
+    }
+
+    /// A reaction's whole value is the two ids it joins.
+    ///
+    /// Rendering `👍` without knowing which message it belongs to would attach it
+    /// to whichever row happened to be next, which is worse than dropping it.
+    #[test]
+    fn a_reaction_carries_the_message_it_annotates() {
+        let event = reaction_event("👍", "$original:matrix.org");
+
+        let reaction = reaction_from_event("!a:matrix.org", &event, "@me:matrix.org")
+            .expect("a reaction event parses");
+
+        assert_eq!(reaction.target_event_id, "$original:matrix.org");
+        assert_eq!(reaction.key, "👍");
+        assert_eq!(reaction.event_id, "$reaction:matrix.org");
+        assert_eq!(reaction.sender, "@ana:matrix.org");
+        assert!(!reaction.is_own, "someone else reacted");
+    }
+
+    /// The reader's own reaction is the one they need to find again.
+    #[test]
+    fn the_readers_own_reaction_is_flagged() {
+        let event = reaction_event("🎉", "$original:matrix.org");
+
+        let reaction = reaction_from_event("!a:matrix.org", &event, "@ana:matrix.org")
+            .expect("a reaction event parses");
+
+        assert!(reaction.is_own, "the annotation was sent by the reader");
+    }
+
+    /// A reaction is not a row, and never becomes one.
+    #[test]
+    fn a_reaction_is_not_a_message() {
+        let event = reaction_event("👍", "$original:matrix.org");
+
+        assert!(
+            message_from_event("!a:matrix.org", &event, "@me:matrix.org").is_none(),
+            "an annotation has no body, so it must not appear in the timeline"
+        );
+    }
+
+    /// `key` is client-defined, so it is the one field a hostile client can
+    /// inflate at will.
+    ///
+    /// The spec only asks that a long key be rendered "in a sensible manner";
+    /// there is no sensible rendering of ten thousand characters in a row the
+    /// reader scrolls past, and letting it through would let one event decide
+    /// the width of every line under it.
+    #[test]
+    fn a_reaction_whose_key_could_be_a_paragraph_is_refused() {
+        let event = reaction_event(&"x".repeat(REACTION_KEY_LIMIT + 1), "$original:matrix.org");
+
+        assert!(
+            reaction_from_event("!a:matrix.org", &event, "@me:matrix.org").is_none(),
+            "an oversized key is not a reaction worth rendering"
+        );
+    }
+
+    /// A normal-length key still passes the same check.
+    #[test]
+    fn a_typical_reaction_key_survives_the_length_check() {
+        let event = reaction_event("👍", "$original:matrix.org");
+
+        assert!(
+            reaction_from_event("!a:matrix.org", &event, "@me:matrix.org").is_some(),
+            "the ceiling must not reject the one- and two-codepoint keys that are all
+             any real client sends"
+        );
     }
 
     #[test]
@@ -457,7 +643,6 @@ mod tests {
             timestamp: 1_700_000_000,
             is_own: false,
             is_edit: false,
-            is_reaction: false,
         }
     }
 }

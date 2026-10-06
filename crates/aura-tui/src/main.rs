@@ -284,6 +284,27 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 .collect();
             app.merge_history(room_id, rows);
         }
+        // Not a row: a reaction has no body and no place in the conversation's
+        // order, only on the message it points at. Applying it to the room's
+        // row list would add a line reading "👍" as though someone had said it.
+        Event::Reaction {
+            target_event_id,
+            event_id,
+            sender,
+            key,
+            is_own,
+            ..
+        } => {
+            app.apply_reaction(
+                target_event_id,
+                ui::Reaction {
+                    event_id: event_id.clone(),
+                    sender: sender.clone(),
+                    key: key.clone(),
+                    is_own: *is_own,
+                },
+            );
+        }
         Event::SyncError { message } => {
             // A status line, not a dialog: the daemon losing sync is something the
             // user may want to ignore for a while.
@@ -931,6 +952,7 @@ mod tests {
                 timestamp: 1,
                 decrypted: true,
                 is_own: false,
+                reactions: Vec::new(),
             },
             "!a:matrix.org",
         );

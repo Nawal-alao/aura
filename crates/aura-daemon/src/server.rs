@@ -767,6 +767,37 @@ mod tests {
         assert_eq!(messages[0].body, "salut");
     }
 
+    /// A reaction and its reply survive the wire.
+    ///
+    /// Separate from the row events for the same reason as `Event::History`: the
+    /// TUI and the daemon only ever share these bytes, and a target field that
+    /// did not round-trip would attach every emoji to the wrong message.
+    #[test]
+    fn a_reaction_survives_the_wire() {
+        let line = encode(&aura_core::Event::Reaction {
+            room_id: "!a:matrix.org".to_string(),
+            event_id: "$r:matrix.org".to_string(),
+            target_event_id: "$m1:matrix.org".to_string(),
+            sender: "@ana:matrix.org".to_string(),
+            key: "👍".to_string(),
+            timestamp: 1_700_000_000,
+            is_own: false,
+        });
+
+        let aura_core::Event::Reaction {
+            room_id,
+            target_event_id,
+            key,
+            ..
+        } = serde_json::from_slice(&line).expect("parse")
+        else {
+            panic!("expected a reaction event");
+        };
+        assert_eq!(room_id, "!a:matrix.org");
+        assert_eq!(target_event_id, "$m1:matrix.org");
+        assert_eq!(key, "👍", "an emoji must not be mangled in transit");
+    }
+
     /// A reply with no rows has to stay a valid, empty batch.
     ///
     /// A room whose history the server has forgotten is not an error, and

@@ -175,6 +175,7 @@ fn msg(sender: &str, body: &str, timestamp: u64, is_own: bool) -> Message {
         timestamp,
         decrypted: true,
         is_own,
+        reactions: Vec::new(),
     }
 }
 

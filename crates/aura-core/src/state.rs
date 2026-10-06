@@ -227,6 +227,28 @@ pub enum Event {
     VerificationNeeded { user_id: String },
     /// Nothing further to send; the client should ask for a snapshot.
     Heartbeat,
+    /// Someone annotated an existing message.
+    ///
+    /// Not a timeline row: a reaction has no body and no place in the
+    /// conversation's order, only on the message it points at. Clients fold it
+    /// into the row whose `event_id` matches `target_event_id`, which is why the
+    /// target travels with it -- a client that attached after the annotation was
+    /// sent has no row yet, and keeps the reaction queued until the backfill
+    /// brings one rather than inventing a row of its own.
+    Reaction {
+        room_id: String,
+        /// The reaction event itself, so the same annotation arriving twice
+        /// (a resync after a restart) does not become two thumbs.
+        event_id: String,
+        /// The message being annotated.
+        target_event_id: String,
+        sender: String,
+        /// The emoji or short text, exactly as sent.
+        key: String,
+        timestamp: u64,
+        #[serde(default)]
+        is_own: bool,
+    },
     /// Recent history for one room, oldest first, in reply to
     /// [`Command::History`].
     ///

@@ -56,6 +56,40 @@ const PAGE: u16 = 10;
 /// user notices.
 const HISTORY: usize = 500;
 
+/// How many annotations may wait for a message that has not arrived.
+///
+/// The same bound as [`HISTORY`], for the same reason: a waiting reaction is a
+/// message the TUI is holding on to. It is bounded on its own because reactions
+/// arrive for every joined room while only one is open, so the wait table would
+/// otherwise grow with the account rather than with what is on screen.
+const PENDING_REACTIONS: usize = 500;
+
+/// How many annotations a single message may hold.
+///
+/// A ceiling rather than a policy: `key` is client-defined, so one hostile
+/// client can emit as many distinct annotations for one message as it likes.
+/// Sixty-four is far past what a room ever shows -- the render groups by key, so
+/// the line stays one line -- and past it the row is being spammed rather than
+/// discussed.
+const REACTIONS_PER_MESSAGE: usize = 64;
+
+/// One annotation on a message.
+///
+/// Kept on the message it annotates rather than as a row of its own: a reaction
+/// has no body and no place in the conversation's order, so a standalone row
+/// would read as someone having said something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    /// The reaction event's own id.
+    ///
+    /// The same annotation is delivered again after any resync, and this is what
+    /// stops it from becoming a second thumbs-up.
+    pub event_id: String,
+    pub sender: String,
+    pub key: String,
+    pub is_own: bool,
+}
+
 /// One rendered line in the timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -69,9 +103,56 @@ pub struct Message {
     /// shows a placeholder rather than the ciphertext.
     pub decrypted: bool,
     pub is_own: bool,
+    /// Annotations applied to this message, in arrival order.
+    ///
+    /// A reaction can arrive before its target whenever a resync races the
+    /// timeline, so [`App::apply_reaction`] also keeps a side table; this field
+    /// only holds what has actually been attached.
+    pub reactions: Vec<Reaction>,
 }
 
 impl Message {
+    /// Adds an annotation to this message, or replaces the one it supersedes.
+    ///
+    /// Two distinct checks, because they are two distinct failures. A resync
+    /// redelivers the same event id, and a redaction-and-resend arrives with a
+    /// new one under the same sender and key. The first must not become a second
+    /// thumbs-up, and the second must not become a count of two either.
+    ///
+    /// The ceiling exists because `key` is client-defined: an event that keeps
+    /// inventing new keys would otherwise grow this row without limit, and one
+    /// message is not worth unbounded memory.
+    pub fn attach(&mut self, reaction: Reaction) {
+        // The exact same event, delivered again: a resync redelivers the whole
+        // batch, and a second copy here would show as two reactions from one
+        // person.
+        if self
+            .reactions
+            .iter()
+            .any(|queued| queued.event_id == reaction.event_id)
+        {
+            return;
+        }
+
+        // Same person, same emoji, a different event: the annotation was
+        // redacted and re-sent. Replacing rather than appending is what keeps
+        // the rendered count equal to the number of people who actually
+        // reacted.
+        if let Some(queued) = self
+            .reactions
+            .iter_mut()
+            .find(|queued| queued.sender == reaction.sender && queued.key == reaction.key)
+        {
+            *queued = reaction;
+            return;
+        }
+
+        if self.reactions.len() >= REACTIONS_PER_MESSAGE {
+            return;
+        }
+        self.reactions.push(reaction);
+    }
+
     /// Builds a message from a daemon event.
     ///
     /// Takes a reference so the caller can also read the room id off the same
@@ -93,6 +174,7 @@ impl Message {
                 timestamp: *timestamp,
                 decrypted: *decrypted,
                 is_own: *is_own,
+                reactions: Vec::new(),
             }),
             _ => None,
         }
@@ -112,6 +194,7 @@ impl Message {
             timestamp: message.timestamp,
             decrypted: message.decrypted,
             is_own: message.is_own,
+            reactions: Vec::new(),
         }
     }
 }
@@ -146,6 +229,21 @@ pub struct App {
     /// Bounded by [`HISTORY`] so a room that never gets opened cannot grow the
     /// process without limit.
     pub timelines: HashMap<String, VecDeque<Message>>,
+
+    /// Reactions whose target message has not arrived yet, in arrival order.
+    ///
+    /// Without this, an annotation delivered before its target -- the common case
+    /// on first attach, where a live reaction arrives before `/sync` brings the
+    /// message it points at -- would be dropped, and the user's own reaction would
+    /// vanish with no explanation. Attached by [`App::push_message`] and
+    /// [`App::merge_history`] once the row exists.
+    ///
+    /// Bounded by [`PENDING_REACTIONS`] rather than unbounded: reactions arrive
+    /// for every joined room, not only the one on screen, so an annotation whose
+    /// message never arrives would otherwise accumulate for as long as the TUI
+    /// runs. Oldest first, which is the right direction -- the newest reactions
+    /// are the ones a live conversation still needs.
+    pending_reactions: VecDeque<(String, Reaction)>,
 
     /// Room the user last opened, sent to the daemon so it knows what is on
     /// screen and can suppress the matching notification.
@@ -185,6 +283,7 @@ impl App {
             selected_room: 0,
             scrollback: 0,
             timelines: HashMap::new(),
+            pending_reactions: VecDeque::new(),
             focused_room: None,
             composer: String::new(),
             composer_cursor: 0,
@@ -260,13 +359,76 @@ impl App {
     ///
     /// The room id comes back because the caller needs it to decide whether to
     /// report focus, and looking it up twice would be wasteful on the hot path.
-    pub fn push_message(&mut self, message: Message, room_id: &str) {
+    pub fn push_message(&mut self, mut message: Message, room_id: &str) {
+        self.attach_waiting_reactions(&mut message);
+
         let timeline = self.timelines.entry(room_id.to_string()).or_default();
         timeline.push_back(message);
         while timeline.len() > HISTORY {
             timeline.pop_front();
         }
         self.dirty = true;
+    }
+
+    /// Attaches every reaction waiting on this message, leaving the rest queued.
+    ///
+    /// Draining the whole table rather than scanning for matches: the row may
+    /// have several annotations waiting on it, and leaving the unmatched ones
+    /// behind is what keeps the next row from finding its own.
+    fn attach_waiting_reactions(&mut self, message: &mut Message) {
+        if self.pending_reactions.is_empty() {
+            return;
+        }
+
+        let mut still_waiting = VecDeque::new();
+        let mut waited = std::mem::take(&mut self.pending_reactions);
+        for (target, reaction) in waited.drain(..) {
+            if target == message.event_id {
+                message.attach(reaction);
+            } else {
+                still_waiting.push_back((target, reaction));
+            }
+        }
+        self.pending_reactions = still_waiting;
+    }
+
+    /// Applies an annotation, now or as soon as the message it points at lands.
+    ///
+    /// Reactions are delivered before the message they annotate on a first
+    /// attach: the live event has already been forwarded while `/sync` is still
+    /// filling in what came before it. Dropping it here would make the user's own
+    /// reaction disappear the moment they close and reopen the room, which reads
+    /// as the reaction never having been sent.
+    pub fn apply_reaction(&mut self, target: &str, reaction: Reaction) {
+        if let Some(message) = self
+            .timelines
+            .values_mut()
+            .flat_map(|timeline| timeline.iter_mut())
+            .find(|message| message.event_id == target)
+        {
+            message.attach(reaction);
+            self.dirty = true;
+            return;
+        }
+
+        // Already queued for the same message: a resync redelivering an
+        // annotation would otherwise push a second copy into the table, and both
+        // would then land on the row when it finally arrives.
+        if self
+            .pending_reactions
+            .iter()
+            .any(|(waiting, queued)| waiting == target && queued.event_id == reaction.event_id)
+        {
+            return;
+        }
+
+        self.pending_reactions
+            .push_back((target.to_string(), reaction));
+        // Oldest first: an annotation nobody ever claims is worth less than one
+        // arriving right now, and neither is worth holding forever.
+        while self.pending_reactions.len() > PENDING_REACTIONS {
+            self.pending_reactions.pop_front();
+        }
     }
 
     /// Messages for a room, oldest first.
@@ -299,17 +461,38 @@ impl App {
         if incoming.is_empty() {
             return;
         }
+
+        // Waiting annotations attach here rather than only in `push_message`,
+        // because backfill is what usually brings the message an earlier live
+        // reaction was pointing at.
+        let mut incoming = incoming;
+        for message in &mut incoming {
+            self.attach_waiting_reactions(message);
+        }
+
         let timeline = self.timelines.entry(room_id.to_string()).or_default();
 
         let merged: Vec<Message> = timeline.drain(..).chain(incoming).collect();
 
-        // First occurrence wins. The live rows come first in the chain, so a
-        // backfilled copy of an event the TUI already has is the one dropped.
-        let mut seen = std::collections::HashSet::with_capacity(merged.len());
-        let mut rows: Vec<Message> = merged
-            .into_iter()
-            .filter(|message| seen.insert(message.event_id.clone()))
-            .collect();
+        // First occurrence wins for the row itself. The live rows come first in
+        // the chain, so a backfilled copy of an event the TUI already has is the
+        // one dropped -- but its annotations are not dropped with it, since the
+        // two copies can have been annotated independently before they met here.
+        let mut seen: HashMap<String, usize> = HashMap::with_capacity(merged.len());
+        let mut rows: Vec<Message> = Vec::with_capacity(merged.len());
+        for message in merged {
+            match seen.get(&message.event_id) {
+                Some(&index) => {
+                    for reaction in message.reactions {
+                        rows[index].attach(reaction);
+                    }
+                }
+                None => {
+                    seen.insert(message.event_id.clone(), rows.len());
+                    rows.push(message);
+                }
+            }
+        }
 
         // Stable, so two events sharing a timestamp keep their arrival order.
         rows.sort_by_key(|message| message.timestamp);
@@ -931,6 +1114,31 @@ fn utc_label(timestamp: u64) -> String {
 /// A message body is rendered as one line per source line: wrapping would need
 /// the pane width, which changes with every terminal resize, and a viewport that
 /// shifts under the cursor is worse than a long line the user can scroll.
+/// Reactions grouped by key, in first-seen order, with a count and whether the
+/// reader sent any of them.
+///
+/// Grouped rather than listed: three people reacting 👍 is one glyph with a
+/// number, not three identical emoji in a row. Order is first-seen rather than
+/// alphabetical so the line does not reorder itself when a new key arrives.
+fn reaction_summary(reactions: &[Reaction]) -> Vec<(&str, usize, bool)> {
+    let mut grouped: Vec<(&str, usize, bool)> = Vec::new();
+
+    for reaction in reactions {
+        match grouped
+            .iter_mut()
+            .find(|(key, _, _)| *key == reaction.key.as_str())
+        {
+            Some((_, count, own)) => {
+                *count += 1;
+                *own |= reaction.is_own;
+            }
+            None => grouped.push((&reaction.key, 1, reaction.is_own)),
+        }
+    }
+
+    grouped
+}
+
 fn render_messages(
     messages: &VecDeque<Message>,
     styles: &Styles,
@@ -976,6 +1184,29 @@ fn render_messages(
                 Line::from(Span::styled(format!("{indent}{part}"), body_style))
             };
             lines.push(line);
+        }
+
+        // Its own line rather than appended to the last body line. A reaction
+        // arrives seconds after the message was sent, and appending it would
+        // silently rewrite a line the reader has already finished -- or shift the
+        // wrap of a paragraph they are halfway through.
+        if !message.reactions.is_empty() {
+            let mut spans = vec![Span::styled(indent.clone(), styles.muted)];
+            for (key, count, own) in reaction_summary(&message.reactions) {
+                let label = if count > 1 {
+                    format!("{key} ×{count}")
+                } else {
+                    key.to_string()
+                };
+                // Highlighting the reader's own annotation is the whole point of
+                // showing counts: without it, finding the one you sent means
+                // reading every glyph on the line.
+                spans.push(Span::styled(
+                    format!("{label}  "),
+                    if own { styles.accent } else { styles.muted },
+                ));
+            }
+            lines.push(Line::from(spans));
         }
     }
 
@@ -1149,12 +1380,16 @@ fn compact(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, Connection, Effect, HISTORY, Message, Pane, compact};
+    use super::{
+        App, Connection, Effect, HISTORY, Message, PENDING_REACTIONS, Pane, Reaction, Styles,
+        compact, render_messages,
+    };
     use crate::keymap::{Action, Key, Mode};
     use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
     use aura_theme::Theme;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::collections::VecDeque;
 
     fn room(id: &str, name: &str, unread: u64, mentions: u64) -> RoomSummary {
         RoomSummary {
@@ -1204,6 +1439,7 @@ mod tests {
             timestamp: 1,
             decrypted,
             is_own: sender == "@me:matrix.org",
+            reactions: Vec::new(),
         }
     }
 
@@ -1216,6 +1452,7 @@ mod tests {
             timestamp,
             decrypted: true,
             is_own: false,
+            reactions: Vec::new(),
         }
     }
 
@@ -1229,6 +1466,202 @@ mod tests {
             timestamp: 1,
             is_own: sender == "@me:matrix.org",
         }
+    }
+
+    fn reaction(event_id: &str, sender: &str, key: &str, is_own: bool) -> Reaction {
+        Reaction {
+            event_id: event_id.into(),
+            sender: sender.into(),
+            key: key.into(),
+            is_own,
+        }
+    }
+
+    /// Flatten one rendered line back to text, for assertions on layout.
+    fn line_text(line: &ratatui::text::Line) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn a_reaction_lands_on_the_message_it_annotates() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        app.apply_reaction("$m1", reaction("$r1", "@ana:matrix.org", "👍", false));
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert_eq!(messages[0].reactions.len(), 1);
+        assert_eq!(messages[0].reactions[0].key, "👍");
+    }
+
+    /// The common case on first attach: the live reaction is forwarded while
+    /// `/sync` is still filling in the message it points at. Dropping it would
+    /// make the reader's own reaction vanish on every reconnect, which reads as
+    /// the reaction never having been sent.
+    #[test]
+    fn a_reaction_arriving_before_its_message_waits_for_it() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        app.apply_reaction("$m1", reaction("$r1", "@ana:matrix.org", "👍", false));
+        assert!(
+            app.messages("!a").is_none(),
+            "nothing to attach to yet, and no fake row either"
+        );
+
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        let messages = app.messages("!a").expect("the message has landed");
+        assert_eq!(
+            messages[0].reactions.len(),
+            1,
+            "the annotation followed it in"
+        );
+    }
+
+    /// Backfill is what usually brings the message an earlier reaction pointed
+    /// at, so the wait table has to be drained by the merge too.
+    #[test]
+    fn a_reaction_waiting_when_history_arrives_lands_on_the_backfilled_row() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        app.apply_reaction("$old", reaction("$r1", "@ana:matrix.org", "👍", false));
+        app.merge_history("!a", vec![row("$old", 1, "an older message")]);
+
+        let messages = app.messages("!a").expect("backfill landed");
+        assert_eq!(messages[0].reactions.len(), 1);
+    }
+
+    /// A resync redelivers the batch it just delivered. Counting it twice would
+    /// show two reactions where one person reacted once.
+    #[test]
+    fn the_same_reaction_delivered_twice_counts_once() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        for _ in 0..2 {
+            app.apply_reaction("$m1", reaction("$r1", "@ana:matrix.org", "👍", false));
+        }
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert_eq!(messages[0].reactions.len(), 1);
+    }
+
+    /// One person's emoji on one message is a toggle, so redacting it and
+    /// re-sending it is still one reaction. Appending would inflate the count
+    /// without anyone having reacted again.
+    #[test]
+    fn a_resent_reaction_replaces_rather_than_adding_up() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        app.apply_reaction("$m1", reaction("$r1", "@ana:matrix.org", "👍", false));
+        app.apply_reaction("$m1", reaction("$r2", "@ana:matrix.org", "👍", false));
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert_eq!(messages[0].reactions.len(), 1, "one person, one reaction");
+        assert_eq!(
+            messages[0].reactions[0].event_id, "$r2",
+            "the newest annotation is the one that counts"
+        );
+    }
+
+    /// Two people reacting the same way is two people, not one repeated glyph.
+    #[test]
+    fn different_people_reacting_the_same_way_are_counted_separately() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        app.apply_reaction("$m1", reaction("$r1", "@ana:matrix.org", "👍", false));
+        app.apply_reaction("$m1", reaction("$r2", "@bob:matrix.org", "👍", false));
+
+        let messages = app.messages("!a").expect("timeline exists");
+        assert_eq!(messages[0].reactions.len(), 2);
+    }
+
+    /// The wait table is bounded, and the newest annotations are the ones kept.
+    #[test]
+    fn waiting_reactions_are_bounded_and_drop_the_oldest() {
+        // Reactions arrive for every joined room while only one is open, so an
+        // annotation whose message never arrives would otherwise accumulate for
+        // as long as the TUI runs.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        for index in 0..(PENDING_REACTIONS + 10) {
+            app.apply_reaction(
+                &format!("$never-{index}"),
+                reaction(&format!("$r{index}"), "@ana:matrix.org", "👍", false),
+            );
+        }
+
+        assert_eq!(app.pending_reactions.len(), PENDING_REACTIONS);
+        assert!(
+            !app.pending_reactions
+                .iter()
+                .any(|(target, _)| target == "$never-0"),
+            "the oldest waiting annotation is the one released"
+        );
+        assert!(
+            app.pending_reactions
+                .iter()
+                .any(|(target, _)| target == &format!("$never-{}", PENDING_REACTIONS + 9)),
+            "and the newest is still held"
+        );
+    }
+
+    /// A reaction is not a timeline row. Showing `👍` as though someone had said
+    /// it, or counting it toward "this room has history", would both be lies.
+    #[test]
+    fn a_reaction_alone_does_not_make_a_room_look_inhabited() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+
+        app.apply_reaction("$m1", reaction("$r1", "@ana:matrix.org", "👍", false));
+
+        assert!(
+            !app.has_history("!a"),
+            "an annotation for a message nobody has is still no history"
+        );
+    }
+
+    /// Reactions render under the message, grouped, and never as their own row.
+    #[test]
+    fn reactions_render_grouped_under_the_message_they_annotate() {
+        let mut annotated = row("$m1", 1, "salut");
+        annotated.attach(reaction("$r1", "@ana:matrix.org", "👍", false));
+        annotated.attach(reaction("$r2", "@bob:matrix.org", "👍", false));
+        annotated.attach(reaction("$r3", "@me:matrix.org", "❤️", true));
+
+        let mut timeline = VecDeque::new();
+        timeline.push_back(annotated);
+
+        let styles = Styles::new(&Theme::default());
+        let lines = render_messages(&timeline, &styles, 0);
+
+        assert_eq!(
+            lines.len(),
+            2,
+            "the body is one line, its reactions the next"
+        );
+        assert!(
+            line_text(&lines[0]).contains("salut"),
+            "the message itself is unchanged"
+        );
+
+        let annotations = line_text(&lines[1]);
+        assert!(
+            annotations.contains("👍 ×2"),
+            "grouped into one glyph with a count, got: {annotations}"
+        );
+        assert!(
+            annotations.contains("❤️"),
+            "a second key keeps its own place, got: {annotations}"
+        );
+        assert!(
+            !annotations.contains("salut"),
+            "reactions are their own line, not spliced into the body"
+        );
     }
 
     #[test]

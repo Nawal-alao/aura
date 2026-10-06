@@ -242,6 +242,14 @@ fn forward(
     sink: &broadcast::Sender<Event>,
 ) {
     for timeline_event in events {
+        // Tried before the row check: an event is either an annotation or a
+        // message, never both, and a reaction has no body so the `has_body`
+        // filter below would drop it silently.
+        if let Some(reaction) = messages::reaction_from_event(room_id, timeline_event, own_user_id)
+        {
+            let _ = sink.send(reaction.to_event());
+            continue;
+        }
         let Some(message) = messages::message_from_event(room_id, timeline_event, own_user_id)
         else {
             continue;
