@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::messages;
 use crate::rooms::{self, Activity};
@@ -50,6 +50,12 @@ pub struct Shared {
     /// The last published status, so revisions advance monotonically and an
     /// unchanged account is not rewritten.
     published: Mutex<Status>,
+    /// Whether the sync loop is currently talking to the homeserver.
+    ///
+    /// Defaults to disconnected, matching the status published before the first
+    /// request; the loop flips it on after a response and off when a sync stops,
+    /// so a retry backoff never masquerades as a live connection.
+    connected: std::sync::atomic::AtomicBool,
     /// Wakes the publisher when the sync loop observed a change.
     dirty: Notify,
 }
@@ -87,6 +93,16 @@ impl Shared {
         self.published().clone()
     }
 
+    /// Whether the sync loop is currently connected to the homeserver.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_connected(&self, connected: bool) {
+        self.connected
+            .store(connected, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn published(&self) -> MutexGuard<'_, Status> {
         self.published
             .lock()
@@ -117,38 +133,82 @@ pub fn event_channel() -> (broadcast::Sender<Event>, broadcast::Receiver<Event>)
     broadcast::channel(EVENT_BUFFER)
 }
 
-/// Runs `/sync` until the process stops, publishing status as rooms change.
+/// Runs `/sync` forever, publishing status as rooms change.
+///
+/// A single failed request must not kill the daemon: the point of a background
+/// client is outlasting a flaky network. The SDK already retries transient
+/// errors internally and only surfaces the errors it could not absorb, so when
+/// this call fails we wait and start the loop again rather than exiting.
+/// The first sync asks for `full_state` (there is no token yet, so it is the
+/// only time it can help); reconnects reuse the stored token and do not repeat
+/// that cost. Backoff is capped so a long outage reads as one warning a minute
+/// instead of a busy loop.
 pub async fn run(
     shared: Arc<Shared>,
     client: Client,
     status_path: PathBuf,
     events: broadcast::Sender<Event>,
 ) -> anyhow::Result<()> {
-    let publisher = tokio::spawn({
+    // The publisher outlives this loop: it keeps rewriting status.json
+    // (including the honest "offline" during a backoff) for as long as the
+    // daemon is trying to reconnect.
+    let _publisher = tokio::spawn({
         let shared = Arc::clone(&shared);
         let client = client.clone();
         async move { publish_forever(client, status_path, shared).await }
     });
 
-    let result = client
-        .sync_with_callback(SyncSettings::new().full_state(true), {
-            let shared = Arc::clone(&shared);
-            let client = client.clone();
-            move |response: SyncResponse| {
-                let shared = Arc::clone(&shared);
-                let client = client.clone();
-                let events = events.clone();
-                async move {
-                    absorb(&client, &shared, &events, response);
-                    LoopCtrl::Continue
-                }
-            }
-        })
-        .await;
+    let callback = |response: SyncResponse| {
+        let shared = Arc::clone(&shared);
+        let client = client.clone();
+        let events = events.clone();
+        async move {
+            absorb(&client, &shared, &events, response);
+            LoopCtrl::Continue
+        }
+    };
 
-    publisher.abort();
-    result.map_err(Into::into)
+    // First connection: raw `/sync` so the daemon reports "connected" as soon
+    // as something comes back instead of sitting on a 30 s long-poll.
+    let first = SyncSettings::new()
+        .full_state(true)
+        .ignore_timeout_on_first_sync(true);
+    let reconnect = SyncSettings::new().ignore_timeout_on_first_sync(true);
+
+    let mut delay = BACKOFF_INITIAL;
+    let mut settings = first;
+    loop {
+        let result = client.sync_with_callback(settings.clone(), &callback).await;
+        match &result {
+            Ok(()) => {
+                // A `LoopCtrl::Break` despite a callback that always says
+                // Continue; treat a clean stop the same as a failed one and
+                // keep talking to the homeserver.
+                tracing::warn!("sync loop stopped without an error, reconnecting");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "sync stopped, reconnecting");
+            }
+        }
+
+        // Never leave `connected: true` in the file while nothing is flowing:
+        // the retry backoff is an outage, not a live connection.
+        if shared.is_connected() {
+            shared.set_connected(false);
+            shared.mark_dirty();
+        }
+
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(BACKOFF_CAP);
+        settings = reconnect.clone();
+    }
 }
+
+/// First wait between reconnect attempts, doubling up to [`BACKOFF_CAP`].
+const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+/// Longest a failed sync delays the next attempt, so a dead account is one log
+/// line every half a minute rather than a hot loop against the server.
+const BACKOFF_CAP: Duration = Duration::from_secs(30);
 
 /// Folds one sync response into the shared state and wakes the publisher.
 fn absorb(
@@ -215,7 +275,11 @@ fn absorb(
         .collect();
     shared.forget_missing(&live);
 
-    if changed {
+    // A response is proof of connection: flip the flag and wake the publisher
+    // so a successful reconnect republishes a live status. The `!is_connected`
+    // half also covers an empty account that never changes anything else.
+    if changed || !shared.is_connected() {
+        shared.set_connected(true);
         shared.mark_dirty();
     }
 }
@@ -297,7 +361,7 @@ pub async fn publish_once(client: &Client, path: &Path, shared: &Shared) -> anyh
     }
 
     let mut previous = shared.published();
-    let status = rooms::build_status(facts, &previous, now_seconds());
+    let status = rooms::build_status(facts, &previous, now_seconds(), shared.is_connected());
 
     // An unchanged account must not rewrite the file: the QML widget watches it,
     // and a needless write restarts a render for no reason.

@@ -192,6 +192,8 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [x] serveur Unix : snapshot à l'attachement, focus, open/mark-read/leave/resync/relogin
   - [x] publication de `status.json` déclenchée par les compteurs **et** par les changements d'état
   - [x] statut `connected: false` publié à l'arrêt du sync (une session morte ne doit pas laisser un badge vert)
+  - [x] **résilience sync** : le daemon ne meurt plus sur un échec réseau — re-embrayage
+    avec backoff (1 s → 30 s), `connected` basculé en honnête pendant le retry (voir 13)
   - [x] `Event::OpenRoom` : un clic dans la bar ramène le TUI sur la bonne room
   - [x] timeline réelle dans le TUI (`Message`, historique 500, scrollback, placeholder de déchiffrement)
   - [x] **envoi de messages** : `Command::Send` → `room.send()`, réponse `Event::Sent`, echo optimiste
@@ -232,13 +234,13 @@ déchiffrement n'ont été validés que par tests.
 
 ### 6.1 Prochaine étape
 
-Phase 1 est livrée côté code, et la réaction se déclenche depuis le TUI.
-Ce qui reste, dans l'ordre :
+Phase 1 est livrée côté code, la réaction se déclenche depuis le TUI, et le
+login a été validé en réel sur matrix.org. Ce qui reste :
 
-1. **Validation Matrix réelle.** C'est le seul vrai blocage : `aura doctor`
-   confirme qu'aucune `session.json` n'existe sur cette machine, donc login,
-   sync, backfill, E2EE, déchiffrement et l'envoi réel d'une réaction n'ont
-   été validés que par tests.
+1. **Validation Matrix réelle plus large.** Session restaurée et sync
+   fonctionnels, mais pas encore : backfill, E2EE, envoi réel d'un message /
+   d'une réaction, et le comportement sur un réveil réseau. `aura doctor`
+   reste l'outil de contrôle.
 2. **Étendre le curseur en motions.** `j`/`k` existent mais pas encore gg/G,
    PageUp/PageDown ne font que scroller (décision prise : le curseur est un
    marqueur, il ne traîne pas la vue). Le même curseur doit ensuite porter
@@ -457,3 +459,38 @@ vérifie qu'une requête de snapshot n'est pas diffusée à un second client att
 avec un timeout de 400 ms comme assertion. C'est le test le plus intéressant du
 fichier, parce qu'un snapshot contient `active_room` — une fuite_sync
 mettrait deux TUIs monitors sur la même room.
+
+## 13. Piège : matrix.org timeout sur le premier `/sync` (corrigé le 2026-10-06)
+
+Premier vrai sync après login : le daemon est mort sur
+`error decoding response body ... operation timed out`, après ~30 s.
+
+Cause vérifiée dans matrix-sdk 0.19.1 : `DEFAULT_REQUEST_TIMEOUT = 30 s` est le
+timeout *de base* du client (requêtes comme login, `GET /rooms`, etc.). Pour
+`/sync`, le SDK fait `base (30 s) + timeout de SyncSettings (30 s) = 60 s`.
+Le premier `full_state` sur un compte actif a mis **~90 s** à répondre sur
+matrix.org → le budget de 60 s était dépassé → le SDK rendait l'erreur et le
+daemon, qui propageait l'erreur de `sync::run`, sortait.
+
+Ce n'est pas un timeout réseau au sens strict : c'est la taille de l'état
+initial qui dépasse le budget du client. Corrections :
+
+1. **`build_client`** pose `.request_config(RequestConfig::new()
+   .timeout(120 s).read_timeout(300 s))` — le sync passe à 150 s par requête.
+2. **`sync::run` ne meurt plus.** Il re-embraye `sync_with_callback` avec un
+   backoff 1 s → 30 s (plafonné). Le premier sync demande `full_state(true)`,
+   les reconnexions reprennent le token stocké et ne répètent pas ce coût, et
+   `ignore_timeout_on_first_sync(true)` fait répondre le serveur immédiatement.
+3. **`connected` devient honnête pendant une panne.** `build_status` prend
+   maintenant le drapeau du loop (`Shared::is_connected`), basculé à `false`
+   dès qu'un sync s'arrête et `true` à la première réponse : un backoff ne
+   laisse plus un badge vert mensonger (principe déjà posé en Phase 1, désormais
+   vérifié aussi pour une *reconnexion en cours*).
+
+Vérifié en réel : sync initial ~90 s, `connected` reste `false` tout du long puis
+passe `true` (révision 2), le daemon reste vivant. Aucun test unitaire ne couvre
+le réseau ; la logique du drapeau est couverte par `absorb`/`publish_once`.
+
+Instalé pour de vrai dans `~/.local/bin` (binaires debug, `strip` → 38 + 53 +
+3 Mo) : `aura`, `aura-daemon`, `aura-tui`. `aura login` marche donc de partout,
+mais phase d'installation Omarchy (Phase 4) reste à faire par ailleurs.

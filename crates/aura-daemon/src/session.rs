@@ -11,7 +11,9 @@ use aura_core::{Config, Status};
 use aura_theme::{Paths, load_detailed};
 use matrix_sdk::Client;
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::config::RequestConfig;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct Options {
     pub config: Config,
@@ -56,6 +58,19 @@ pub async fn build_client(options: &Options) -> anyhow::Result<Client> {
     let client = Client::builder()
         .homeserver_url(homeserver)
         .sqlite_store(&options.state.store, None::<&str>)
+        // matrix.org holds `/sync` open for its own `timeout` (30 s by default),
+        // and the SDK adds that on top of the client's request timeout. A base
+        // of 30 s therefore means the whole exchange must fit in 60 s -- which
+        // a first full_state sync over a busy account can easily exceed, and
+        // which showed up as "operation timed out" while decoding the response
+        // body. Give the request a generous base and an even more generous read
+        // gap, so a slower network or a large initial state is a delay and not
+        // a daemon-killing error.
+        .request_config(
+            RequestConfig::new()
+                .timeout(Duration::from_secs(120))
+                .read_timeout(Duration::from_secs(300)),
+        )
         .build()
         .await?;
     Ok(client)

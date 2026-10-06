@@ -147,17 +147,17 @@ fn demoted(kind: &RoomKind) -> bool {
 }
 
 /// Builds the published status from collected facts.
-/// Builds the next status from freshly read room facts.
+/// Builds the next status from freshly read room facts and the sync loop's
+/// notion of whether it is still connected.
 ///
-/// `connected` is `true` because this only ever runs with a live client: the
-/// publisher exists solely to serve the sync loop. The disconnection path is the
-/// caller's, which writes a disconnected status explicitly when the loop stops --
-/// see `session::publish_disconnected`. Hard-coding it here would be fine only as
-/// long as that path exists, which is why it is stated rather than assumed.
-pub fn build_status(facts: Vec<RoomFacts>, previous: &Status, now: u64) -> Status {
+/// `connected` comes from the loop rather than being hard-coded `true`, because
+/// the loop now survives a failed request and retries instead of dying: during a
+/// backoff the publisher must be able to write an honest "offline" without a
+/// separate disconnection path.
+pub fn build_status(facts: Vec<RoomFacts>, previous: &Status, now: u64, connected: bool) -> Status {
     let mut status = Status {
         revision: previous.revision + 1,
-        connected: true,
+        connected,
         client_attached: previous.client_attached,
         last_sync: now,
         rooms: summarise(facts),
@@ -491,7 +491,7 @@ mod tests {
         loud.unread_messages = 4;
         loud.mentions = 2;
 
-        let status = build_status(vec![loud], &previous, 1_700_000_000);
+        let status = build_status(vec![loud], &previous, 1_700_000_000, true);
         assert_eq!(status.revision, 8, "readers use this to detect staleness");
         assert!(status.connected);
         assert!(status.client_attached, "must survive a status rebuild");
