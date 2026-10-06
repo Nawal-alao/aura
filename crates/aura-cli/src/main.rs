@@ -21,6 +21,9 @@ const USAGE: &str = "\
 aura — a vim-like Matrix client for Omarchy
 
 usage:
+  aura
+        Open the TUI. If no session is saved yet, the login flow runs first,
+        right here in this terminal, and the TUI follows.
   aura login [--user <mxid>] [--password-stdin]
         Log in to the homeserver and save a session for the daemon.
         The password is read without echo; it is never stored or logged.
@@ -66,8 +69,7 @@ async fn main() -> ExitCode {
 
 async fn dispatch(args: &[String]) -> anyhow::Result<()> {
     let Some(command) = args.first().map(String::as_str) else {
-        print!("{USAGE}");
-        return Ok(());
+        return open_tui().await;
     };
 
     match command {
@@ -88,34 +90,34 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// `aura preview`
+/// Bare `aura` — open the TUI, or log in first when there is no session.
 ///
-/// Execs `aura-tui --preview` rather than linking the TUI in. The TUI is a
-/// separate binary that owns the terminal; reimplementing or duplicating its
-/// event loop here would mean two copies of the thing you are trying to look at,
-/// and the one you are not looking at would be the one that breaks first.
-fn preview(args: &[String]) -> anyhow::Result<()> {
-    let mut follow = true;
-    for arg in args {
-        match arg.as_str() {
-            "--no-follow" => follow = false,
-            "-h" | "--help" => {
-                println!("{}", PREVIEW_USAGE);
-                return Ok(());
-            }
-            other => bail!("unknown option `{other}` for `aura preview`\n\n{PREVIEW_USAGE}"),
-        }
+/// The usage text used to be the whole answer to `aura`, which made the command
+/// a dead end: someone who types `aura` gets told what subcommands exist instead
+/// of the client they were trying to start. With a saved session the TUI is
+/// unambiguous, so it replaces this process. Without one, login is the only
+/// thing that leads anywhere, so it happens right here in the terminal instead
+/// of leaving the user to discover `aura login` on their own.
+async fn open_tui() -> anyhow::Result<()> {
+    let options = Options::from_env().context("loading Aura configuration")?;
+    if session::load_session(&options.state.session)?.is_some() {
+        return exec_tui(&[]);
     }
+    login(&[]).await?;
+    exec_tui(&[])
+}
 
+/// Replaces this process with `aura-tui`.
+///
+/// The TUI is a separate binary that owns the terminal; reimplementing or
+/// duplicating its event loop here would mean two copies of the thing the user
+/// is looking at. `exec` on unix keeps the exit status honest and avoids a shell
+/// in between.
+fn exec_tui(args: &[String]) -> anyhow::Result<()> {
     let program = tui_binary();
     let mut command = std::process::Command::new(&program);
-    command.arg("--preview");
-    if !follow {
-        command.arg("--no-follow");
-    }
+    command.args(args);
 
-    // Replace this process so the TUI owns the terminal directly. `exec` on unix
-    // keeps the exit status honest and avoids a shell in between.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -133,6 +135,29 @@ fn preview(args: &[String]) -> anyhow::Result<()> {
         }
         Ok(())
     }
+}
+
+/// `aura preview`
+///
+/// Execs `aura-tui --preview`.
+fn preview(args: &[String]) -> anyhow::Result<()> {
+    let mut follow = true;
+    for arg in args {
+        match arg.as_str() {
+            "--no-follow" => follow = false,
+            "-h" | "--help" => {
+                println!("{}", PREVIEW_USAGE);
+                return Ok(());
+            }
+            other => bail!("unknown option `{other}` for `aura preview`\n\n{PREVIEW_USAGE}"),
+        }
+    }
+
+    let mut tui_args = vec!["--preview".to_string()];
+    if !follow {
+        tui_args.push("--no-follow".to_string());
+    }
+    exec_tui(&tui_args)
 }
 
 const PREVIEW_USAGE: &str = "\
@@ -312,13 +337,21 @@ fn doctor() -> anyhow::Result<()> {
             Ok(status) => {
                 let badge = status.badge_count();
                 println!(
-                    "status:     revision {}, connected={}, {} rooms, badge {badge}",
+                    "status:     revision {}, phase {}, connected={}, {} rooms, badge {badge}",
                     status.revision,
+                    phase_label(status.phase),
                     status.connected,
                     status.rooms.len()
                 );
-                if status.connected {
+                if status.phase == aura_core::Phase::Error {
+                    for warning in &status.warnings {
+                        println!("\n!! phase error: {warning}");
+                    }
+                    problems += 1;
+                } else if status.connected {
                     println!("\ndaemon looks running; the socket should exist");
+                } else if status.phase == aura_core::Phase::Syncing {
+                    println!("\ninitial sync in progress; the room list is still filling in");
                 } else {
                     println!("\n!! daemon has not reported a connection yet");
                     problems += 1;
@@ -474,4 +507,14 @@ impl Drop for EchoGuard {
 
 fn display(value: &str) -> &str {
     if value.is_empty() { "(unset)" } else { value }
+}
+
+/// One-word description of the sync phase for `aura doctor`.
+fn phase_label(phase: aura_core::Phase) -> &'static str {
+    match phase {
+        aura_core::Phase::Connecting => "connecting",
+        aura_core::Phase::Syncing => "syncing",
+        aura_core::Phase::Live => "live",
+        aura_core::Phase::Error => "error",
+    }
 }
