@@ -49,12 +49,26 @@ keys:
 ";
 
 /// How to start, from argv.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Options {
     /// Show fixture data instead of waiting for a daemon.
     preview: bool,
-    /// Attach to a running daemon even in preview, so real updates take over.
+    /// Attach to a running daemon. On by default: a plain `aura-tui` is a client,
+    /// and only `--no-follow` asks for a fixture that a daemon cannot replace.
     follow: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        // `follow` must default to true. Deriving `Default` would make it false,
+        // and since no argument ever sets it true the compiler proves the
+        // `Client::connect` branch unreachable and deletes it -- a plain
+        // `aura-tui` then never opens the socket and sits on "connecting…".
+        Self {
+            preview: false,
+            follow: true,
+        }
+    }
 }
 
 fn parse_args() -> anyhow::Result<Options> {
@@ -651,6 +665,23 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    #[test]
+    fn a_plain_launch_follows_the_daemon() {
+        // Regression: deriving `Default` made `follow` false, and no argument
+        // ever set it true, so the compiler proved the `Client::connect` branch
+        // unreachable and deleted it -- a plain `aura-tui` sat on "connecting…"
+        // with no socket at all.
+        let options = super::Options::default();
+        assert!(
+            options.follow,
+            "the default client must attach to the daemon"
+        );
+        assert!(
+            !options.preview,
+            "the default shows real data, not the fixture"
+        );
     }
 
     fn room(id: &str, name: &str, unread: u64, mentions: u64) -> aura_core::RoomSummary {
