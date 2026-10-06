@@ -199,7 +199,11 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
     fusionnées par event-id (overlap `/sync`/`/messages`) et triées par timestamp
   - [x] **réactions reçues** : `Event::Reaction` plié dans la ligne cible, rendu
     groupé par clé (`👍 ×2`), file d'attente bornée pour une réaction arrivée avant
-    son message — **l'envoi reste absent**
+    son message
+  - [x] **envoi de réaction** (daemon/wire) : `Command::React` →
+    `room.send(ReactionEventContent)`, `Command::Redact` → `room.redact()`,
+    clés vides/absurdes refusées avant le départ — **le raccourci TUI reste
+    lié au curseur de message (Phase 2)**
   - [x] **edits** : `m.replace` reconnu comme une *correction* et non comme une
     ligne ; `render_event` renvoie `Rendered::{Row,Edit,Reaction}` en une seule
     passe, `Event::Edit` réécrit le corps de la ligne cible, file d'attente bornée
@@ -214,7 +218,7 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [ ] **installation réelle** dans `~/.config/omarchy/plugins/` (non écrite sans approbation)
 - [ ] **Phase 5** — Polish : fuzzy, markdown, threads, `/` autocomplete, images
 
-État vérifié : `cargo test --workspace` = **228 tests verts** (24 core, 58 daemon,
+État vérifié : `cargo test --workspace` = **234 tests verts** (24 core, 64 daemon,
 37 theme, 108 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
 warning** ; `cargo fmt --all` appliqué. `node omarchy/aura.matrix/tests/model.test.mjs`
 = 10 verts. `qmllint` : 35 avertissements, tous de la même classe que ceux des
@@ -228,11 +232,11 @@ déchiffrement n'ont été validés que par tests.
 
 Phase 1 est livrée côté code. Ce qui reste, dans l'ordre :
 
-1. **Envoyer une réaction.** `Event::Reaction` reçoit et rend ; il manque
-   `Command::React { room_id, target_event_id, key }` → `room.send(
-   ReactionEventContent::new(Annotation::new(..)))`, et le basculement (une
-   seconde fois = retirer) qui exige de connaître l'event-id de sa propre
-   annotation.
+1. **Déclencher la réaction depuis le TUI.** Le daemon et le wire sont prêts
+   (`Command::React`, `Command::Redact` pour retirer), mais le keymap `r` et
+   `ToggleReaction` n'ont toujours aucune cible : le TUI n'a pas de curseur de
+   message. C'est le chantier d'ouverture de la Phase 2 (motions, puis
+   edit/reply/delete sur la même sélection).
 2. **Validation Matrix réelle.** C'est le seul vrai blocage : `aura doctor`
    confirme qu'aucune `session.json` n'existe sur cette machine, donc login,
    sync, backfill, E2EE et déchiffrement n'ont été validés que par tests.
@@ -395,8 +399,8 @@ types qui ont l'air identiques et ne s'unifient pas.
 
 ## 11. Tests
 
-Recompte vérifié le 2026-10-06 : `cargo test --workspace` → **228 verts** (24 core,
-58 daemon, 37 theme, 108 TUI, 1 watcher), `cargo clippy --workspace --all-targets`
+Recompte vérifié le 2026-10-06 : `cargo test --workspace` → **234 verts** (24 core,
+64 daemon, 37 theme, 108 TUI, 1 watcher), `cargo clippy --workspace --all-targets`
 → 0 warning.
 
 Les tests de `server.rs` ne compilaient pas du tout avant cette date — voir 12.

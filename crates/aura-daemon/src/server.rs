@@ -23,9 +23,11 @@ use matrix_sdk::Client;
 use matrix_sdk::Room;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::Receipts;
-use matrix_sdk::ruma::RoomId;
 use matrix_sdk::ruma::UInt;
+use matrix_sdk::ruma::events::reaction::ReactionEventContent;
+use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::{EventId, RoomId};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -341,6 +343,18 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             reply: backfill(&hub.client, &room_id).await?,
             ..Outcome::default()
         }),
+        Command::React {
+            room_id,
+            target_event_id,
+            key,
+        } => {
+            send_reaction(&hub.client, &room_id, &target_event_id, &key).await?;
+            Ok(Outcome::default())
+        }
+        Command::Redact { room_id, event_id } => {
+            redact(&hub.client, &room_id, &event_id).await?;
+            Ok(Outcome::default())
+        }
     }
 }
 
@@ -380,6 +394,82 @@ async fn send_message(client: &Client, room_id: &str, body: &str) -> anyhow::Res
 /// edge cases.
 fn worth_sending(body: &str) -> bool {
     !body.trim().is_empty()
+}
+
+/// Sends an annotation on a message.
+///
+/// Not a row and not a `RoomMessageEventContent`: `m.reaction` is its own event
+/// type whose whole payload is the target id and the emoji, and sending it as a
+/// message would put a line reading "👍" in the conversation.
+///
+/// The command is validated here rather than by the server so the failure names
+/// what was wrong. A homeserver that rejects a bad key answers with a bare M_
+/// code the user cannot act on.
+async fn send_reaction(
+    client: &Client,
+    room_id: &str,
+    target_event_id: &str,
+    key: &str,
+) -> anyhow::Result<()> {
+    let relates_to = annotation(target_event_id, key)?;
+
+    let Some(room) = lookup(client, room_id) else {
+        // Unlike mark-read, this is a real failure: the reader is looking at a
+        // row and asked to react to it, and pretending it went out would make
+        // the reaction vanish on the next sync.
+        anyhow::bail!("cannot react in {room_id}: the room is not joined");
+    };
+
+    room.send(ReactionEventContent::new(relates_to)).await?;
+    tracing::info!(room_id, key, "sent a reaction");
+    Ok(())
+}
+
+/// Builds the annotation a reaction event carries.
+///
+/// Pure, so the rules can be tested without a live homeserver -- which is the
+/// only way they have ever been checked.
+fn annotation(target_event_id: &str, key: &str) -> anyhow::Result<Annotation> {
+    // An empty key is never what the user meant: it is Enter pressed in a
+    // prompt that was left blank. The homeserver accepts it, and the row it
+    // lands on then shows a count with no emoji behind it.
+    if key.is_empty() {
+        anyhow::bail!("a reaction needs a key");
+    }
+
+    // Our own renderer drops a key this long (see `REACTION_KEY_LIMIT`), so
+    // sending one would put an annotation on the wire that this client, and
+    // every client applying the same rule, then refuses to show.
+    if key.chars().count() > messages::REACTION_KEY_LIMIT {
+        anyhow::bail!(
+            "a reaction key may be at most {} characters",
+            messages::REACTION_KEY_LIMIT
+        );
+    }
+
+    let target = EventId::parse(target_event_id)
+        .map_err(|error| anyhow::anyhow!("{target_event_id} is not an event id: {error}"))?;
+    Ok(Annotation::new(target, key.to_string()))
+}
+
+/// Removes one event, which is how a reaction is taken back.
+///
+/// The server is the one that decides whether the user may redact this
+/// particular event, so there is no sender check here: asking is both correct
+/// and the only thing that stays right when the room's history changes.
+async fn redact(client: &Client, room_id: &str, event_id: &str) -> anyhow::Result<()> {
+    let target = EventId::parse(event_id)
+        .map_err(|error| anyhow::anyhow!("{event_id} is not an event id: {error}"))?;
+
+    let Some(room) = lookup(client, room_id) else {
+        anyhow::bail!("cannot redact in {room_id}: the room is not joined");
+    };
+
+    // No reason: the TUI has nowhere to put one yet, and a redaction with no
+    // reason still removes the event for everyone.
+    room.redact(&target, None, None).await?;
+    tracing::info!(room_id, event_id, "redacted an event");
+    Ok(())
 }
 
 /// Tells every attached client which room the user just opened.
@@ -1019,6 +1109,77 @@ mod tests {
         assert!(bytes.ends_with(b"\n"));
     }
 
+    #[test]
+    fn reacting_writes_a_react_command_with_the_target_explicit() {
+        // Exact bytes the TUI will emit once it has a message to react to. The
+        // target is the annotated event, and nothing else: a reaction command
+        // naming "the latest event" would hang itself on whichever message the
+        // next sync delivers.
+        let line = encode(&Command::React {
+            room_id: "!a:matrix.org".into(),
+            target_event_id: "$m1:matrix.org".into(),
+            key: "👍".into(),
+        });
+        assert_eq!(
+            String::from_utf8(line).expect("valid utf-8"),
+            r#"{"cmd":"react","room_id":"!a:matrix.org","target_event_id":"$m1:matrix.org","key":"👍"}"#
+                .to_string()
+                + "
+"
+        );
+    }
+
+    #[test]
+    fn redacting_writes_a_redact_command() {
+        let line = encode(&Command::Redact {
+            room_id: "!a:matrix.org".into(),
+            event_id: "$r1:matrix.org".into(),
+        });
+        assert_eq!(
+            String::from_utf8(line).expect("valid utf-8"),
+            r#"{"cmd":"redact","room_id":"!a:matrix.org","event_id":"$r1:matrix.org"}"#.to_string()
+                + "
+",
+        );
+    }
+
+    /// The whole point of the send-side checks: a reaction nobody can see is
+    /// worse than no reaction, because the count then shows a number with no
+    /// emoji behind it.
+    #[test]
+    fn an_empty_reaction_key_is_refused() {
+        let error = annotation("$m1:matrix.org", "").expect_err("an empty key is not a reaction");
+        assert!(error.to_string().contains("needs a key"));
+    }
+
+    /// A key our own renderer would hide is one the daemon should not put on
+    /// the wire. The two rules are one rule, and drifting apart would produce a
+    /// reaction that shows up in nobody's timeline.
+    #[test]
+    fn a_reaction_key_past_our_own_render_limit_is_refused() {
+        let long = "x".repeat(messages::REACTION_KEY_LIMIT + 1);
+        let error = annotation("$m1:matrix.org", &long).expect_err("too long to render");
+        assert!(error.to_string().contains("at most"));
+    }
+
+    #[test]
+    fn a_reaction_target_has_to_be_an_event_id() {
+        let error = annotation("!a:matrix.org", "👍").expect_err("a room id is not an event id");
+        assert!(error.to_string().contains("not an event id"));
+    }
+
+    #[test]
+    fn a_reaction_command_parses_into_the_annotation_it_names() {
+        let parsed = annotation("$m1:matrix.org", "👍").expect("a normal reaction parses");
+        assert_eq!(parsed.event_id.to_string(), "$m1:matrix.org");
+        assert_eq!(parsed.key, "👍");
+
+        // The key is the one part the sender fully controls, and its length is
+        // the thing that matters, so the ceiling counts characters, not bytes.
+        let parsed = annotation("$m1:matrix.org", "🎉").expect("an emoji is way past one byte");
+        assert_eq!(parsed.key, "🎉");
+    }
+
     #[tokio::test]
     async fn a_command_round_trips_through_the_wire_format() {
         // The daemon and the TUI are separate processes, so the only thing they
@@ -1044,6 +1205,15 @@ mod tests {
             },
             Command::Relogin,
             Command::Resync,
+            Command::React {
+                room_id: "!a:matrix.org".into(),
+                target_event_id: "$m1:matrix.org".into(),
+                key: "👍".into(),
+            },
+            Command::Redact {
+                room_id: "!a:matrix.org".into(),
+                event_id: "$r1:matrix.org".into(),
+            },
         ] {
             let encoded = encode(&command);
             let parsed: Command = serde_json::from_slice(&encoded).expect("round trip");

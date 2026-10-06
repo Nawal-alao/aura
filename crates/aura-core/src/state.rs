@@ -153,6 +153,23 @@ pub enum Command {
     /// which room the user will read first, and backfilling every room of a
     /// hundred-room account on attach is a lot of traffic nobody asked for.
     History { room_id: String },
+    /// Annotate a message with an emoji.
+    ///
+    /// `key` is what the reader sees and what gets grouped in the row, so it is
+    /// validated by the daemon rather than trusted: an empty or absurdly long
+    /// one is refused before it reaches the homeserver.
+    React {
+        room_id: String,
+        /// The message being annotated, not the room's latest event.
+        target_event_id: String,
+        key: String,
+    },
+    /// Remove one event the user sent, which is how a reaction is taken back.
+    ///
+    /// Redaction is irreversible and the server will refuse to redact someone
+    /// else's event, so the command names one event rather than a room: a
+    /// broad "undo" would be both wrong and unimplementable.
+    Redact { room_id: String, event_id: String },
 }
 
 /// One row of a timeline, as carried inside [`Event::History`].

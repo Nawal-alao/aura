@@ -29,8 +29,11 @@ use matrix_sdk::ruma::events::{
 /// `key` is client-defined: the spec only asks that a long one be "rendered in a
 /// sensible manner". Matrix reactions are one or two emoji, so anything past
 /// this is not a reaction a user applied, and letting it into the row would let
-/// a single event reflow every line under it.
-const REACTION_KEY_LIMIT: usize = 32;
+/// a single event reflowing every line under it.
+///
+/// `pub(crate)` because the send path applies the same ceiling: a key this
+/// client would hide is one it should not put on the wire in the first place.
+pub(crate) const REACTION_KEY_LIMIT: usize = 32;
 
 /// One rendered message, before it becomes an IPC event.
 #[derive(Debug, Clone, PartialEq, Eq)]
