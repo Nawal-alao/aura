@@ -21,13 +21,16 @@ use std::sync::Arc;
 use aura_core::{Command, Event, Snapshot};
 use matrix_sdk::Client;
 use matrix_sdk::Room;
+use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::Receipts;
 use matrix_sdk::ruma::RoomId;
+use matrix_sdk::ruma::UInt;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
+use crate::messages;
 use crate::sync::Shared;
 
 /// Commands sent to a client task once it disconnects.
@@ -326,6 +329,13 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             hub.shared.mark_dirty();
             Ok(Outcome::default())
         }
+        // Answered to the requester alone, not broadcast. Every other TUI is
+        // looking at a different room, and a batch of fifty rows landing in a
+        // room nobody opened is pure noise.
+        Command::History { room_id } => Ok(Outcome {
+            reply: Some(backfill(&hub.client, &room_id).await?),
+            ..Outcome::default()
+        }),
     }
 }
 
@@ -421,6 +431,53 @@ async fn leave(client: &Client, room_id: &str) -> anyhow::Result<()> {
 
     room.leave().await?;
     Ok(())
+}
+
+/// How many past messages a room switch loads.
+const BACKFILL_LIMIT: u64 = 50;
+
+/// Loads recent history for a room the TUI just opened.
+///
+/// `/messages` rather than the event cache: the cache only holds what `/sync`
+/// has seen, so a client attaching on Monday morning would see no history at all
+/// for a quiet room -- the preview line from the room list and nothing else.
+/// Backward from the live token, which is the newest thing we know about.
+async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Event> {
+    let Some(room) = lookup(client, room_id) else {
+        anyhow::bail!("cannot load history for {room_id}: the room is not joined");
+    };
+
+    let mut options = MessagesOptions::backward();
+    // `limit` is a public field, not a builder method, and the struct is
+    // `#[non_exhaustive]`, so it has to be mutated after construction.
+    options.limit = UInt::new(BACKFILL_LIMIT).expect("50 is a safe JS integer");
+    // `from` wants a token string. `latest_event` hands back an `EventId`, so
+    // render it: leaving it `None` would silently paginate from the other end
+    // and load the *oldest* fifty messages of the room instead of the newest.
+    if let Some(token) = room.latest_event().event_id() {
+        options = options.from(Some(token.as_str()));
+    }
+    let batch = room.messages(options).await?;
+    let own_user_id = client.user_id().map_or("", |id| id.as_str());
+
+    // `/messages` returns newest-first; a timeline reads oldest-first, and
+    // reversing here means the TUI can prepend the batch without re-sorting.
+    let mut messages: Vec<messages::Message> = batch
+        .chunk
+        .iter()
+        .filter_map(|event| messages::message_from_event(room_id, event, own_user_id))
+        .filter(|message| message.has_body())
+        .collect();
+    messages.reverse();
+
+    tracing::debug!(room_id, count = messages.len(), "backfilled history");
+    Ok(Event::History {
+        room_id: room_id.to_string(),
+        messages: messages
+            .iter()
+            .map(messages::Message::to_timeline_message)
+            .collect(),
+    })
 }
 
 /// Resolves a room id from the wire into a room the client still holds.
@@ -665,6 +722,68 @@ mod tests {
 
         let parsed: Command = serde_json::from_slice(&line).expect("parse");
         assert_eq!(encode(&parsed), line);
+    }
+
+    #[test]
+    fn a_history_request_and_its_reply_survive_the_wire() {
+        // The TUI and the daemon are separate processes, so the only thing that
+        // exists between them is these bytes. A renamed field would parse here and
+        // fail silently at runtime as an empty timeline.
+        let request = encode(&Command::History {
+            room_id: "!a:matrix.org".to_string(),
+        });
+        assert_eq!(
+            request,
+            b"{\"cmd\":\"history\",\"room_id\":\"!a:matrix.org\"}\n"
+        );
+        let parsed: Command = serde_json::from_slice(&request).expect("parse");
+        assert_eq!(encode(&parsed), request);
+
+        let reply = encode(&Event::History {
+            room_id: "!a:matrix.org".to_string(),
+            messages: vec![aura_core::TimelineMessage {
+                event_id: "$e1".to_string(),
+                sender: "@ana:matrix.org".to_string(),
+                body: "salut".to_string(),
+                decrypted: true,
+                timestamp: 1_700_000_000,
+                is_own: false,
+            }],
+        });
+        // One line, however many rows the batch carries: the reader splits on
+        // newlines, so a batch with an embedded one would be parsed as two
+        // malformed events.
+        assert_eq!(
+            reply.iter().filter(|byte| **byte == b'\n').count(),
+            1,
+            "a history batch must be exactly one line"
+        );
+        let Event::History { messages, .. } =
+            serde_json::from_slice(&reply).expect("parse the reply")
+        else {
+            panic!("expected a history event");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, "salut");
+    }
+
+    /// A reply with no rows has to stay a valid, empty batch.
+    ///
+    /// A room whose history the server has forgotten is not an error, and
+    /// encoding an empty batch as something else would leave the TUI waiting for
+    /// a reply that never parses.
+    #[test]
+    fn an_empty_history_batch_still_round_trips() {
+        let line = encode(&Event::History {
+            room_id: "!quiet:matrix.org".to_string(),
+            messages: vec![],
+        });
+        let Event::History { room_id, messages } = serde_json::from_slice(&line).expect("parse")
+        else {
+            panic!("expected a history event");
+        };
+        assert_eq!(room_id, "!quiet:matrix.org");
+        assert!(messages.is_empty(), "an empty batch is a valid answer");
     }
 
     /// An unauthenticated client: `serve` needs one, but nothing under test here

@@ -14,4 +14,5 @@ pub use config::{
 };
 pub use state::{
     Command, CountsByRoom, Event, FocusUpdate, RoomCounts, RoomKind, RoomSummary, Snapshot, Status,
+    TimelineMessage,
 };

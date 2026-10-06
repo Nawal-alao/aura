@@ -59,6 +59,9 @@ const HISTORY: usize = 500;
 /// One rendered line in the timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
+    /// Identity on the wire, used to merge backfill with what already arrived.
+    /// Never rendered: it is `$abc:matrix.org`, not something a reader wants.
+    pub event_id: String,
     pub sender: String,
     pub body: String,
     pub timestamp: u64,
@@ -76,6 +79,7 @@ impl Message {
     pub fn from_event(event: &aura_core::Event) -> Option<Self> {
         match event {
             aura_core::Event::Message {
+                event_id,
                 sender,
                 body,
                 decrypted,
@@ -83,6 +87,7 @@ impl Message {
                 is_own,
                 ..
             } => Some(Self {
+                event_id: event_id.clone(),
                 sender: sender.clone(),
                 body: body.clone(),
                 timestamp: *timestamp,
@@ -90,6 +95,23 @@ impl Message {
                 is_own: *is_own,
             }),
             _ => None,
+        }
+    }
+
+    /// Builds a row from a backfilled entry.
+    ///
+    /// The same shape as [`Message::from_event`] because backfill and live events
+    /// must render through one path: a room where the first fifty rows arrived
+    /// one way and the rest another is exactly the sort of difference that only
+    /// shows up on a slow connection.
+    pub fn from_timeline_message(message: &aura_core::TimelineMessage) -> Self {
+        Self {
+            event_id: message.event_id.clone(),
+            sender: message.sender.clone(),
+            body: message.body.clone(),
+            timestamp: message.timestamp,
+            decrypted: message.decrypted,
+            is_own: message.is_own,
         }
     }
 }
@@ -250,6 +272,53 @@ impl App {
     /// Messages for a room, oldest first.
     pub fn messages(&self, room_id: &str) -> Option<&VecDeque<Message>> {
         self.timelines.get(room_id)
+    }
+
+    /// Whether this room already has rows on screen.
+    ///
+    /// Decides whether a room switch needs a backfill at all: a room that already
+    /// has history was either backfilled before or is being read live, and asking
+    /// again would re-fetch messages the TUI is already showing.
+    pub fn has_history(&self, room_id: &str) -> bool {
+        self.timelines
+            .get(room_id)
+            .is_some_and(|timeline| !timeline.is_empty())
+    }
+
+    /// Merges a backfill batch into a room, oldest first.
+    ///
+    /// Deduplicated by event id and re-sorted by timestamp, because the batch
+    /// overlaps whatever arrived live while it was in flight. Without the merge, a
+    /// slow homeserver would show the same conversation twice.
+    ///
+    /// On a conflict the row already on screen wins. A live row carries a
+    /// decryption state that backfill cannot know, so replacing it with an older
+    /// copy of the same event is a downgrade -- the visible symptom would be a
+    /// message that suddenly reads "cannot decrypt".
+    pub fn merge_history(&mut self, room_id: &str, incoming: Vec<Message>) {
+        if incoming.is_empty() {
+            return;
+        }
+        let timeline = self.timelines.entry(room_id.to_string()).or_default();
+
+        let merged: Vec<Message> = timeline.drain(..).chain(incoming).collect();
+
+        // First occurrence wins. The live rows come first in the chain, so a
+        // backfilled copy of an event the TUI already has is the one dropped.
+        let mut seen = std::collections::HashSet::with_capacity(merged.len());
+        let mut rows: Vec<Message> = merged
+            .into_iter()
+            .filter(|message| seen.insert(message.event_id.clone()))
+            .collect();
+
+        // Stable, so two events sharing a timestamp keep their arrival order.
+        rows.sort_by_key(|message| message.timestamp);
+
+        timeline.extend(rows);
+        while timeline.len() > HISTORY {
+            timeline.pop_front();
+        }
+        self.dirty = true;
     }
 
     /// Records which room is on screen, so the caller can tell the daemon.
@@ -1129,11 +1198,24 @@ mod tests {
 
     fn message(sender: &str, body: &str, decrypted: bool) -> Message {
         Message {
+            event_id: format!("$e-{sender}-{body}"),
             sender: sender.into(),
             body: body.into(),
             timestamp: 1,
             decrypted,
             is_own: sender == "@me:matrix.org",
+        }
+    }
+
+    /// A row with an explicit id and timestamp, for merge tests.
+    fn row(event_id: &str, timestamp: u64, body: &str) -> Message {
+        Message {
+            event_id: event_id.into(),
+            sender: "@ana:matrix.org".into(),
+            body: body.into(),
+            timestamp,
+            decrypted: true,
+            is_own: false,
         }
     }
 
@@ -1174,6 +1256,135 @@ mod tests {
             revision: 1,
         });
         assert_eq!(app.selected().unwrap().room_id, "!a");
+    }
+
+    #[test]
+    fn a_backfill_batch_is_merged_in_front_of_what_already_arrived() {
+        // The case backfill exists for: a room the TUI has one live message in,
+        // and fifty older ones from the server. Oldest first, no gap.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$live", 300, "le plus récent"), "!a");
+
+        app.merge_history(
+            "!a",
+            vec![
+                row("$old", 100, "le plus ancien"),
+                row("$mid", 200, "milieu"),
+            ],
+        );
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), 3, "nothing was dropped");
+        let bodies: Vec<&str> = timeline.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            vec!["le plus ancien", "milieu", "le plus récent"],
+            "a timeline reads oldest-first, so the merge has to reorder"
+        );
+    }
+
+    #[test]
+    fn an_event_present_in_both_live_and_backfill_appears_once() {
+        // The batch overlaps what arrived live while it was in flight. Without the
+        // dedup, every message fetched during a race shows up twice.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$dup", 200, "déjà là"), "!a");
+
+        app.merge_history(
+            "!a",
+            vec![row("$dup", 200, "déjà là"), row("$new", 100, "plus ancien")],
+        );
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(
+            timeline.len(),
+            2,
+            "the same event id must not become two rows"
+        );
+        assert!(
+            timeline
+                .iter()
+                .all(|m| m.body != "déjà là" || m.timestamp == 200),
+            "the surviving row keeps its own timestamp"
+        );
+    }
+
+    #[test]
+    fn the_live_row_wins_when_backfill_carries_the_same_event() {
+        // A live row knows whether the body decrypted. Letting backfill overwrite
+        // it would turn a readable message into "cannot decrypt".
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let mut live = row("$dup", 200, "lu");
+        live.decrypted = true;
+        app.push_message(live, "!a");
+
+        let mut stale = row("$dup", 200, "chiffré");
+        stale.decrypted = false;
+        app.merge_history("!a", vec![stale]);
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), 1);
+        assert!(
+            timeline[0].decrypted,
+            "the live decryption state must survive"
+        );
+        assert_eq!(timeline[0].body, "lu", "and so must the live body");
+    }
+
+    #[test]
+    fn a_backfill_batch_cannot_grow_the_timeline_past_the_cap() {
+        // The cap exists so a slow TUI cannot grow without bound. A backfill of
+        // HISTORY + 50 rows must not walk straight past it.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let batch: Vec<Message> = (0..(HISTORY + 50))
+            .map(|index| {
+                row(
+                    &format!("$e{index}"),
+                    index as u64,
+                    &format!("line {index}"),
+                )
+            })
+            .collect();
+
+        app.merge_history("!a", batch);
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), HISTORY, "history must stay bounded");
+        assert_eq!(
+            timeline.back().unwrap().body,
+            format!("line {}", HISTORY + 49),
+            "the cap drops the oldest, so the newest survives"
+        );
+    }
+
+    #[test]
+    fn an_empty_backfill_batch_changes_nothing() {
+        // A room whose history the server has forgotten, or a room with only
+        // state events. Must not create an empty timeline or clear what is there.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$live", 100, "déjà là"), "!a");
+
+        app.merge_history("!a", vec![]);
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), 1, "an empty batch is not a reset");
+    }
+
+    #[test]
+    fn a_room_with_rows_is_not_asked_for_history_again() {
+        // The TUI asks for history when it opens a room with nothing on screen.
+        // Re-asking for a room already showing fifty messages would be pure
+        // traffic, and on a busy room the user switches between, it is what makes
+        // opening a room feel slow.
+        let mut app = app_with(vec![room("!a", "a", 0, 0), room("!b", "b", 0, 0)]);
+        assert!(!app.has_history("!a"), "a room nobody opened has no rows");
+
+        app.push_message(row("$e", 1, "hello"), "!a");
+        assert!(app.has_history("!a"), "and now it does");
+        assert!(
+            !app.has_history("!b"),
+            "rows belong to their own room, so !b is still empty"
+        );
     }
 
     #[test]

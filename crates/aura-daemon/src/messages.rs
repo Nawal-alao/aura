@@ -9,7 +9,7 @@
 //! mutations of what came before, so they are reported as they arrive and the
 //! TUI applies them by event id. That keeps the daemon stateless about history.
 
-use aura_core::Event;
+use aura_core::{Event, TimelineMessage};
 use matrix_sdk::deserialized_responses::{
     TimelineEvent, TimelineEventKind, UnableToDecryptInfo, UnableToDecryptReason,
 };
@@ -48,6 +48,22 @@ impl Message {
     pub fn to_event(&self) -> Event {
         Event::Message {
             room_id: self.room_id.clone(),
+            event_id: self.event_id.clone(),
+            sender: self.sender.clone(),
+            body: self.body.clone(),
+            decrypted: self.decrypted,
+            timestamp: self.timestamp,
+            is_own: self.is_own,
+        }
+    }
+
+    /// The row as carried inside [`Event::History`].
+    ///
+    /// Same fields as [`Message::to_event`], which is the point: the TUI has one
+    /// shape to render and one insertion path, whether a row arrived from `/sync`
+    /// or from backfill.
+    pub fn to_timeline_message(&self) -> TimelineMessage {
+        TimelineMessage {
             event_id: self.event_id.clone(),
             sender: self.sender.clone(),
             body: self.body.clone(),

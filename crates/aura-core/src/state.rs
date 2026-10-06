@@ -147,6 +147,32 @@ pub enum Command {
     Relogin,
     /// Ask the daemon to restart the sync loop.
     Resync,
+    /// Load recent history for a room the TUI just opened.
+    ///
+    /// Sent on room switch rather than once at startup: the daemon cannot know
+    /// which room the user will read first, and backfilling every room of a
+    /// hundred-room account on attach is a lot of traffic nobody asked for.
+    History { room_id: String },
+}
+
+/// One row of a timeline, as carried inside [`Event::History`].
+///
+/// A struct rather than inline fields because a batch needs a type to hold, and
+/// reusing [`Event::Message`]'s shape means the TUI has exactly one code path for
+/// "a row arrived", whether it came from `/sync` or from backfill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineMessage {
+    pub event_id: String,
+    pub sender: String,
+    /// Rendered plain text; the TUI applies its own markdown pass.
+    pub body: String,
+    /// False when E2EE decryption failed. Clients render a placeholder rather
+    /// than the ciphertext.
+    #[serde(default)]
+    pub decrypted: bool,
+    pub timestamp: u64,
+    #[serde(default)]
+    pub is_own: bool,
 }
 
 /// The TUI's focus report. `visible` is false when the TUI is backgrounded,
@@ -201,6 +227,18 @@ pub enum Event {
     VerificationNeeded { user_id: String },
     /// Nothing further to send; the client should ask for a snapshot.
     Heartbeat,
+    /// Recent history for one room, oldest first, in reply to
+    /// [`Command::History`].
+    ///
+    /// A batch rather than a run of [`Event::Message`]: history is not "new
+    /// activity", so it must not arrive interleaved with live messages, and a
+    /// hundred one-line events would make the TUI re-sort on every arrival. One
+    /// frame, one insertion, and a client that reconnects mid-reply either gets
+    /// the whole room or none of it.
+    History {
+        room_id: String,
+        messages: Vec<TimelineMessage>,
+    },
 }
 
 /// Key used to suppress self-notifications without leaking ids into the log.

@@ -216,7 +216,7 @@ fn run(
 }
 
 /// Applies everything the IPC thread has produced since the last pass.
-fn apply_incoming(app: &mut App, _client: &Client, incoming: &std::sync::mpsc::Receiver<Incoming>) {
+fn apply_incoming(app: &mut App, client: &Client, incoming: &std::sync::mpsc::Receiver<Incoming>) {
     while let Ok(item) = incoming.try_recv() {
         match item {
             Incoming::Connected => app.set_connection(Connection::Live),
@@ -228,13 +228,18 @@ fn apply_incoming(app: &mut App, _client: &Client, incoming: &std::sync::mpsc::R
                 }
                 app.set_connection(Connection::Offline(reason));
             }
-            Incoming::Event(event) => apply_event(app, event),
+            Incoming::Event(event) => apply_event(app, client, event),
         }
     }
 }
 
 /// Folds one daemon event into the UI.
-fn apply_event(app: &mut App, event: Event) {
+///
+/// Takes the IPC client because one event can require a request back to the
+/// daemon: landing on a room with no rows is a case that needs asking about, and
+/// threading a request through `App` would put a socket in the middle of the draw
+/// code.
+fn apply_event(app: &mut App, client: &Client, event: Event) {
     // Matched by reference throughout: the message arm needs both the room id
     // and the message body out of the same event, and binding by value would move
     // the event before the body could be read from it.
@@ -255,6 +260,12 @@ fn apply_event(app: &mut App, event: Event) {
                 // already focused: otherwise the daemon would keep suppressing
                 // notifications for the room the user just navigated away from.
                 app.set_focused_room(Some(room_id.clone()));
+                // The click came from the bar, so there is no local Effect to
+                // hang a backfill on. Asking here is what makes a bar click land
+                // on a conversation rather than on an empty pane.
+                if !app.has_history(room_id) && !app.read_only {
+                    let _ = client.load_history(room_id);
+                }
             }
         }
         Event::Message { room_id, .. } => {
@@ -265,6 +276,13 @@ fn apply_event(app: &mut App, event: Event) {
             if let Some(message) = Message::from_event(&event) {
                 app.push_message(message, room_id);
             }
+        }
+        Event::History { room_id, messages } => {
+            let rows = messages
+                .iter()
+                .map(Message::from_timeline_message)
+                .collect();
+            app.merge_history(room_id, rows);
         }
         Event::SyncError { message } => {
             // A status line, not a dialog: the daemon losing sync is something the
@@ -323,8 +341,17 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "open room");
                 return;
             }
+            let empty = !app.has_history(&room_id);
             app.select_room(&room_id);
-            app.set_focused_room(Some(room_id));
+            app.set_focused_room(Some(room_id.clone()));
+
+            // Only for a room with nothing on screen. Re-fetching a room that is
+            // already showing fifty messages would be traffic for no visible gain,
+            // and on a large room the user switches between, it would be the
+            // slowest thing in the app.
+            if empty && !app.read_only {
+                let _ = client.load_history(&room_id);
+            }
         }
         Effect::MarkRead(room_id) => {
             if !client.mark_read(&room_id) {
@@ -777,6 +804,7 @@ mod tests {
 
         apply_event(
             &mut app,
+            &crate::Client::detached().0,
             Event::Status(Box::new(aura_core::Status {
                 revision: 42,
                 connected: true,
@@ -830,6 +858,7 @@ mod tests {
 
         apply_event(
             &mut app,
+            &crate::Client::detached().0,
             Event::OpenRoom {
                 room_id: "!b:matrix.org".to_string(),
             },
@@ -840,6 +869,87 @@ mod tests {
             app.focused_room.as_deref(),
             Some("!b:matrix.org"),
             "focus follows the click, or the daemon keeps silencing the old room"
+        );
+    }
+
+    #[test]
+    fn a_bar_click_backfills_a_room_that_has_no_history() {
+        // Without this, clicking a room in the bar lands on an empty pane: the
+        // room list has a preview line, the timeline has nothing, and the user
+        // cannot read the conversation they just asked for.
+        let mut app = App::new(
+            aura_theme::Theme::default(),
+            aura_core::Status {
+                connected: true,
+                rooms: vec![room("!a:matrix.org", "Ana", 0, 0)],
+                ..aura_core::Status::default()
+            },
+        );
+        assert!(
+            !app.has_history("!a:matrix.org"),
+            "precondition: nothing loaded"
+        );
+        let (client, sent) = crate::Client::recording();
+
+        apply_event(
+            &mut app,
+            &client,
+            Event::OpenRoom {
+                room_id: "!a:matrix.org".to_string(),
+            },
+        );
+
+        // The daemon is what fills the timeline, so the assertion is that the
+        // request went out -- not that rows appeared.
+        assert!(
+            matches!(
+                sent.try_recv(),
+                Ok(aura_core::Command::History { room_id }) if room_id == "!a:matrix.org"
+            ),
+            "a bar click must ask the daemon for that room's history"
+        );
+    }
+
+    #[test]
+    fn a_bar_click_does_not_re_request_history_it_already_has() {
+        // Re-fetching fifty messages the TUI is already showing is pure traffic,
+        // and on a busy room the user switches between, it is what makes switching
+        // feel slow.
+        let mut app = App::new(
+            aura_theme::Theme::default(),
+            aura_core::Status {
+                connected: true,
+                rooms: vec![room("!a:matrix.org", "Ana", 0, 0)],
+                ..aura_core::Status::default()
+            },
+        );
+        app.push_message(
+            ui::Message {
+                event_id: "$e".into(),
+                sender: "@ana:matrix.org".into(),
+                body: "salut".into(),
+                timestamp: 1,
+                decrypted: true,
+                is_own: false,
+            },
+            "!a:matrix.org",
+        );
+        let (client, sent) = crate::Client::recording();
+
+        apply_event(
+            &mut app,
+            &client,
+            Event::OpenRoom {
+                room_id: "!a:matrix.org".to_string(),
+            },
+        );
+
+        let requested_history = sent
+            .try_recv()
+            .is_ok_and(|command| matches!(command, aura_core::Command::History { .. }));
+        assert!(
+            !requested_history,
+            "the room already had rows, so no second backfill is warranted"
         );
     }
 
@@ -860,6 +970,7 @@ mod tests {
 
         apply_event(
             &mut app,
+            &crate::Client::detached().0,
             Event::OpenRoom {
                 room_id: "!gone:matrix.org".to_string(),
             },

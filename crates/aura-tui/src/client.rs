@@ -111,6 +111,23 @@ impl Client {
         (Self { outgoing: None }, incoming_rx)
     }
 
+    /// A client that queues commands instead of writing them to a socket.
+    ///
+    /// For tests that need to assert *what* the TUI asked the daemon for. Without
+    /// it, "the bar click backfills the room" is untestable: a detached client
+    /// reports every send as failed and a connected one needs a real daemon, so
+    /// both make the request invisible.
+    #[cfg(test)]
+    pub fn recording() -> (Self, mpsc::Receiver<Command>) {
+        let (outgoing, outgoing_rx) = mpsc::channel();
+        (
+            Self {
+                outgoing: Some(outgoing),
+            },
+            outgoing_rx,
+        )
+    }
+
     /// Sends a command.
     ///
     /// Reports failure instead of panicking: the IPC thread can exit at any
@@ -138,6 +155,13 @@ impl Client {
         self.send(Command::Send {
             room_id: room_id.to_string(),
             body: body.to_string(),
+        })
+    }
+
+    /// Asks for recent history of a room the user just opened.
+    pub fn load_history(&self, room_id: &str) -> bool {
+        self.send(Command::History {
+            room_id: room_id.to_string(),
         })
     }
 

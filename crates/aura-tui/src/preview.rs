@@ -167,6 +167,9 @@ fn timelines(clock: u64) -> Vec<(&'static str, Vec<Message>)> {
 
 fn msg(sender: &str, body: &str, timestamp: u64, is_own: bool) -> Message {
     Message {
+        // A real-looking id so the preview exercises the same merge path a live
+        // session does; nothing renders it.
+        event_id: format!("$preview-{timestamp}-{sender}"),
         sender: sender.to_string(),
         body: body.to_string(),
         timestamp,
