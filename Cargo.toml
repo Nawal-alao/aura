@@ -35,6 +35,10 @@ strip = true
 # profile light keeps the edit/run loop usable while iterating on the UI.
 [profile.dev]
 opt-level = 1
+# Full debuginfo for our own crates is mostly overhead on a TUI; line tables
+# keep panics readable without tripling artifact size. Dependency crates already
+# compile with opt-level 2 (below), so their symbols are rarely stepped into.
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2

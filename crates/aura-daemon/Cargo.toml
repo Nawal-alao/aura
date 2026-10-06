@@ -24,7 +24,13 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time", "fs"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-matrix-sdk = { version = "=0.19.1", features = ["rustls-aws-lc-rs", "qrcode"] }
+# `default-features = false` on purpose: the SDK's defaults also pull automatic
+# room-key forwarding and QR login, which the daemon never calls. The three kept
+# features are what this binary actually touches -- the sqlite stores that make
+# the session resumable, the Olm machine that decrypts encrypted rooms, and the
+# TLS in front of /sync. (reqwest 0.13 only ships the aws-lc provider, so that
+# specific crate still compiles; it is the one unavoidable C build in the tree.)
+matrix-sdk = { version = "=0.19.1", default-features = false, features = ["sqlite", "e2e-encryption", "rustls-aws-lc-rs"] }
 url = "2.5.7"
 
 [dev-dependencies]

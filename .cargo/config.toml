@@ -1,0 +1,8 @@
+# rustc drives the linker through clang so mold takes over the final `ld`.
+# mold links in tens of milliseconds, which is the difference between "fix one
+# type and wait" and "edit-clippy-fix-edit" being a single focused loop.
+# (Per-package crate linking still uses the default `cc`/`rust-lld`; this only
+# covers the final binary link.)
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
