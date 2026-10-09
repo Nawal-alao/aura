@@ -12,6 +12,7 @@
 // the default depth limit on that stack.
 #![recursion_limit = "256"]
 
+pub mod instance;
 pub mod messages;
 pub mod rooms;
 pub mod server;

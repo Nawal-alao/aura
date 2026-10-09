@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub enum Mode {
     Normal,
     Insert,
+    Login,
     Command,
 }
 
@@ -38,6 +39,7 @@ impl Mode {
         match self {
             Self::Normal => "NORMAL",
             Self::Insert => "INSERT",
+            Self::Login => "LOGIN",
             Self::Command => "COMMAND",
         }
     }
@@ -132,6 +134,7 @@ pub enum Action {
     SearchPrev,
     EnterCommand,
     Accept,
+    Complete,
 
     // panes and modes
     ToggleHelp,
@@ -142,6 +145,8 @@ pub enum Action {
     ForceQuit,
     Resync,
     Relogin,
+    Logout,
+    OpenLogin,
     Redraw,
 }
 
@@ -182,6 +187,7 @@ impl Action {
             Self::SearchPrev => "previous match",
             Self::EnterCommand => "open the command line",
             Self::Accept => "accept",
+            Self::Complete => "complete from suggestions",
             Self::ToggleHelp => "toggle help",
             Self::ToggleRoomInfo => "toggle the room info pane",
             Self::ToggleCompose => "focus or unfocus the composer",
@@ -189,6 +195,8 @@ impl Action {
             Self::ForceQuit => "quit immediately",
             Self::Resync => "restart the sync loop",
             Self::Relogin => "log in again",
+            Self::Logout => "log out",
+            Self::OpenLogin => "open login screen",
             Self::Redraw => "force a redraw",
         }
     }
@@ -270,12 +278,15 @@ impl Action {
             | Self::Accept => Composer,
             Self::Search | Self::SearchNext | Self::SearchPrev => Search,
             Self::EnterCommand
+            | Self::Complete
             | Self::Esc
             | Self::ToggleHelp
             | Self::Quit
             | Self::ForceQuit
             | Self::Resync
             | Self::Relogin
+            | Self::Logout
+            | Self::OpenLogin
             | Self::Redraw => Misc,
         }
     }
@@ -404,6 +415,9 @@ pub fn defaults() -> Keymap {
     map.bind(Mode::Normal, Key::Char('g'), Action::Top);
     map.bind(Mode::Normal, Key::Char('G'), Action::Bottom);
     map.bind(Mode::Normal, Key::Char('h'), Action::FocusLeft);
+    // `l` is vim's motion to the right, and it was rebound to OpenLogin while
+    // the login screen was wired up -- which silently dropped FocusRight.
+    // `L` (shift) keeps the login screen reachable instead.
     map.bind(Mode::Normal, Key::Char('l'), Action::FocusRight);
     map.bind(Mode::Normal, Key::Named("left".into()), Action::FocusLeft);
     map.bind(Mode::Normal, Key::Named("right".into()), Action::FocusRight);
@@ -431,6 +445,15 @@ pub fn defaults() -> Keymap {
     // `R` for reply keeps the single-letter reply key next to the other chat
     // verbs; Shift survives, so `r` (react) and `R` (reply) do not collide.
     map.bind(Mode::Normal, Key::Char('R'), Action::ReplyToMessage);
+    map.bind(Mode::Normal, Key::Char('L'), Action::OpenLogin);
+    map.bind(
+        Mode::Normal,
+        Key::Modified {
+            modifier: "ctrl".into(),
+            key: "x".into(),
+        },
+        Action::Logout,
+    );
     map.bind(Mode::Normal, Key::Char('y'), Action::Yank);
     map.bind(Mode::Normal, Key::Char('p'), Action::Paste);
     map.bind(
@@ -488,6 +511,11 @@ pub fn defaults() -> Keymap {
     // Command mode.
     map.bind(Mode::Command, Key::Named("esc".into()), Action::Esc);
     map.bind(Mode::Command, Key::Named("enter".into()), Action::Accept);
+    // A prompt worth autocompleting needs a way to reach the list under it:
+    // Tab takes the selected suggestion, the arrows walk the list.
+    map.bind(Mode::Command, Key::Named("tab".into()), Action::Complete);
+    map.bind(Mode::Command, Key::Named("up".into()), Action::Up);
+    map.bind(Mode::Command, Key::Named("down".into()), Action::Down);
 
     map
 }
@@ -554,6 +582,17 @@ mod tests {
         assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));
         assert_eq!(lookup(Mode::Normal, ":"), Some(Action::EnterCommand));
         assert_eq!(lookup(Mode::Normal, "esc"), None);
+    }
+
+    #[test]
+    fn lowercase_l_stays_a_motion_and_shift_l_opens_the_login_screen() {
+        // Regression: wiring the login screen rebound `l` to OpenLogin, which
+        // silently dropped FocusRight (the pane toggle `h`/`l` pair), and a
+        // duplicate bind of `l` right below `L` hid it -- `HashMap::insert`
+        // overwrites without complaining, so the collision test can never see it.
+        assert_eq!(lookup(Mode::Normal, "l"), Some(Action::FocusRight));
+        assert_eq!(lookup(Mode::Normal, "h"), Some(Action::FocusLeft));
+        assert_eq!(lookup(Mode::Normal, "L"), Some(Action::OpenLogin));
     }
 
     #[test]

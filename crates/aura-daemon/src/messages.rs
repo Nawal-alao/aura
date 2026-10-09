@@ -9,7 +9,7 @@
 //! mutations of what came before, so they are reported as they arrive and the
 //! TUI applies them by event id. That keeps the daemon stateless about history.
 
-use aura_core::{Event, TimelineMessage};
+use aura_core::{Event, ReplyQuote, TimelineMessage};
 use matrix_sdk::deserialized_responses::{
     TimelineEvent, TimelineEventKind, UnableToDecryptInfo, UnableToDecryptReason,
 };
@@ -19,7 +19,10 @@ use matrix_sdk::deserialized_responses::{
 // do not unify.
 use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
-use matrix_sdk::ruma::events::room::message::{MessageType, Relation};
+use matrix_sdk::ruma::events::room::{
+    MediaSource,
+    message::{MessageType, Relation, RoomMessageEventContentWithoutRelation},
+};
 use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
 };
@@ -45,6 +48,20 @@ pub struct Message {
     pub decrypted: bool,
     pub timestamp: u64,
     pub is_own: bool,
+    /// Optional Matrix content URI for images/files (mxc://...)
+    pub mxc_uri: Option<String>,
+    /// Optional image width in pixels
+    pub image_width: Option<u32>,
+    /// Optional image height in pixels
+    pub image_height: Option<u32>,
+    /// Optional file size in bytes
+    pub file_size: Option<u64>,
+    /// Optional file name
+    pub file_name: Option<String>,
+    /// Optional thread root event ID (for messages in a thread)
+    pub thread_root: Option<String>,
+    /// Present when this row answers an earlier message.
+    pub reply: Option<ReplyQuote>,
 }
 
 /// A rewrite of an earlier message, carried on its own.
@@ -136,6 +153,13 @@ impl Message {
             decrypted: self.decrypted,
             timestamp: self.timestamp,
             is_own: self.is_own,
+            mxc_uri: self.mxc_uri.clone(),
+            image_width: self.image_width,
+            image_height: self.image_height,
+            file_size: self.file_size,
+            file_name: self.file_name.clone(),
+            thread_root: self.thread_root.clone(),
+            reply: self.reply.clone(),
         }
     }
 
@@ -152,6 +176,7 @@ impl Message {
             decrypted: self.decrypted,
             timestamp: self.timestamp,
             is_own: self.is_own,
+            reply: self.reply.clone(),
         }
     }
 }
@@ -231,19 +256,33 @@ pub fn render_event(room_id: &str, event: &TimelineEvent, own_user_id: &str) -> 
                 }));
             }
 
-            // A reply is otherwise an ordinary message: the body is the reply
-            // text and the quote lives in a separate event. Falling through to
-            // the normal path shows the reply's own text, which is what the
-            // reader wants. Rendering the quote marker here instead would
-            // replace every reply with the word "reply".
+            // A reply is otherwise an ordinary message: the relation carries
+            // the target, and the fallback quote a legacy client would prefix
+            // the body with is moved into `reply` so the TUI renders it once,
+            // in its own column, instead of as part of the text.
+            let in_reply_to = reply_target_of(&message.content.relates_to);
+            let (body, reply_author, reply_body) =
+                render_reply_body(&message.content.msgtype, in_reply_to.is_some());
+
             Some(Rendered::Row(Message {
                 room_id: room_id.to_string(),
                 event_id: message.event_id.to_string(),
                 sender,
-                body: renderable_body(&message.content.msgtype),
+                body,
                 decrypted: true,
                 timestamp,
                 is_own,
+                mxc_uri: extract_mxc_uri(&message.content.msgtype),
+                image_width: extract_image_width(&message.content.msgtype),
+                image_height: extract_image_height(&message.content.msgtype),
+                file_size: extract_file_size(&message.content.msgtype),
+                file_name: extract_file_name(&message.content.msgtype),
+                thread_root: extract_thread_root(&message.content.relates_to),
+                reply: in_reply_to.map(|in_reply_to| ReplyQuote {
+                    in_reply_to,
+                    author: reply_author,
+                    body: reply_body,
+                }),
             }))
         }
         _ => None,
@@ -307,6 +346,13 @@ fn undecryptable(room_id: &str, event: &TimelineEvent, utd_info: &UnableToDecryp
         decrypted: false,
         timestamp: seconds(event.timestamp),
         is_own: false,
+        mxc_uri: None,
+        image_width: None,
+        image_height: None,
+        file_size: None,
+        file_name: None,
+        thread_root: None,
+        reply: None,
     }
 }
 
@@ -325,6 +371,80 @@ pub fn renderable_body(msgtype: &MessageType) -> String {
         MessageType::File(_) => "📎 file".to_string(),
         MessageType::Location(_) => "📍 location".to_string(),
         other => format!("{other:?}"),
+    }
+}
+
+/// Extracts the MXC URI from a message type if it's an image or file.
+fn extract_mxc_uri(msgtype: &MessageType) -> Option<String> {
+    fn source_to_string(source: &MediaSource) -> Option<String> {
+        match source {
+            MediaSource::Plain(uri) => Some(uri.to_string()),
+            MediaSource::Encrypted(_) => None, // Can't easily get URL from encrypted
+        }
+    }
+
+    match msgtype {
+        MessageType::Image(image) => source_to_string(&image.source),
+        MessageType::File(file) => source_to_string(&file.source),
+        MessageType::Video(video) => source_to_string(&video.source),
+        MessageType::Audio(audio) => source_to_string(&audio.source),
+        _ => None,
+    }
+}
+
+/// Extracts image width from a message type if it's an image.
+fn extract_image_width(msgtype: &MessageType) -> Option<u32> {
+    match msgtype {
+        MessageType::Image(image) => image
+            .info
+            .as_ref()
+            .and_then(|i| i.width.map(|w| w.try_into().ok()))
+            .flatten(),
+        MessageType::Video(video) => video
+            .info
+            .as_ref()
+            .and_then(|i| i.width.map(|w| w.try_into().ok()))
+            .flatten(),
+        _ => None,
+    }
+}
+
+/// Extracts image height from a message type if it's an image.
+fn extract_image_height(msgtype: &MessageType) -> Option<u32> {
+    match msgtype {
+        MessageType::Image(image) => image
+            .info
+            .as_ref()
+            .and_then(|i| i.height.map(|h| h.try_into().ok()))
+            .flatten(),
+        MessageType::Video(video) => video
+            .info
+            .as_ref()
+            .and_then(|i| i.height.map(|h| h.try_into().ok()))
+            .flatten(),
+        _ => None,
+    }
+}
+
+/// Extracts file size from a message type if available.
+fn extract_file_size(msgtype: &MessageType) -> Option<u64> {
+    match msgtype {
+        MessageType::Image(image) => image.info.as_ref().and_then(|i| i.size.map(u64::from)),
+        MessageType::File(file) => file.info.as_ref().and_then(|i| i.size.map(u64::from)),
+        MessageType::Video(video) => video.info.as_ref().and_then(|i| i.size.map(u64::from)),
+        MessageType::Audio(audio) => audio.info.as_ref().and_then(|i| i.size.map(u64::from)),
+        _ => None,
+    }
+}
+
+/// Extracts file name from a message type if available.
+fn extract_file_name(msgtype: &MessageType) -> Option<String> {
+    match msgtype {
+        MessageType::Image(image) => image.filename.clone(),
+        MessageType::File(file) => file.filename.clone(),
+        MessageType::Video(video) => video.filename.clone(),
+        MessageType::Audio(audio) => audio.filename.clone(),
+        _ => None,
     }
 }
 
@@ -358,6 +478,130 @@ pub fn decrypt_reason(reason: &UnableToDecryptReason) -> String {
         }
         other => format!("{other:?}"),
     }
+}
+
+/// Extracts the thread root event ID from a relation if present.
+fn extract_thread_root(
+    relates_to: &Option<Relation<RoomMessageEventContentWithoutRelation>>,
+) -> Option<String> {
+    relates_to.as_ref().and_then(|rel| {
+        if let Relation::Thread(thread) = rel {
+            Some(thread.event_id.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// The event a reply answers, from the relation that carries it.
+///
+/// Threads carry an `m.in_reply_to` too, but when `is_falling_back` is set it
+/// exists only so thread-unaware clients still show some context -- it points
+/// at the thread's latest event, not at anything that was answered. Reading it
+/// as a reply would paint every message in a thread as an answer.
+fn reply_target_of(
+    relates_to: &Option<Relation<RoomMessageEventContentWithoutRelation>>,
+) -> Option<String> {
+    match relates_to.as_ref()? {
+        Relation::Reply(reply) => Some(reply.in_reply_to.event_id.to_string()),
+        Relation::Thread(thread) if !thread.is_falling_back => thread
+            .in_reply_to
+            .as_ref()
+            .map(|reply| reply.event_id.to_string()),
+        _ => None,
+    }
+}
+
+/// Flattens a message type into display text, pulling the reply fallback out
+/// of the body first.
+///
+/// Returns the body, then the quoted author and quoted line when the event is
+/// a reply whose body carried the legacy `> <@author> quote` fallback. Only
+/// called for an event that carries the reply relation: an ordinary message
+/// starting with `> ` is a blockquote the author wrote, not a fallback.
+fn render_reply_body(
+    msgtype: &MessageType,
+    is_reply: bool,
+) -> (String, Option<String>, Option<String>) {
+    if !is_reply {
+        return (renderable_body(msgtype), None, None);
+    }
+
+    // Only these three carry free text that a fallback could live in;
+    // attachments become labels in `renderable_body`.
+    let raw = match msgtype {
+        MessageType::Text(text) => &text.body,
+        MessageType::Notice(notice) => &notice.body,
+        MessageType::Emote(emote) => &emote.body,
+        other => return (renderable_body(other), None, None),
+    };
+
+    let (author, quote, answer) = split_reply_fallback(raw);
+    let body = match msgtype {
+        MessageType::Emote(_) => format!("* {answer}"),
+        _ => answer,
+    };
+    (body, author, quote)
+}
+
+/// Splits a reply body into its legacy fallback quote and the answer's text.
+///
+/// The fallback is `> <@author> quoted lines` followed by the reply itself;
+/// clients without `m.in_reply_to` support still rely on it, so many clients
+/// that do support replies keep writing it. The quote is extracted as
+/// metadata rather than left in the text: the row knows what it answers, and
+/// showing both would repeat the same context twice.
+///
+/// Anything that does not match the shape comes back untouched. The pattern is
+/// deliberately narrow (`> <` at the very start, a blank-or-not line after
+/// every quote line) so a pasted quote or a blockquote that merely resembles a
+/// fallback keeps its text; a body that ends mid-quote has no answer to
+/// separate and is likewise left alone.
+fn split_reply_fallback(body: &str) -> (Option<String>, Option<String>, String) {
+    let is_fallback_shape =
+        (body.starts_with("> <") || body.starts_with("> * <")) && body.contains('\n');
+    if !is_fallback_shape {
+        return (None, None, body.to_string());
+    }
+
+    let mut author = None;
+    let mut quote = String::new();
+    let mut rest = body;
+    let mut first_line = true;
+
+    while let Some(after_prefix) = rest.strip_prefix("> ") {
+        let Some((line, tail)) = after_prefix.split_once('\n') else {
+            // The body ends inside the quote: nothing is known to be an
+            // answer, so there is no fallback to strip.
+            return (None, None, body.to_string());
+        };
+        if first_line {
+            first_line = false;
+            // Emote fallbacks write the mention as `> * <@author>`.
+            let content = line.strip_prefix("* ").unwrap_or(line);
+            match content
+                .strip_prefix('<')
+                .and_then(|rest| rest.split_once('>'))
+            {
+                Some((who, text)) if who.starts_with('@') => {
+                    author = Some(who.to_string());
+                    quote.push_str(text.trim_start());
+                }
+                _ => return (None, None, body.to_string()),
+            }
+        } else if quote.is_empty() {
+            // The quoted message opened with an empty line; the next line of
+            // the quote is the closest thing to a quotable first line.
+            quote.push_str(line);
+        }
+        rest = tail;
+    }
+
+    // The blank line between the quote and the answer, when the sender wrote
+    // one; without it the answer simply follows the quote.
+    let answer = rest.strip_prefix('\n').unwrap_or(rest);
+    let quote = (!quote.is_empty()).then_some(quote);
+    (author, quote, answer.to_string())
 }
 
 /// Milliseconds since the epoch, as whole seconds.
@@ -662,6 +906,147 @@ mod tests {
         assert_eq!(row.timestamp, seconds(Some(ms(1_700_000_100))));
     }
 
+    /// The reply relation names the target; the legacy fallback the sending
+    /// client prefixed the body with is parsed into the quote and stripped, so
+    /// the TUI can render it once in its own column instead of as text.
+    #[test]
+    fn a_reply_carries_its_target_and_strips_the_fallback() {
+        let row = row_of(message_event(serde_json::json!({
+            "msgtype": "m.text",
+            "body": "> <@bob:matrix.org> On se voit à quelle heure ?\n\nÀ 15h devant le café !",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$e0:matrix.org" } }
+        })));
+
+        let reply = row.reply.expect("a reply keeps its target");
+        assert_eq!(reply.in_reply_to, "$e0:matrix.org");
+        assert_eq!(reply.author.as_deref(), Some("@bob:matrix.org"));
+        assert_eq!(reply.body.as_deref(), Some("On se voit à quelle heure ?"));
+        assert_eq!(
+            row.body, "À 15h devant le café !",
+            "the fallback must not show a second time as body text"
+        );
+    }
+
+    /// This client's own replies arrive with the relation but no fallback:
+    /// `make_reply_to` adds none. The target still has to travel, or the TUI
+    /// could never resolve the quote.
+    #[test]
+    fn a_reply_without_a_fallback_still_names_its_target() {
+        let row = row_of(message_event(serde_json::json!({
+            "msgtype": "m.text",
+            "body": "À 15h devant le café !",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$e0:matrix.org" } }
+        })));
+
+        let reply = row.reply.expect("the relation alone carries the target");
+        assert_eq!(reply.in_reply_to, "$e0:matrix.org");
+        assert_eq!(reply.author, None, "no fallback, no parsed quote");
+        assert_eq!(reply.body, None);
+        assert_eq!(row.body, "À 15h devant le café !");
+    }
+
+    /// A pasted quote without the relation is just text the author wrote.
+    /// Stripping it would eat the first line of an ordinary message.
+    #[test]
+    fn a_blockquote_is_not_a_reply() {
+        let body = "> <@bob:matrix.org> On se voit à quelle heure ?\n\nMais non.";
+        let row = row_of(message_event(serde_json::json!({
+            "msgtype": "m.text",
+            "body": body
+        })));
+
+        assert!(row.reply.is_none());
+        assert_eq!(row.body, body);
+    }
+
+    /// The emote fallback writes the mention as `> * <@author>`, and the
+    /// rendered `* ` marker must survive the strip.
+    #[test]
+    fn an_emote_reply_keeps_its_star_and_loses_the_fallback() {
+        let row = row_of(message_event(serde_json::json!({
+            "msgtype": "m.emote",
+            "body": "> * <@bob:matrix.org> waves\n\nhides",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$e0:matrix.org" } }
+        })));
+
+        let reply = row.reply.expect("an emote reply still answers something");
+        assert_eq!(reply.author.as_deref(), Some("@bob:matrix.org"));
+        assert_eq!(reply.body.as_deref(), Some("waves"));
+        assert_eq!(row.body, "* hides");
+    }
+
+    /// A thread message's `m.in_reply_to` is a fallback for thread-unaware
+    /// clients unless `is_falling_back` says otherwise; treating the fallback
+    /// kind as a reply would render every message in a thread as an answer.
+    #[test]
+    fn a_falling_back_thread_is_not_a_reply() {
+        let row = row_of(message_event(serde_json::json!({
+            "msgtype": "m.text",
+            "body": "in the thread",
+            "m.relates_to": {
+                "rel_type": "m.thread",
+                "event_id": "$root:matrix.org",
+                "m.in_reply_to": { "event_id": "$latest:matrix.org" },
+                "is_falling_back": true
+            }
+        })));
+
+        assert!(
+            row.reply.is_none(),
+            "the fallback points at the thread, not an answer"
+        );
+        assert_eq!(row.thread_root.as_deref(), Some("$root:matrix.org"));
+    }
+
+    /// A reply inside a thread sets `is_falling_back: false`, and its
+    /// `m.in_reply_to` names the message actually answered.
+    #[test]
+    fn a_real_reply_inside_a_thread_keeps_its_target() {
+        let row = row_of(message_event(serde_json::json!({
+            "msgtype": "m.text",
+            "body": "> <@bob:matrix.org> salut\n\nbonsoir",
+            "m.relates_to": {
+                "rel_type": "m.thread",
+                "event_id": "$root:matrix.org",
+                "m.in_reply_to": { "event_id": "$target:matrix.org" },
+                "is_falling_back": false
+            }
+        })));
+
+        let reply = row.reply.expect("a threaded reply is still a reply");
+        assert_eq!(reply.in_reply_to, "$target:matrix.org");
+        assert_eq!(row.thread_root.as_deref(), Some("$root:matrix.org"));
+        assert_eq!(row.body, "bonsoir");
+    }
+
+    /// The wire shape of the quote is what the TUI parses, so it must
+    /// round-trip through JSON without the optional halves becoming nulls
+    /// the TUI would have to special-case.
+    #[test]
+    fn a_replies_quote_survives_the_wire() {
+        use aura_core::ReplyQuote;
+
+        let full = ReplyQuote {
+            in_reply_to: "$e0:matrix.org".into(),
+            author: Some("@bob:matrix.org".into()),
+            body: Some("salut".into()),
+        };
+        let json = serde_json::to_string(&full).expect("serializable");
+        assert!(!json.contains("null"), "{json}");
+        let parsed: ReplyQuote = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(parsed, full);
+
+        let bare = ReplyQuote {
+            in_reply_to: "$e0:matrix.org".into(),
+            author: None,
+            body: None,
+        };
+        let json = serde_json::to_string(&bare).expect("serializable");
+        assert_eq!(json, r#"{"in_reply_to":"$e0:matrix.org"}"#);
+        let parsed: ReplyQuote = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(parsed, bare);
+    }
+
     #[test]
     fn decrypt_failures_get_actionable_wording() {
         // The withheld case is the one a user can reason about: the sender chose
@@ -733,6 +1118,13 @@ mod tests {
             decrypted,
             timestamp: 1_700_000_000,
             is_own: false,
+            mxc_uri: None,
+            image_width: None,
+            image_height: None,
+            file_size: None,
+            file_name: None,
+            thread_root: None,
+            reply: None,
         })
         .expect("serializable");
         assert!(json.contains(r#""event":"message""#), "{json}");
@@ -760,6 +1152,13 @@ mod tests {
             decrypted: true,
             timestamp: 1_700_000_000,
             is_own: false,
+            mxc_uri: None,
+            image_width: None,
+            image_height: None,
+            file_size: None,
+            file_name: None,
+            thread_root: None,
+            reply: None,
         }
     }
 }

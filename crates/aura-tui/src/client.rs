@@ -40,17 +40,25 @@ use aura_core::{Command, Event, FocusUpdate};
 /// How long to wait between attempts to reach a daemon that is not there yet.
 const RETRY: Duration = Duration::from_millis(250);
 
+/// How long to wait between attempts once the daemon has been gone a while.
+///
+/// One try every five seconds keeps a permanently absent daemon from burning
+/// anything, while still reconnecting within moments of it coming back.
+const RETRY_SLOW: Duration = Duration::from_secs(5);
+
 /// How long a single read waits before the thread checks for outgoing commands.
 ///
 /// Short enough that a keystroke is not visibly delayed, long enough that an idle
 /// daemon costs nothing.
 const READ_SLICE: Duration = Duration::from_millis(50);
 
-/// After this many consecutive failures the reader stops retrying.
+/// After this many consecutive failures the reader reports "offline" once.
 ///
 /// Roughly two minutes at [`RETRY`]: long enough to cover a machine still
 /// booting, short enough that a genuinely wrong socket path surfaces as
-/// "offline" rather than a TUI that claims to be connecting forever.
+/// "offline" rather than a TUI that claims to be connecting forever. It does
+/// not stop retrying: [`RETRY_SLOW`] takes over so a daemon that returns
+/// later is still picked up.
 const MAX_ATTEMPTS: u32 = 480;
 
 /// What the IPC thread hands to the main loop.
@@ -218,6 +226,20 @@ impl Client {
     pub fn relogin(&self) -> bool {
         self.send(Command::Relogin)
     }
+
+    pub fn logout(&self) -> bool {
+        self.send(Command::Logout)
+    }
+
+    pub fn login(&self, user: &str, pass: &str) -> bool {
+        self.send(Command::Login {
+            user: user.into(),
+            password: pass.into(),
+            // The login screen has no homeserver field: `None` keeps the
+            // daemon's configuration (or the server the last session used).
+            homeserver: None,
+        })
+    }
 }
 
 /// Connects, and serves each connection until it breaks.
@@ -244,18 +266,28 @@ fn pump(path: PathBuf, outgoing: Receiver<Command>, incoming: mpsc::Sender<Incom
                         "daemon unreachable"
                     );
                 }
-                if attempts > MAX_ATTEMPTS {
+                if attempts == MAX_ATTEMPTS {
+                    // Report offline once, but keep trying: a daemon that comes
+                    // back twenty minutes later (upgrade, reboot, crash) must be
+                    // picked up without restarting the TUI, which is exactly the
+                    // "quit and reopen" ritual this loop exists to avoid.
                     let _ = incoming.send(Incoming::Disconnected(format!(
                         "no daemon at {} — run `aura-daemon`",
                         path.display()
                     )));
-                    return;
                 }
                 // Commands queued while disconnected describe a room state that
                 // has since changed, so they are dropped rather than replayed
                 // later against a different timeline.
                 drain(&outgoing);
-                std::thread::sleep(RETRY);
+                // Fast at first, then one attempt every few seconds: cheap while
+                // the machine boots, quiet while the daemon is genuinely gone.
+                let delay = if attempts > MAX_ATTEMPTS {
+                    RETRY_SLOW
+                } else {
+                    RETRY
+                };
+                std::thread::sleep(delay);
             }
         }
     }

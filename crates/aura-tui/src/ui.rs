@@ -12,13 +12,91 @@ use std::collections::{HashMap, VecDeque};
 use aura_core::{Phase, RoomKind, RoomSummary, Snapshot, Status};
 use aura_theme::Theme;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
+use crate::autocomplete::Autocomplete;
 use crate::keymap::{Action, Keymap, Mode};
+use crate::markdown::markdown_to_lines;
+use crate::search::TimelineSearch;
 use crate::style::Styles;
+
+fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let popup_area = Rect {
+        x: (area.width / 2).saturating_sub(30),
+        y: (area.height / 2).saturating_sub(4),
+        width: 60.min(area.width),
+        height: 9.min(area.height),
+    };
+    let block = Block::default()
+        .title(" login ")
+        .borders(Borders::ALL)
+        .style(styles.surface);
+    frame.render_widget(Clear, popup_area);
+    frame.render_widget(block, popup_area);
+    let inner = popup_area.inner(Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(2),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+    // User label
+    frame.render_widget(Paragraph::new("Matrix ID (@user:server):"), layout[0]);
+    let user_rect = Rect {
+        x: layout[0].x,
+        y: layout[0].y + 1,
+        width: layout[0].width,
+        height: 1,
+    };
+    let user_style = if app.login_focus == LoginFocus::User {
+        styles.surface_alt
+    } else {
+        styles.foreground
+    };
+    frame.render_widget(
+        Paragraph::new(app.login_user.as_str()).style(user_style),
+        user_rect,
+    );
+    if app.login_focus == LoginFocus::User {
+        frame.set_cursor_position(ratatui::layout::Position {
+            x: user_rect.x + UnicodeWidthStr::width(app.login_user.as_str()) as u16,
+            y: user_rect.y,
+        });
+    }
+    // Pass label
+    frame.render_widget(Paragraph::new("Password:"), layout[1]);
+    let pass_rect = Rect {
+        x: layout[1].x,
+        y: layout[1].y + 1,
+        width: layout[1].width,
+        height: 1,
+    };
+    let pass_style = if app.login_focus == LoginFocus::Pass {
+        styles.surface_alt
+    } else {
+        styles.foreground
+    };
+    let masked: String = "*".repeat(app.login_pass.chars().count());
+    frame.render_widget(Paragraph::new(masked.as_str()).style(pass_style), pass_rect);
+    if app.login_focus == LoginFocus::Pass {
+        frame.set_cursor_position(ratatui::layout::Position {
+            x: pass_rect.x + (app.login_pass.chars().count() as u16),
+            y: pass_rect.y,
+        });
+    }
+    let help = "Tab/Shift-Tab: switch  Enter: login  Esc: cancel";
+    frame.render_widget(Paragraph::new(help).style(styles.help_text), layout[2]);
+}
 
 /// Which pane takes keystrokes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +126,12 @@ pub enum Connection {
     /// "showing a demo" look identical if you only have `connected` to go on, and
     /// a preview that claimed to be live would be lying about the data on screen.
     Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginFocus {
+    User,
+    Pass,
 }
 
 /// How far PageUp/PageDown move, in lines.
@@ -140,6 +224,10 @@ pub struct Message {
     /// shows a placeholder rather than the ciphertext.
     pub decrypted: bool,
     pub is_own: bool,
+    /// Optional thread root event ID (for messages in a thread)
+    pub thread_root: Option<String>,
+    /// The quoted half of this row's reply, when it answers an earlier message.
+    pub reply: Option<aura_core::ReplyQuote>,
     /// Annotations applied to this message, in arrival order.
     ///
     /// A reaction can arrive before its target whenever a resync races the
@@ -214,6 +302,8 @@ impl Message {
                 decrypted,
                 timestamp,
                 is_own,
+                thread_root,
+                reply,
                 ..
             } => Some(Self {
                 event_id: event_id.clone(),
@@ -222,6 +312,8 @@ impl Message {
                 timestamp: *timestamp,
                 decrypted: *decrypted,
                 is_own: *is_own,
+                thread_root: thread_root.clone(),
+                reply: reply.clone(),
                 reactions: Vec::new(),
             }),
             _ => None,
@@ -242,6 +334,8 @@ impl Message {
             timestamp: message.timestamp,
             decrypted: message.decrypted,
             is_own: message.is_own,
+            thread_root: None, // Backfill doesn't include thread info currently
+            reply: message.reply.clone(),
             reactions: Vec::new(),
         }
     }
@@ -317,8 +411,24 @@ pub struct App {
     pub composer_note: Option<ComposerNote>,
     pub command_line: Option<String>,
     pub command_cursor: usize,
+    /// Completions for the `:` line: what matches what is typed, and which
+    /// match Tab would take. Kept in step by the prompt's handlers -- typed
+    /// into from the text entry, reset when the line closes or executes.
+    pub autocomplete: Autocomplete,
+    /// The `/` prompt's buffer, present only while the prompt is open.
+    ///
+    /// An open prompt is the invariant that sends keystrokes to the search
+    /// rather than the composer; the *committed* query lives in
+    /// [`App::search_engine`], which outlives the prompt so highlights and
+    /// `n`/`N` keep working after Enter.
     pub search: Option<String>,
     pub search_cursor: usize,
+    /// The active timeline search: committed query plus its results.
+    ///
+    /// Re-run from [`App::refresh_search`] whenever the frame is drawn, so
+    /// result indices never point at rows a room switch, backfill or live
+    /// message has moved.
+    pub search_engine: TimelineSearch,
     pub show_help: bool,
     pub show_room_info: bool,
 
@@ -353,8 +463,21 @@ pub struct App {
     /// screen and can suppress the matching notification.
     pub focused_room: Option<String>,
 
+    /// The focus the daemon last confirmed through a successful send, in the
+    /// shape it was sent.
+    ///
+    /// `None` means "never reported", which is not the same as "reported no
+    /// room": after a reconnect the daemon has forgotten everything, and the
+    /// first pass must send again even when there is nothing to focus. A
+    /// duplicate of the current value is never re-sent, because the daemon
+    /// answering every focus with a status event and every status event
+    /// starting another pass kept both processes spinning in a loop.
+    pub last_reported_focus: Option<Option<String>>,
+
     /// Transient one-line message at the bottom, e.g. errors.
     pub status_line: Option<String>,
+    /// Active verification transaction, if any.
+    pub verification_transaction_id: Option<String>,
     /// Effect produced by the last action, drained by the event loop.
     pub pending: Option<Effect>,
     /// Set by the event loop so the next frame parks the real cursor in the
@@ -371,6 +494,11 @@ pub struct App {
     pub read_only: bool,
     /// Whether the read-only notice has already replaced the status line.
     pub read_only_warned: bool,
+    pub login_user: String,
+    pub login_pass: String,
+    pub login_user_cursor: usize,
+    pub login_pass_cursor: usize,
+    pub login_focus: LoginFocus,
 }
 
 impl App {
@@ -393,21 +521,30 @@ impl App {
             pending_reactions: VecDeque::new(),
             pending_edits: VecDeque::new(),
             focused_room: None,
+            last_reported_focus: None,
             composer: String::new(),
             composer_cursor: 0,
             composer_note: None,
             command_line: None,
             command_cursor: 0,
+            autocomplete: Autocomplete::new(),
             search: None,
             search_cursor: 0,
+            search_engine: TimelineSearch::new(),
             show_help: false,
             show_room_info: false,
             status_line: None,
+            verification_transaction_id: None,
             pending: None,
             focus_composer: false,
             should_quit: false,
             read_only: false,
             read_only_warned: false,
+            login_user: String::new(),
+            login_pass: String::new(),
+            login_user_cursor: 0,
+            login_pass_cursor: 0,
+            login_focus: LoginFocus::User,
         }
     }
 
@@ -427,6 +564,28 @@ impl App {
     ///
     /// `recompute_totals` is called here rather than trusting the daemon, so a
     /// bug upstream cannot leave the badge disagreeing with the room list.
+    /// Puts the login screen up, ready for a username.
+    ///
+    /// One door for every way in: the `L` binding, `--login` at startup, a
+    /// logout that just happened, and a daemon that answered a command with
+    /// "not logged in". The username is prefilled from the last known account
+    /// so a re-login is a password away; the password field is emptied, because
+    /// it only ever holds the digits of one attempt.
+    pub fn open_login_screen(&mut self) {
+        self.mode = Mode::Login;
+        if self.login_user.is_empty() {
+            self.login_user = self.status.user_id.clone();
+        }
+        self.login_pass.clear();
+        // Both cursors are byte indices into the texts above, so they are
+        // re-derived here rather than left where the last attempt ended: a
+        // stale one puts the next `String::insert` mid-string, which panics.
+        self.login_user_cursor = self.login_user.len();
+        self.login_pass_cursor = 0;
+        self.login_focus = LoginFocus::User;
+        self.dirty = true;
+    }
+
     pub fn set_status(&mut self, mut status: Status) {
         status.recompute_totals();
         // The phase is the daemon's own word for where it is, so the header
@@ -446,10 +605,24 @@ impl App {
                 self.connection = Connection::Offline(reason);
             }
         }
+        // The selection follows the room the user is reading, by id. The list
+        // reorders constantly -- mentions first, then unread, then recency --
+        // so an index into it would silently point at a different conversation
+        // after every publish.
+        let open = self.selected().map(|room| room.room_id.clone());
         self.status = status;
-        // The selection must stay on a room that still exists.
         let last = self.status.rooms.len().saturating_sub(1);
-        self.selected_room = self.selected_room.min(last);
+        self.selected_room = match &open {
+            Some(room_id) => self
+                .status
+                .rooms
+                .iter()
+                .position(|room| &room.room_id == room_id)
+                // Gone from the list: left the room, or another account logged
+                // in. Fall back to the old clamp rather than a dangling index.
+                .unwrap_or_else(|| self.selected_room.min(last)),
+            None => self.selected_room.min(last),
+        };
         self.dirty = true;
     }
 
@@ -848,6 +1021,182 @@ impl App {
         Some((room.room_id.clone(), message))
     }
 
+    /// Re-runs `query` against the room on screen.
+    ///
+    /// The engine is taken out of `self` for the duration: matching needs the
+    /// timeline borrow, and both fields belong to the same struct. An absent
+    /// room still sets the query (with no results), so a search made while no
+    /// room is selected comes alive when one is.
+    fn refresh_search_with(&mut self, query: &str) {
+        if query.is_empty() {
+            self.search_engine.clear();
+            return;
+        }
+        let room_id = self.selected().map(|room| room.room_id.clone());
+        let mut engine = std::mem::take(&mut self.search_engine);
+        match room_id.as_deref().and_then(|id| self.messages(id)) {
+            Some(timeline) => engine.search(query, timeline),
+            None => engine.search(query, std::iter::empty::<&Message>()),
+        }
+        self.search_engine = engine;
+    }
+
+    /// Re-runs the active search against the room as it is now.
+    ///
+    /// An open prompt drives it from what is being typed; a committed query
+    /// re-runs unchanged, because room switches, backfill and live messages
+    /// all move the rows its result indices point at. Called once per frame
+    /// and before any jump, so no index is ever acted on after the timeline
+    /// moved underneath it.
+    fn refresh_search(&mut self) {
+        let query = match &self.search {
+            Some(buffer) => buffer.clone(),
+            None => self.search_engine.query().to_string(),
+        };
+        self.refresh_search_with(&query);
+    }
+
+    /// Closes an open `/` prompt: the query stays on as the active search and
+    /// the view jumps to its best match.
+    ///
+    /// An empty query instead drops the search, which is how committed
+    /// highlights are turned off -- `/` then Enter with nothing typed.
+    fn submit_search(&mut self) -> Effect {
+        let query = self.search.take().unwrap_or_default();
+        self.search_cursor = 0;
+        self.mode = Mode::Normal;
+        if query.trim().is_empty() {
+            self.search_engine.clear();
+            return Effect::None;
+        }
+        self.refresh_search_with(&query);
+        let best = self
+            .search_engine
+            .results()
+            .first()
+            .map(|found| found.message_index);
+        // A result index is only a jump if the timeline still has that row;
+        // refresh_search just ran, but a torn frame deserves the check.
+        let room_id = self.selected().map(|room| room.room_id.clone());
+        let lands = best.filter(|&index| {
+            room_id
+                .as_deref()
+                .and_then(|id| self.messages(id))
+                .is_some_and(|timeline| index < timeline.len())
+        });
+        match lands {
+            Some(index) => self.move_cursor_to(index),
+            None => self.status_line = Some("no matches".to_string()),
+        }
+        Effect::None
+    }
+
+    /// Moves to the next (`n`) or previous (`N`) message the search matched.
+    ///
+    /// Navigation is chronological, not by score: `n` walks down the
+    /// conversation from where the cursor already is, wrapping at the end.
+    fn jump_search(&mut self, forward: bool) -> Effect {
+        if self.search_engine.query().is_empty() {
+            return Effect::None;
+        }
+        self.refresh_search();
+        let current = {
+            let room_id = self.selected().map(|room| room.room_id.clone());
+            room_id
+                .as_deref()
+                .and_then(|id| self.messages(id))
+                .and_then(|timeline| {
+                    timeline.iter().position(|message| {
+                        Some(message.event_id.as_str()) == self.cursor.as_deref()
+                    })
+                })
+        };
+        let indices: Vec<usize> = self
+            .search_engine
+            .results()
+            .iter()
+            .map(|found| found.message_index)
+            .collect();
+        let step = |index: &usize| match current {
+            Some(cursor) if forward => *index > cursor,
+            Some(cursor) => *index < cursor,
+            None => true,
+        };
+        // Fall back to the far end when nothing lies in that direction: a
+        // cursor past the last match wraps to the first, and vice versa.
+        let next = if forward {
+            indices
+                .iter()
+                .copied()
+                .filter(step)
+                .min()
+                .or_else(|| indices.iter().copied().min())
+        } else {
+            indices
+                .iter()
+                .copied()
+                .filter(step)
+                .max()
+                .or_else(|| indices.iter().copied().max())
+        };
+        if let Some(index) = next {
+            self.move_cursor_to(index);
+        }
+        Effect::None
+    }
+
+    /// Executes the `:` line.
+    ///
+    /// Every word here is offered by [`crate::autocomplete::COMMANDS`]; the
+    /// `every_suggestion_is_a_real_command` test runs each one through here
+    /// and fails if the two lists ever part ways. An unknown word is reported
+    /// rather than ignored -- a command line that silently does nothing is
+    /// how a user concludes the whole feature is broken.
+    fn run_command(&mut self) -> Effect {
+        let line = self.command_line.take().unwrap_or_default();
+        self.command_cursor = 0;
+        self.autocomplete.reset();
+        self.mode = Mode::Normal;
+        let command = line.split_whitespace().next().unwrap_or_default();
+        match command {
+            "" => Effect::None,
+            "q" | "quit" => {
+                self.should_quit = true;
+                Effect::None
+            }
+            "help" => {
+                self.show_help = !self.show_help;
+                Effect::None
+            }
+            "logout" => Effect::Logout,
+            "markread" => match self.selected() {
+                Some(room) => Effect::MarkRead(room.room_id.clone()),
+                None => {
+                    self.status_line = Some("no room selected".to_string());
+                    Effect::None
+                }
+            },
+            "noh" => {
+                self.search_engine.clear();
+                Effect::None
+            }
+            unknown => {
+                self.status_line = Some(format!("unknown command: {unknown}"));
+                Effect::None
+            }
+        }
+    }
+
+    /// Takes the selected suggestion from under the `:` line and writes it
+    /// into the prompt.
+    fn complete_command(&mut self) -> Effect {
+        if let Some(completed) = self.autocomplete.apply_selected() {
+            self.command_line = Some(completed);
+            self.command_cursor = self.autocomplete.cursor();
+        }
+        Effect::None
+    }
+
     /// Applies an action. Returns the effect the outer loop should perform, so
     /// the draw code stays free of side effects.
     pub fn act(&mut self, action: Action) -> Effect {
@@ -886,6 +1235,15 @@ impl App {
                 self.mode = Mode::Normal;
                 self.command_line = None;
                 self.command_cursor = 0;
+                self.autocomplete.reset();
+                // An abandoned `/` prompt drops the whole search with it. A
+                // committed query -- prompt already closed, highlights on --
+                // survives, so leaving a mode never costs the reader their
+                // matches; it takes `/` then Enter with nothing typed to clear
+                // those.
+                if self.search.is_some() {
+                    self.search_engine.clear();
+                }
                 self.search = None;
                 self.search_cursor = 0;
                 self.pane = if self.pane == Pane::Composer {
@@ -900,7 +1258,9 @@ impl App {
             // rooms while the conversation was focused would be worse than
             // useless -- no motion key would ever reach the messages.
             Action::Down => {
-                if self.pane == Pane::Timeline {
+                if self.mode == Mode::Command && self.command_line.is_some() {
+                    self.autocomplete.next();
+                } else if self.pane == Pane::Timeline {
                     self.move_cursor(1);
                 } else {
                     self.move_selection(1);
@@ -908,7 +1268,9 @@ impl App {
                 Effect::None
             }
             Action::Up => {
-                if self.pane == Pane::Timeline {
+                if self.mode == Mode::Command && self.command_line.is_some() {
+                    self.autocomplete.prev();
+                } else if self.pane == Pane::Timeline {
                     self.move_cursor(-1);
                 } else {
                     self.move_selection(-1);
@@ -923,6 +1285,14 @@ impl App {
                 self.move_selection(-1);
                 Effect::None
             }
+            Action::FocusLeft => {
+                self.pane = Pane::Rooms;
+                Effect::None
+            }
+            Action::FocusRight => {
+                self.pane = Pane::Timeline;
+                Effect::None
+            }
             Action::OpenRoom => {
                 let id = self.selected().map(|room| room.room_id.clone());
                 match id {
@@ -934,13 +1304,20 @@ impl App {
                 self.mode = Mode::Command;
                 self.command_line = Some(String::new());
                 self.command_cursor = 0;
+                // An empty line matches every command, so opening `:` shows
+                // the whole menu -- the prompt is also how a user learns the
+                // commands exist.
+                self.autocomplete.update_input("", 0);
                 Effect::None
             }
             Action::Search => {
                 self.mode = Mode::Insert;
                 self.pane = Pane::Timeline;
-                self.search = Some(String::new());
-                self.search_cursor = 0;
+                // Prefill with the committed query, so `/` then a few keys
+                // refines the last search the way vim's `/` does.
+                let committed = self.search_engine.query().to_string();
+                self.search = Some(committed);
+                self.search_cursor = self.search.as_ref().map_or(0, |query| query.len());
                 Effect::None
             }
             Action::ToggleHelp => {
@@ -955,9 +1332,24 @@ impl App {
                 Some(room) => Effect::MarkRead(room.room_id.clone()),
                 None => Effect::None,
             },
+            // Enter on an open `/` prompt submits the search; only the
+            // composer sends. The two share a mode and a key, so the open
+            // prompt is what tells them apart.
+            Action::Send if self.search.is_some() => self.submit_search(),
+            Action::SearchNext => self.jump_search(true),
+            Action::SearchPrev => self.jump_search(false),
             Action::Send => self.send_composer(),
+            // `:` line: Enter runs what is written, Tab takes the selected
+            // suggestion under it.
+            Action::Accept => self.run_command(),
+            Action::Complete => self.complete_command(),
             Action::Resync => Effect::Resync,
             Action::Relogin => Effect::Relogin,
+            Action::Logout => Effect::Logout,
+            Action::OpenLogin => {
+                self.open_login_screen();
+                Effect::None
+            }
             // scrollback counts lines *away* from the newest message, so
             // PageUp (towards the present) has to subtract. The cursor rides
             // along on a page hop, so the selection never points at thin air
@@ -1078,7 +1470,10 @@ impl App {
         let draft = message.body.clone();
         let event_id = message.event_id.clone();
         self.composer = draft.clone();
-        self.composer_cursor = draft.chars().count();
+        // A byte offset, like every cursor in the app: `chars().count()`
+        // points inside the last character as soon as the draft holds an
+        // accent or an emoji, and the next typed character panics on it.
+        self.composer_cursor = self.composer.len();
         self.composer_note = Some(ComposerNote::Editing { room_id, event_id });
         self.pane = Pane::Composer;
         self.mode = Mode::Insert;
@@ -1227,12 +1622,22 @@ pub enum Effect {
     },
     Resync,
     Relogin,
+    Logout,
+    Login {
+        user: String,
+        password: String,
+    },
     /// Move the terminal cursor into the composer, so typing feels immediate
     /// instead of having to infer the insertion point from the highlight.
     FocusComposer,
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    // Re-run the search before anything is laid out: an open prompt drives it
+    // from what is being typed, a committed query from itself, and both need
+    // the current timeline for highlights, counts and any later jump.
+    app.refresh_search();
+
     let area = frame.area();
     let styles = app.styles;
 
@@ -1250,24 +1655,47 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_header(frame, app, rows[0]);
     draw_body(frame, app, rows[1]);
 
-    // The prompt row only exists when there is something to type into, so the
-    // timeline keeps the extra space otherwise.
+    // The prompt row only exists when there is something to type into, and
+    // the suggestion row only under an open `:` line with something to show.
+    // Both conditions come from the same helpers that shaped the layout, so
+    // the rows cannot point at the wrong strip.
     let last = rows.len() - 1;
-    if last > 2 {
-        draw_prompt(frame, app, rows[last - 1]);
+    if shows_prompt(app) {
+        let offset = if shows_suggestions(app) { 2 } else { 1 };
+        draw_prompt(frame, app, rows[last - offset]);
+        if shows_suggestions(app) {
+            draw_suggestions(frame, app, rows[last - 1]);
+        }
     }
 
     draw_hint_bar(frame, app, rows[last]);
 
+    if app.mode == Mode::Login {
+        draw_login(frame, app, area);
+        return;
+    }
     if app.show_help {
         draw_help(frame, app, area);
     }
 }
 
-/// Header, body, optional prompt, hint bar.
+/// Whether the frame has a row for the composer, `:` line or `/` prompt.
+fn shows_prompt(app: &App) -> bool {
+    app.pane == Pane::Composer || app.command_line.is_some() || app.search.is_some()
+}
+
+/// Whether the frame has a row of suggestions under the prompt.
+fn shows_suggestions(app: &App) -> bool {
+    app.command_line.is_some() && !app.autocomplete.filtered_suggestions().is_empty()
+}
+
+/// Header, body, optional prompt, optional suggestions, hint bar.
 fn vertical_constraints(app: &App) -> Vec<Constraint> {
     let mut out = vec![Constraint::Length(1), Constraint::Min(0)];
-    if app.pane == Pane::Composer || app.command_line.is_some() || app.search.is_some() {
+    if shows_prompt(app) {
+        out.push(Constraint::Length(1));
+    }
+    if shows_suggestions(app) {
         out.push(Constraint::Length(1));
     }
     out.push(Constraint::Length(1));
@@ -1315,6 +1743,14 @@ fn draw_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled(text.clone(), styles.foreground));
     }
 
+    // On the `/` line, how far the match list goes: the bare count while
+    // typing, the cursor's place in it (`3/17`) once a jump has landed.
+    if marker == "/"
+        && let Some(count) = search_count(app)
+    {
+        spans.push(Span::styled(count, styles.muted));
+    }
+
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(styles.background),
         area,
@@ -1331,6 +1767,39 @@ fn draw_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
         as u16;
     frame.set_cursor_position((x, area.y));
     app.focus_composer = false;
+}
+
+/// The commands matching what is typed, on the row under the `:` prompt.
+///
+/// The selected word carries its description so the list teaches while it
+/// completes; the rest are bare faint words, wide apart enough to read as
+/// separate options rather than a sentence.
+fn draw_suggestions(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let selected = app.autocomplete.selected_index();
+    // Indent past the `:` marker, under the typed text.
+    let mut spans = vec![Span::raw("  ")];
+    for (index, suggestion) in app.autocomplete.filtered_suggestions().iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let word_style = if selected == Some(index) {
+            styles.selection_focused
+        } else {
+            styles.faint
+        };
+        spans.push(Span::styled(suggestion.text.clone(), word_style));
+        if selected == Some(index) {
+            spans.push(Span::styled(
+                format!(" {}", suggestion.description),
+                styles.muted,
+            ));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(styles.background),
+        area,
+    );
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -1479,22 +1948,43 @@ fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// How deep the sidebar indents. Beyond this the tree still nests in order,
+/// but the indent stops growing: at 28% of the width a name has to stay
+/// readable, and space-inside-space-inside-space chains are vanishingly rare.
+const MAX_TREE_DEPTH: usize = 4;
+
 fn room_item<'a>(app: &App, index: usize, room: &'a RoomSummary, focused: bool) -> ListItem<'a> {
     let styles = &app.styles;
 
     // Vim-style room numbers: the first nine rooms get a jump target.
+    // They stay in one column no matter how deep the row nests, so the digits
+    // never wander as the tree grows.
     let number = match index {
         0..=8 => format!("{} ", index + 1),
         _ => "  ".to_string(),
     };
 
-    let glyph = match room.kind {
-        RoomKind::Direct => "\u{f1013}",
-        RoomKind::Group => "\u{f10b6}",
-        RoomKind::LowPriority => "\u{f1012}",
+    // A space is a heading, not a conversation: the folder says so before the
+    // name does. Everything else falls back to the kind glyph.
+    let glyph = if room.is_space {
+        "\u{f07b}"
+    } else {
+        match room.kind {
+            RoomKind::Direct => "\u{f1013}",
+            RoomKind::Group => "\u{f10b6}",
+            RoomKind::LowPriority => "\u{f1012}",
+        }
     };
 
-    let name_style = if room.counts.mentions > 0 {
+    // The daemon published `depth`; the sidebar only draws it, so the tree
+    // has exactly one implementation (and one set of tests).
+    let indent = "  ".repeat((room.depth as usize).min(MAX_TREE_DEPTH));
+
+    let name_style = if room.is_space {
+        // Structure, not traffic: a space's own unread count is usually zero,
+        // and a header that shouts would compete with the rooms under it.
+        styles.foreground
+    } else if room.counts.mentions > 0 {
         styles.mention
     } else if room.counts.unread > 0 {
         styles.foreground
@@ -1504,6 +1994,7 @@ fn room_item<'a>(app: &App, index: usize, room: &'a RoomSummary, focused: bool) 
 
     let mut spans = vec![
         Span::styled(number, styles.faint),
+        Span::styled(indent, styles.faint),
         Span::styled(format!("{glyph} "), styles.muted),
         Span::styled(room.name.clone(), name_style),
     ];
@@ -1556,8 +2047,14 @@ fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let (body, cursor_line) = match selected_messages(app) {
         Some(messages) if !messages.is_empty() => {
-            let (body, cursor_line) =
-                render_messages(messages, styles, available, app.cursor.as_deref());
+            let (body, cursor_line) = render_messages(
+                messages,
+                styles,
+                &app.theme,
+                available,
+                app.cursor.as_deref(),
+                app.search_engine.query(),
+            );
             (body, cursor_line)
         }
         _ => {
@@ -1657,6 +2154,30 @@ fn selected_messages(app: &App) -> Option<&VecDeque<Message>> {
     app.messages(&room.room_id)
 }
 
+/// The `/` line's match count: `3/17` once the cursor sits on a match, the
+/// bare total while the query is being typed and no jump has happened yet.
+fn search_count(app: &App) -> Option<String> {
+    if app.search_engine.query().is_empty() {
+        return None;
+    }
+    let total = app.search_engine.results().len();
+    let current = selected_messages(app).and_then(|messages| {
+        let cursor_index = messages
+            .iter()
+            .position(|message| Some(message.event_id.as_str()) == app.cursor.as_deref())?;
+        let place = app
+            .search_engine
+            .results()
+            .iter()
+            .position(|found| found.message_index == cursor_index)?;
+        Some(place + 1)
+    });
+    Some(match current {
+        Some(current) => format!("  {current}/{total}"),
+        None => format!("  {total}"),
+    })
+}
+
 /// Width of the sender column, so message bodies all start at the same column.
 const SENDER_COLUMNS: usize = 12;
 /// Width of the clock column: "HH:MM" plus the gap after it.
@@ -1722,42 +2243,83 @@ fn utc_label(timestamp: u64) -> String {
 /// A message body is rendered as one line per source line: wrapping would need
 /// the pane width, which changes with every terminal resize, and a viewport that
 /// shifts under the cursor is worse than a long line the user can scroll.
-/// Reactions grouped by key, in first-seen order, with a count and whether the
-/// reader sent any of them.
+/// Reactions grouped by key, in first-seen order, with a count.
 ///
 /// Grouped rather than listed: three people reacting 👍 is one glyph with a
 /// number, not three identical emoji in a row. Order is first-seen rather than
 /// alphabetical so the line does not reorder itself when a new key arrives.
-fn reaction_summary(reactions: &[Reaction]) -> Vec<(&str, usize, bool)> {
-    let mut grouped: Vec<(&str, usize, bool)> = Vec::new();
+fn reaction_summary(reactions: &[Reaction]) -> Vec<(&str, usize)> {
+    let mut grouped: Vec<(&str, usize)> = Vec::new();
 
     for reaction in reactions {
         match grouped
             .iter_mut()
-            .find(|(key, _, _)| *key == reaction.key.as_str())
+            .find(|(key, _)| *key == reaction.key.as_str())
         {
-            Some((_, count, own)) => {
-                *count += 1;
-                *own |= reaction.is_own;
-            }
-            None => grouped.push((&reaction.key, 1, reaction.is_own)),
+            Some((_, count)) => *count += 1,
+            None => grouped.push((&reaction.key, 1)),
         }
     }
 
     grouped
 }
 
+/// The line a reply opens with: `author: "first line of the quoted message"`.
+///
+/// Resolved against the rows on screen first: a reply sent by this client
+/// carries no fallback text, and the message it answers is almost always the
+/// row just above it. The daemon-parsed fallback covers the other case -- a
+/// reply whose target was never backfilled, or fell out of history.
+///
+/// A target that failed to decrypt is not quoted: its body is a placeholder,
+/// and the fallback the *sending* client wrote (which decrypts as part of this
+/// reply) is the only readable text left.
+fn reply_quote(message: &Message, messages: &VecDeque<Message>) -> Option<String> {
+    let context = message.reply.as_ref()?;
+
+    let target = messages
+        .iter()
+        .find(|row| row.event_id == context.in_reply_to)
+        .filter(|row| row.decrypted);
+
+    let (author, body) = match target {
+        Some(target) => (
+            if target.is_own {
+                "you".to_string()
+            } else {
+                target.sender.clone()
+            },
+            target.body.clone(),
+        ),
+        None => (
+            context.author.clone().unwrap_or_default(),
+            context.body.clone().unwrap_or_default(),
+        ),
+    };
+
+    let quoted = body.lines().next().unwrap_or("").trim();
+    match (author.is_empty(), quoted.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(author),
+        (true, false) => Some(format!("\"{quoted}\"")),
+        (false, false) => Some(format!("{author}: \"{quoted}\"")),
+    }
+}
+
 fn render_messages(
     messages: &VecDeque<Message>,
     styles: &Styles,
+    theme: &Theme,
     height: usize,
     cursor: Option<&str>,
+    search_query: &str,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let mut lines = Vec::new();
     let mut cursor_line = None;
 
     // Blank gutter matching "HH:MM " plus the padded sender field and its gap.
     let indent = " ".repeat(CLOCK_COLUMNS + SENDER_COLUMNS + 3);
+    let indent_span = Span::styled(indent.clone(), styles.muted);
 
     for message in messages {
         let label = if message.is_own {
@@ -1766,78 +2328,199 @@ fn render_messages(
             &message.sender
         };
 
-        let (body_style, body) = if message.decrypted {
-            (styles.foreground, message.body.clone())
+        let selected = cursor == Some(message.event_id.as_str());
+
+        // Render message body with markdown
+        let body_lines = if message.decrypted {
+            markdown_to_lines(&message.body, theme)
         } else {
-            // An undecryptable message must be visibly different, not silently
-            // empty: the user needs to know a key is missing rather than think
-            // the room is quiet.
-            (styles.danger, "message could not be decrypted".to_string())
+            // An undecryptable message must be visibly different
+            vec![Line::from(vec![Span::styled(
+                "message could not be decrypted",
+                styles.danger,
+            )])]
         };
 
         // Fixed-width columns, so every message body starts on the same column
-        // and a wrapped line lines up under its own first line. A ragged indent
-        // makes a conversation much harder to scan than it needs to be.
+        // and a wrapped line lines up under its own first line.
         let clock = clock_label(message.timestamp);
         let sender_field = pad_to(label, SENDER_COLUMNS);
-        let selected = cursor == Some(message.event_id.as_str());
+        let clock_span = Span::styled(format!("{clock} "), styles.faint);
+        let sender_span = Span::styled(format!("{sender_field}  "), styles.muted);
 
-        // Rebuilt per line rather than moved: the first line carries the sender
-        // and the clock, and every later one is indented under them.
-        for (index, part) in body.lines().enumerate() {
-            let line = if index == 0 {
-                Line::from(vec![
-                    Span::styled(format!("{clock} "), styles.faint),
-                    Span::styled(format!("{sender_field}  "), styles.muted),
-                    Span::styled(part.to_string(), body_style),
-                ])
-            } else {
-                Line::from(Span::styled(format!("{indent}{part}"), body_style))
-            };
-            // The cursor highlight lands on the message's first line, however
-            // many the body wraps to: one marker per message, not one per line,
-            // is what tells the reader which message is addressed.
-            if selected && index == 0 {
-                cursor_line = Some(lines.len());
-            }
-            lines.push(line);
-        }
+        // Where this row starts: the cursor highlight and the thread marker
+        // both land on the first line, whether that is a quote or the body.
+        let first_line_idx = lines.len();
 
-        // Its own line rather than appended to the last body line. A reaction
-        // arrives seconds after the message was sent, and appending it would
-        // silently rewrite a line the reader has already finished -- or shift the
-        // wrap of a paragraph they are halfway through.
-        if !message.reactions.is_empty() {
-            let mut spans = vec![Span::styled(indent.clone(), styles.muted)];
-            for (key, count, own) in reaction_summary(&message.reactions) {
-                let label = if count > 1 {
-                    format!("{key} ×{count}")
-                } else {
-                    key.to_string()
-                };
-                // Highlighting the reader's own annotation is the whole point of
-                // showing counts: without it, finding the one you sent means
-                // reading every glyph on the line.
-                spans.push(Span::styled(
-                    format!("{label}  "),
-                    if own { styles.accent } else { styles.muted },
+        if let Some(quote) = reply_quote(message, messages) {
+            // `HH:MM  sender │ author: "quoted line"`, then the answer itself
+            // indented under the `│`: the quote reads as one column, the
+            // reply as the next, and neither overlaps the other.
+            lines.push(Line::from(vec![
+                clock_span.clone(),
+                sender_span.clone(),
+                Span::styled("│ ", styles.muted),
+                Span::styled(quote, styles.faint),
+            ]));
+            for md_line in &body_lines {
+                lines.push(Line::from(
+                    std::iter::once(indent_span.clone())
+                        .chain(md_line.spans.iter().cloned())
+                        .collect::<Vec<_>>(),
                 ));
             }
+        } else {
+            for (index, md_line) in body_lines.iter().enumerate() {
+                let line = if index == 0 {
+                    let mut spans = vec![clock_span.clone(), sender_span.clone()];
+                    // Append markdown-rendered spans
+                    spans.extend(md_line.spans.iter().cloned());
+                    Line::from(spans)
+                } else {
+                    // Continuation lines are indented
+                    let mut spans = vec![indent_span.clone()];
+                    spans.extend(md_line.spans.iter().cloned());
+                    Line::from(spans)
+                };
+                lines.push(line);
+            }
+        }
+
+        // The cursor highlight lands on the message's first line.
+        if selected && lines.len() > first_line_idx {
+            cursor_line = Some(first_line_idx);
+        }
+
+        // Reactions on their own line, grouped under the row they annotate.
+        if !message.reactions.is_empty() {
+            let mut spans = vec![
+                indent_span.clone(),
+                Span::styled("└── [Reactions: ", styles.muted),
+            ];
+            for (index, (key, count)) in
+                reaction_summary(&message.reactions).into_iter().enumerate()
+            {
+                if index > 0 {
+                    spans.push(Span::styled(", ", styles.muted));
+                }
+                spans.push(Span::styled(format!("{key} {count}"), styles.muted));
+            }
+            spans.push(Span::styled("]", styles.muted));
             lines.push(Line::from(spans));
+        }
+
+        // Thread marker on the row's first line, wherever the body ended.
+        if message.thread_root.is_some()
+            && let Some(first_line) = lines.get_mut(first_line_idx)
+        {
+            first_line.spans.push(Span::styled(" 🧵", styles.muted));
         }
     }
 
-    // Trimming from the front keeps the newest visible, which is what an
-    // unscrolled timeline should show even for a room past the history bound.
-    // The cursor index survives the trim only if the trimmed rows are all older
-    // than the selection; a selection that was cut is no longer on screen.
+    // Trimming from the front keeps the newest visible
     if height > 0 && lines.len() > height * 2 {
         let trimmed = lines.len() - height * 2;
         lines.drain(..trimmed);
         cursor_line = cursor_line.and_then(|index| index.checked_sub(trimmed));
     }
 
+    // The query glows wherever it appears -- body, quote, reaction line --
+    // because all of them are text the reader sees. Applied after trimming so
+    // only rows that will be drawn pay for the scan.
+    if !search_query.is_empty() {
+        for line in &mut lines {
+            highlight_query(line, search_query, styles.search_match);
+        }
+    }
+
     (lines, cursor_line)
+}
+
+/// Byte ranges where `query` occurs in `text`, ignoring ASCII case.
+///
+/// Case folding that changed byte lengths would shift every later offset, so
+/// text whose lowercase form differs in length is left unhighlighted rather
+/// than highlighted in the wrong place. An empty query would match at every
+/// position forever, so it is refused outright.
+fn query_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let lowered_text = text.to_lowercase();
+    let lowered_query = query.to_lowercase();
+    if lowered_text.len() != text.len() || lowered_query.len() != query.len() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lowered_text[from..].find(&lowered_query) {
+        let start = from + found;
+        let end = start + lowered_query.len();
+        ranges.push((start, end));
+        from = end;
+    }
+    // Length-preserving folding should keep every boundary in place; where it
+    // does not, dropping the range beats slicing a character in half.
+    ranges.retain(|(start, end)| text.is_char_boundary(*start) && text.is_char_boundary(*end));
+    ranges
+}
+
+/// Paints every occurrence of the search query inside one rendered line.
+///
+/// Ranges are found in the line's concatenated text, so a query spanning two
+/// adjacent spans still lights up, and each span is then split at the edges
+/// of what matched.
+fn highlight_query(line: &mut Line, query: &str, style: Style) {
+    let plain: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let ranges = query_ranges(&plain, query);
+    if ranges.is_empty() {
+        return;
+    }
+
+    let mut out = Vec::with_capacity(line.spans.len() + ranges.len());
+    let mut offset = 0;
+    for span in &line.spans {
+        let text: &str = span.content.as_ref();
+        let span_start = offset;
+        let span_end = offset + text.len();
+        offset = span_end;
+        // `cursor` walks this span in the line's own coordinates.
+        let mut cursor = span_start;
+        for &(start, end) in &ranges {
+            if end <= cursor {
+                continue;
+            }
+            if start >= span_end {
+                break;
+            }
+            if start > cursor {
+                out.push(Span::styled(
+                    text[cursor - span_start..start - span_start].to_string(),
+                    span.style,
+                ));
+            }
+            let from = start.max(cursor);
+            let to = end.min(span_end);
+            if from < to {
+                out.push(Span::styled(
+                    text[from - span_start..to - span_start].to_string(),
+                    span.style.patch(style),
+                ));
+            }
+            cursor = to;
+        }
+        if cursor < span_end {
+            out.push(Span::styled(
+                text[cursor - span_start..].to_string(),
+                span.style,
+            ));
+        }
+    }
+    line.spans = out;
 }
 
 fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -1850,25 +2533,57 @@ fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![
         Span::styled(format!(" {} ", mode.label()), styles.mode(mode)),
         Span::raw(" "),
-        Span::styled("i", styles.help_key),
-        Span::styled(" compose  ", styles.help_text),
-        Span::styled("/", styles.help_key),
-        Span::styled(" search  ", styles.help_text),
-        Span::styled(":", styles.help_key),
-        Span::styled(" command  ", styles.help_text),
-        Span::styled("j/k", styles.help_key),
-        Span::styled(" rooms  ", styles.help_text),
-        Span::styled("?", styles.help_key),
-        Span::styled(" help  ", styles.help_text),
-        // Both are real, for different reasons. `q` is the keymap binding in
-        // Normal mode; Ctrl-c is handled before the keymap so it quits in every
-        // mode. The earlier bar showed only Ctrl-c, which reads as "the only way
-        // out is a control chord" -- and the preview banner already said `q`.
-        Span::styled("q", styles.help_key),
-        Span::styled("/", styles.help_key),
-        Span::styled("Ctrl-c", styles.help_key),
-        Span::styled(" quit", styles.help_text),
     ];
+    if app.command_line.is_some() {
+        // While the `:` line is open every ordinary key is text: the bar
+        // advertises the keys that still act instead of ones that would just
+        // type themselves into the line.
+        spans.extend([
+            Span::styled("enter", styles.help_key),
+            Span::styled(" run  ", styles.help_text),
+            Span::styled("tab", styles.help_key),
+            Span::styled(" complete  ", styles.help_text),
+            Span::styled("up/down", styles.help_key),
+            Span::styled(" pick  ", styles.help_text),
+            Span::styled("esc", styles.help_key),
+            Span::styled(" cancel  ", styles.help_text),
+            // Ctrl-c is intercepted before the keymap, so it keeps quitting
+            // even here.
+            Span::styled("Ctrl-c", styles.help_key),
+            Span::styled(" quit", styles.help_text),
+        ]);
+    } else {
+        spans.extend([
+            Span::styled("i", styles.help_key),
+            Span::styled(" compose  ", styles.help_text),
+            Span::styled("/", styles.help_key),
+            Span::styled(" search  ", styles.help_text),
+            Span::styled(":", styles.help_key),
+            Span::styled(" command  ", styles.help_text),
+            Span::styled("j/k", styles.help_key),
+            Span::styled(" rooms  ", styles.help_text),
+            Span::styled("?", styles.help_key),
+            Span::styled(" help  ", styles.help_text),
+            // Both are real, for different reasons. `q` is the keymap binding
+            // in Normal mode; Ctrl-c is handled before the keymap so it quits
+            // in every mode. The earlier bar showed only Ctrl-c, which reads
+            // as "the only way out is a control chord" -- and the preview
+            // banner already said `q`.
+            Span::styled("q", styles.help_key),
+            Span::styled("/", styles.help_key),
+            Span::styled("Ctrl-c", styles.help_key),
+            Span::styled(" quit", styles.help_text),
+        ]);
+    }
+
+    // `n` only means "next match" while a search is active to walk; on a
+    // closed timeline the key does nothing and the hint would be a lie. An
+    // open prompt of either kind eats the keystroke as text, so the hint
+    // disappears with them.
+    if app.search.is_none() && app.command_line.is_none() && !app.search_engine.query().is_empty() {
+        spans.push(Span::styled("n", styles.help_key));
+        spans.push(Span::styled(" next match  ", styles.help_text));
+    }
 
     if let Some(line) = &app.status_line {
         spans.push(Span::raw("  "));
@@ -2006,6 +2721,7 @@ impl App {
             Mode::Normal => "normal",
             Mode::Insert => "insert",
             Mode::Command => "command",
+            Mode::Login => "login",
         }
     }
 }
@@ -2023,8 +2739,8 @@ fn compact(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, Connection, Edit, Effect, HISTORY, Message, PAGE, PENDING_EDITS, PENDING_REACTIONS,
-        Pane, Reaction, Styles, compact, render_messages,
+        App, Connection, Edit, Effect, HISTORY, LoginFocus, Message, PAGE, PENDING_EDITS,
+        PENDING_REACTIONS, Pane, Reaction, Styles, compact, query_ranges, render_messages,
     };
     use crate::keymap::{Action, Key, Mode};
     use crate::ui::REACTION_KEY;
@@ -2032,6 +2748,7 @@ mod tests {
     use aura_theme::Theme;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::text::Line;
     use std::collections::VecDeque;
 
     fn room(id: &str, name: &str, unread: u64, mentions: u64) -> RoomSummary {
@@ -2047,6 +2764,8 @@ mod tests {
             last_activity: 0,
             notification_count: 0,
             preview: String::new(),
+            is_space: false,
+            depth: 0,
         }
     }
 
@@ -2082,6 +2801,8 @@ mod tests {
             timestamp: 1,
             decrypted,
             is_own: sender == "@me:matrix.org",
+            thread_root: None,
+            reply: None,
             reactions: Vec::new(),
         }
     }
@@ -2095,8 +2816,22 @@ mod tests {
             timestamp,
             decrypted: true,
             is_own: false,
+            thread_root: None,
+            reply: None,
             reactions: Vec::new(),
         }
+    }
+
+    /// A row that answers `in_reply_to`, the way this client's own replies
+    /// arrive: relation without fallback text.
+    fn reply_row(event_id: &str, timestamp: u64, body: &str, in_reply_to: &str) -> Message {
+        let mut message = row(event_id, timestamp, body);
+        message.reply = Some(aura_core::ReplyQuote {
+            in_reply_to: in_reply_to.into(),
+            author: None,
+            body: None,
+        });
+        message
     }
 
     fn daemon_message(room_id: &str, sender: &str, body: &str) -> aura_core::Event {
@@ -2108,6 +2843,13 @@ mod tests {
             decrypted: true,
             timestamp: 1,
             is_own: sender == "@me:matrix.org",
+            mxc_uri: None,
+            image_width: None,
+            image_height: None,
+            file_size: None,
+            file_name: None,
+            thread_root: None,
+            reply: None,
         }
     }
 
@@ -2814,7 +3556,8 @@ mod tests {
         timeline.push_back(annotated);
 
         let styles = Styles::new(&Theme::default());
-        let (lines, cursor_line) = render_messages(&timeline, &styles, 0, None);
+        let theme = Theme::default();
+        let (lines, cursor_line) = render_messages(&timeline, &styles, &theme, 0, None, "");
 
         assert_eq!(
             lines.len(),
@@ -2822,7 +3565,7 @@ mod tests {
             "the body is one line, its reactions the next"
         );
         assert_eq!(cursor_line, None, "no cursor, no highlight");
-        let (_, cursor_line) = render_messages(&timeline, &styles, 0, Some("$m1"));
+        let (_, cursor_line) = render_messages(&timeline, &styles, &theme, 0, Some("$m1"), "");
         assert_eq!(cursor_line, Some(0), "the cursor would land on the message");
         assert!(
             line_text(&lines[0]).contains("salut"),
@@ -2830,18 +3573,127 @@ mod tests {
         );
 
         let annotations = line_text(&lines[1]);
-        assert!(
-            annotations.contains("👍 ×2"),
-            "grouped into one glyph with a count, got: {annotations}"
+        let indent = " ".repeat(super::CLOCK_COLUMNS + super::SENDER_COLUMNS + 3);
+        assert_eq!(
+            annotations,
+            format!("{indent}└── [Reactions: 👍 2, ❤️ 1]"),
+            "one line, one style, grouped counts"
         );
         assert!(
-            annotations.contains("❤️"),
-            "a second key keeps its own place, got: {annotations}"
+            lines[1].spans.iter().all(|span| span.style == styles.muted),
+            "no own-vs-other distinction any more"
         );
         assert!(
             !annotations.contains("salut"),
             "reactions are their own line, not spliced into the body"
         );
+    }
+
+    /// A reply built by this client has no fallback text on the wire; the
+    /// quote has to come from the target sitting right above it.
+    #[test]
+    fn a_reply_quotes_the_target_above_it_and_indents_its_body() {
+        let mut timeline = VecDeque::new();
+        timeline.push_back(row("$m1", 1, "On se voit à quelle heure ?"));
+        timeline.push_back(reply_row("$m2", 2, "À 15h devant le café !", "$m1"));
+
+        let styles = Styles::new(&Theme::default());
+        let theme = Theme::default();
+        let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
+
+        assert_eq!(
+            lines.len(),
+            3,
+            "the target row, then the quote line and the answer"
+        );
+        let quote_line = line_text(&lines[1]);
+        assert!(
+            quote_line.contains("│ @ana:matrix.org: \"On se voit à quelle heure ?\""),
+            "the quote names who said it, got: {quote_line}"
+        );
+
+        let indent = " ".repeat(super::CLOCK_COLUMNS + super::SENDER_COLUMNS + 3);
+        let body_line = line_text(&lines[2]);
+        assert!(
+            body_line.starts_with(&indent),
+            "the answer sits under the │, got: {body_line}"
+        );
+        assert!(body_line.contains("À 15h devant le café !"));
+        assert!(
+            !quote_line.contains("À 15h"),
+            "the answer does not share the quote's line"
+        );
+
+        // The cursor highlights the row's first line, the quote, not the body.
+        let (_, cursor_line) = render_messages(&timeline, &styles, &theme, 0, Some("$m2"), "");
+        assert_eq!(cursor_line, Some(1), "the quote line is the row");
+    }
+
+    /// An own message answers with `you`, exactly as the sender column does.
+    #[test]
+    fn an_own_target_is_quoted_as_you() {
+        let mut timeline = VecDeque::new();
+        let mut mine = row("$m1", 1, "je fais les courses");
+        mine.is_own = true;
+        timeline.push_back(mine);
+        timeline.push_back(reply_row("$m2", 2, "top", "$m1"));
+
+        let styles = Styles::new(&Theme::default());
+        let theme = Theme::default();
+        let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
+
+        let quote_line = line_text(&lines[1]);
+        assert!(
+            quote_line.contains("│ you: \"je fais les courses\""),
+            "got: {quote_line}"
+        );
+    }
+
+    /// The target never arrived (old reply, no backfill): the fallback the
+    /// sending client wrote still opens the quote.
+    #[test]
+    fn a_reply_whose_target_is_absent_quotes_the_fallback() {
+        let mut answer = reply_row("$m2", 2, "À 15h !", "$gone");
+        answer.reply = Some(aura_core::ReplyQuote {
+            in_reply_to: "$gone".into(),
+            author: Some("@bob:matrix.org".into()),
+            body: Some("On se voit à quelle heure ?".into()),
+        });
+        let mut timeline = VecDeque::new();
+        timeline.push_back(answer);
+
+        let styles = Styles::new(&Theme::default());
+        let theme = Theme::default();
+        let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
+
+        assert_eq!(lines.len(), 2, "quote line and answer line");
+        assert!(
+            line_text(&lines[0]).contains("│ @bob:matrix.org: \"On se voit à quelle heure ?\""),
+            "got: {}",
+            line_text(&lines[0])
+        );
+    }
+
+    /// Neither the target nor a fallback is readable: showing a bare `│`
+    /// would promise a quote that is not there, so the row renders plain.
+    #[test]
+    fn a_reply_with_nothing_to_quote_is_an_ordinary_row() {
+        let mut answer = reply_row("$m2", 2, "À 15h !", "$gone");
+        answer.reply = Some(aura_core::ReplyQuote {
+            in_reply_to: "$gone".into(),
+            author: None,
+            body: None,
+        });
+        let mut timeline = VecDeque::new();
+        timeline.push_back(answer);
+
+        let styles = Styles::new(&Theme::default());
+        let theme = Theme::default();
+        let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
+
+        assert_eq!(lines.len(), 1, "no quote line without a quote");
+        assert!(!line_text(&lines[0]).contains('│'));
+        assert!(line_text(&lines[0]).contains("À 15h !"));
     }
 
     #[test]
@@ -3223,6 +4075,174 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_an_open_search_submits_the_search_not_the_composer() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.composer = "draft".to_string();
+        app.act(Action::Search);
+        app.search = Some("salut".to_string());
+
+        assert_eq!(app.act(Action::Send), Effect::None);
+        assert!(app.search.is_none(), "Enter closes the prompt");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.composer, "draft",
+            "the draft was neither sent nor cleared"
+        );
+        assert!(
+            app.status_line.is_none(),
+            "nothing tried to reach the daemon"
+        );
+    }
+
+    #[test]
+    fn search_jumps_to_a_match_and_n_walks_the_rest() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "bonjour Ana"), "!a");
+        app.push_message(row("$m2", 2, "au revoir"), "!a");
+        app.push_message(row("$m3", 3, "bonjour encore"), "!a");
+
+        app.act(Action::Search);
+        app.search = Some("bonjour".to_string());
+        app.act(Action::Send);
+        assert_eq!(app.search_engine.query(), "bonjour");
+        assert_eq!(app.search_engine.results().len(), 2, "both greetings match");
+
+        let first = app.cursor.clone();
+        assert!(
+            matches!(first.as_deref(), Some("$m1" | "$m3")),
+            "Enter jumped to a match, got {first:?}"
+        );
+
+        app.act(Action::SearchNext);
+        let second = app.cursor.clone();
+        assert!(matches!(second.as_deref(), Some("$m1" | "$m3")));
+        assert_ne!(second, first, "n moved on to the other match");
+
+        app.act(Action::SearchNext);
+        assert_eq!(
+            app.cursor, first,
+            "past the last match, n wraps to the first"
+        );
+
+        app.act(Action::SearchPrev);
+        assert_eq!(app.cursor, second, "N walks back the way it came");
+    }
+
+    #[test]
+    fn a_search_survives_the_prompt_and_is_prefilled_on_return() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "bonjour"), "!a");
+        app.act(Action::Search);
+        app.search = Some("bonjour".to_string());
+        app.act(Action::Send);
+        assert_eq!(app.search_engine.query(), "bonjour", "committed search");
+
+        // A plain mode switch must not cost the reader their highlights.
+        app.act(Action::EnterCommand);
+        app.act(Action::Esc);
+        assert_eq!(app.search_engine.query(), "bonjour");
+
+        app.act(Action::Search);
+        assert_eq!(
+            app.search.as_deref(),
+            Some("bonjour"),
+            "`/` prefills the last query"
+        );
+        app.act(Action::Esc);
+        assert!(app.search.is_none());
+        assert_eq!(
+            app.search_engine.query(),
+            "",
+            "an abandoned prompt drops the whole search"
+        );
+    }
+
+    #[test]
+    fn a_query_with_no_matches_reports_it_instead_of_jumping() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "bonjour"), "!a");
+        let before = app.cursor.clone();
+        app.act(Action::Search);
+        app.search = Some("introuvable".to_string());
+        app.act(Action::Send);
+        assert_eq!(app.status_line.as_deref(), Some("no matches"));
+        assert_eq!(app.cursor, before, "the cursor did not move");
+    }
+
+    #[test]
+    fn matching_text_lights_up_in_the_rendered_line() {
+        let mut timeline = VecDeque::new();
+        timeline.push_back(row("$m1", 1, "salut Ana, ça va ?"));
+        let styles = Styles::new(&Theme::default());
+        let theme = Theme::default();
+        let lit_up = |line: &Line| -> Vec<String> {
+            line.spans
+                .iter()
+                .filter(|span| span.style.bg == styles.search_match.bg)
+                .map(|span| span.content.as_ref().to_string())
+                .collect()
+        };
+
+        let (plain, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
+        assert!(
+            plain.iter().all(|line| lit_up(line).is_empty()),
+            "no query, no glow"
+        );
+
+        let (lit, _) = render_messages(&timeline, &styles, &theme, 0, None, "salut");
+        let hits: Vec<String> = lit.iter().flat_map(lit_up).collect();
+        assert_eq!(hits, vec!["salut"], "the query, exactly as written");
+
+        let (upper, _) = render_messages(&timeline, &styles, &theme, 0, None, "SALUT");
+        let hits: Vec<String> = upper.iter().flat_map(lit_up).collect();
+        assert_eq!(hits, vec!["salut"], "case is folded, not matched");
+    }
+
+    #[test]
+    fn a_query_reaching_across_spans_lights_up_both_sides() {
+        // `**bonjour** tout le monde` renders as separate spans: bold
+        // `bonjour`, then ` tout le monde`. A query straddling the seam must
+        // split each span at its own edge rather than light up the whole line.
+        let mut timeline = VecDeque::new();
+        timeline.push_back(row("$m1", 1, "**bonjour** tout le monde"));
+        let styles = Styles::new(&Theme::default());
+        let theme = Theme::default();
+
+        let (lit, _) = render_messages(&timeline, &styles, &theme, 0, None, "jour tout");
+        let hits: Vec<String> = lit
+            .iter()
+            .flat_map(|line| {
+                line.spans
+                    .iter()
+                    .filter(|span| span.style.bg == styles.search_match.bg)
+                    .map(|span| span.content.as_ref().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(hits, vec!["jour", " tout"]);
+    }
+
+    #[test]
+    fn query_ranges_fold_case_without_lying_about_offsets() {
+        assert!(
+            query_ranges("hello", "").is_empty(),
+            "an empty query must not match forever"
+        );
+        assert!(query_ranges("", "x").is_empty(), "empty text holds nothing");
+        assert_eq!(
+            query_ranges("Hello hello HELLO", "hello"),
+            vec![(0, 5), (6, 11), (12, 17)],
+            "every case variant, at its real position"
+        );
+        assert_eq!(
+            query_ranges("salut ça", "ÇA"),
+            vec![(6, 9)],
+            "accents fold within their own byte width"
+        );
+    }
+
+    #[test]
     fn escape_leaves_command_mode() {
         let mut app = app_with(vec![]);
         app.act(Action::EnterCommand);
@@ -3570,11 +4590,505 @@ mod tests {
     }
 
     #[test]
+    fn set_status_keeps_the_open_room_when_the_list_reorders() {
+        // A mention or a new message reshuffles the list on every publish. If
+        // the selection followed the *index*, the user would silently land on
+        // someone else's conversation while still reading the same room.
+        let mut app = app_with(vec![
+            room("!a:matrix.org", "Ana", 0, 0),
+            room("!b:matrix.org", "Brune", 0, 0),
+        ]);
+        app.select_room("!a:matrix.org");
+        assert_eq!(app.selected_room, 0);
+
+        // !b gets a mention and jumps ahead of !a.
+        app.set_status(Status {
+            connected: true,
+            rooms: vec![
+                room("!b:matrix.org", "Brune", 0, 3),
+                room("!a:matrix.org", "Ana", 0, 0),
+            ],
+            ..Status::default()
+        });
+
+        assert_eq!(
+            app.selected().map(|room| room.room_id.as_str()),
+            Some("!a:matrix.org"),
+            "the user is still reading Ana, whatever the index now says"
+        );
+        assert_eq!(app.selected_room, 1, "the index moved to follow her");
+    }
+
+    #[test]
     fn keymap_lookup_reaches_the_action() {
         let app = app_with(vec![]);
         assert_eq!(
             app.keymap.lookup(Mode::Normal, &Key::Char('j')),
             Some(Action::Down)
+        );
+    }
+
+    #[test]
+    fn the_login_screen_prefills_the_account_and_forgets_the_password() {
+        // Every way in shares one door: after a logout or a rejected session
+        // the last username is the likely next one, while the password of the
+        // attempt that just failed has no business surviving it.
+        let mut app = App::new(
+            Theme::default(),
+            Status {
+                user_id: "@me:matrix.org".to_string(),
+                ..Status::default()
+            },
+        );
+        app.login_pass = "stale".to_string();
+        app.login_pass_cursor = 5;
+        app.login_focus = LoginFocus::Pass;
+
+        app.open_login_screen();
+
+        assert_eq!(app.mode, Mode::Login);
+        assert_eq!(app.login_user, "@me:matrix.org");
+        assert!(
+            app.login_pass.is_empty(),
+            "the password of the failed attempt must not survive it"
+        );
+        assert_eq!(
+            app.login_user_cursor,
+            app.login_user.len(),
+            "the prefilled account is counted at its end, in bytes"
+        );
+        assert_eq!(
+            app.login_pass_cursor, 0,
+            "and the emptied one takes its cursor down with it"
+        );
+        assert_eq!(app.login_focus, LoginFocus::User, "back to the top");
+        assert!(app.dirty, "the screen has changed");
+    }
+
+    #[test]
+    fn the_login_screen_keeps_a_username_already_typed() {
+        // Opening the screen twice -- Escape and L again -- must not throw
+        // away what was half-typed the first time.
+        let mut app = App::new(
+            Theme::default(),
+            Status {
+                user_id: "@me:matrix.org".to_string(),
+                ..Status::default()
+            },
+        );
+        app.login_user = "@elsewhere:matrix.org".to_string();
+        app.login_user_cursor = app.login_user.len();
+
+        app.open_login_screen();
+
+        assert_eq!(
+            app.login_user, "@elsewhere:matrix.org",
+            "a typed username beats the prefilled one"
+        );
+        assert_eq!(
+            app.login_user_cursor,
+            app.login_user.len(),
+            "still a byte index into the same text"
+        );
+    }
+
+    #[test]
+    fn the_edit_draft_counts_the_cursor_in_bytes() {
+        // Regression: the cursor was set with `chars().count()`, which lands
+        // inside the last character as soon as the draft holds an accent --
+        // the next typed character then panicked on `String::insert`
+        // (`is_char_boundary`) and took the whole TUI down.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(message("@me:matrix.org", "déjà vu", true), "!a");
+        app.select_room("!a");
+
+        app.act(Action::EditMessage);
+
+        assert_eq!(app.composer, "déjà vu");
+        assert_eq!(
+            app.composer_cursor,
+            app.composer.len(),
+            "seven characters, eight bytes: the cursor is a byte offset"
+        );
+        assert!(app.composer.is_char_boundary(app.composer_cursor));
+    }
+
+    // ---- the `:` command line ----
+
+    /// Types into the `:` line the way the outer loop does: the buffer and
+    /// the autocomplete engine move together.
+    fn type_command(app: &mut App, text: &str) {
+        app.command_line = Some(text.to_string());
+        app.command_cursor = text.len();
+        app.autocomplete.update_input(text, text.len());
+    }
+
+    #[test]
+    fn opening_the_command_line_offers_every_command() {
+        let mut app = app_with(vec![]);
+
+        assert_eq!(app.act(Action::EnterCommand), Effect::None);
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(
+            app.autocomplete.filtered_suggestions().len(),
+            crate::autocomplete::COMMANDS.len(),
+            "an empty line is not a filter: the menu starts complete"
+        );
+    }
+
+    /// The suggestions are a list; `run_command` is the truth. If they ever
+    /// part ways, the menu starts offering words that answer "unknown
+    /// command" -- a completion that leads to a rejection is worse than no
+    /// completion at all.
+    #[test]
+    fn every_offered_command_actually_executes() {
+        for (command, _) in crate::autocomplete::COMMANDS {
+            let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+            app.act(Action::EnterCommand);
+            type_command(&mut app, command);
+
+            app.act(Action::Accept);
+
+            let reported = app.status_line.clone();
+            assert!(
+                reported
+                    .as_deref()
+                    .is_none_or(|s| !s.starts_with("unknown command")),
+                "the menu offers `{command}` but run_command says: {reported:?}"
+            );
+            assert_eq!(app.mode, Mode::Normal, "`{command}` closed the prompt");
+            assert!(app.command_line.is_none(), "`{command}` consumed the line");
+        }
+    }
+
+    #[test]
+    fn the_quit_commands_close_the_app() {
+        for command in ["q", "quit"] {
+            let mut app = app_with(vec![]);
+            app.act(Action::EnterCommand);
+            type_command(&mut app, command);
+
+            app.act(Action::Accept);
+
+            assert!(app.should_quit, "`:{command}` should quit");
+        }
+    }
+
+    #[test]
+    fn the_help_command_toggles_the_pane() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "help");
+
+        app.act(Action::Accept);
+        assert!(app.show_help, ":help opens the pane");
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "help");
+        app.act(Action::Accept);
+        assert!(!app.show_help, "and :help closes it again");
+    }
+
+    #[test]
+    fn logout_hands_the_daemon_a_logout_effect() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "logout");
+
+        assert_eq!(app.act(Action::Accept), Effect::Logout);
+    }
+
+    #[test]
+    fn markread_marks_the_selected_room_and_says_so_when_there_is_none() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.select_room("!a");
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "markread");
+        assert_eq!(app.act(Action::Accept), Effect::MarkRead("!a".to_string()));
+
+        let mut alone = app_with(vec![]);
+        alone.act(Action::EnterCommand);
+        type_command(&mut alone, "markread");
+        assert_eq!(alone.act(Action::Accept), Effect::None);
+        assert_eq!(
+            alone.status_line.as_deref(),
+            Some("no room selected"),
+            "a command that cannot run must say why, not sit silent"
+        );
+    }
+
+    #[test]
+    fn an_unknown_word_is_reported_instead_of_ignored() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "join");
+
+        assert_eq!(app.act(Action::Accept), Effect::None);
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("unknown command: join"),
+            "the local set does not include :join yet"
+        );
+        assert_eq!(app.mode, Mode::Normal, "the line still closes");
+    }
+
+    #[test]
+    fn an_empty_command_line_closes_without_side_effects() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+
+        assert_eq!(app.act(Action::Accept), Effect::None);
+        assert!(!app.should_quit);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.command_line.is_none());
+    }
+
+    #[test]
+    fn escape_closes_the_command_line_without_running_it() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "q");
+
+        app.act(Action::Esc);
+
+        assert!(!app.should_quit, "Esc is not Enter");
+        assert!(app.command_line.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.autocomplete.filtered_suggestions().len(),
+            0,
+            "a stale menu must not survive the prompt it hung under"
+        );
+    }
+
+    #[test]
+    fn tab_completes_the_word_being_typed() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "ma");
+
+        app.act(Action::Complete);
+
+        assert_eq!(app.command_line.as_deref(), Some("markread"));
+        assert_eq!(
+            app.command_cursor,
+            "markread".len(),
+            "the prompt's cursor follows the completed word"
+        );
+        assert_eq!(
+            app.autocomplete.cursor(),
+            app.command_cursor,
+            "and the engine agrees with the prompt about where it is"
+        );
+    }
+
+    #[test]
+    fn tab_on_a_complete_word_changes_nothing() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "help");
+        app.act(Action::Complete);
+
+        app.act(Action::Complete);
+
+        assert_eq!(app.command_line.as_deref(), Some("help"), "no doubling");
+    }
+
+    #[test]
+    fn the_arrows_walk_the_offered_commands() {
+        let mut app = app_with(vec![]);
+        app.act(Action::EnterCommand);
+        let count = app.autocomplete.filtered_suggestions().len();
+        assert_eq!(app.autocomplete.selected_index(), Some(0));
+
+        app.act(Action::Down);
+        assert_eq!(app.autocomplete.selected_index(), Some(1));
+        app.act(Action::Up);
+        assert_eq!(app.autocomplete.selected_index(), Some(0));
+        app.act(Action::Up);
+        assert_eq!(
+            app.autocomplete.selected_index(),
+            Some(count - 1),
+            "up past the first wraps to the last, the way vim's wildmenu does"
+        );
+        app.act(Action::Down);
+        assert_eq!(app.autocomplete.selected_index(), Some(0), "and back");
+    }
+
+    #[test]
+    fn the_arrows_still_scroll_the_timeline_outside_the_prompt() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.push_message(row("$m1", 1, "one"), "!a");
+        app.push_message(row("$m2", 2, "two"), "!a");
+        app.select_room("!a");
+
+        app.act(Action::Up);
+
+        assert_eq!(
+            app.cursor.as_deref(),
+            Some("$m1"),
+            "Up outside the command line is timeline navigation, not the menu"
+        );
+    }
+
+    #[test]
+    fn noh_clears_the_search_highlights() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.push_message(row("$m1", 1, "bonjour Ana"), "!a");
+        app.act(Action::Search);
+        app.search = Some("bonjour".to_string());
+        app.act(Action::Send);
+        assert_eq!(app.search_engine.results().len(), 1, "the search landed");
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "noh");
+        app.act(Action::Accept);
+
+        assert_eq!(
+            app.search_engine.query(),
+            "",
+            "the engine forgets the query"
+        );
+        assert!(
+            app.search_engine.results().is_empty(),
+            "and the matches with it"
+        );
+    }
+
+    #[test]
+    fn the_menu_renders_under_the_prompt_with_the_selected_description() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::EnterCommand);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        // One row carries the whole menu: every command word, and the
+        // description attached to the selected one.
+        let menu = rendered
+            .lines()
+            .find(|line| line.contains("quit aura"))
+            .unwrap_or_else(|| panic!("no selected description on screen:\n{rendered}"));
+        assert!(
+            menu.contains("markread") && menu.contains("noh"),
+            "the open menu should show every command: {menu}"
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.trim_end().ends_with(':') || line.contains(": ")),
+            "the prompt itself should be on screen too:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn typing_narrows_what_the_prompt_shows() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "markread");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        assert!(
+            rendered.contains("mark the open room as read"),
+            "the lone match should show its description: {rendered}"
+        );
+        assert!(
+            !rendered.contains("toggle the help pane"),
+            "non-matching commands must leave the row: {rendered}"
+        );
+    }
+
+    #[test]
+    fn nothing_offered_means_no_suggestion_row() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "zz");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        assert!(
+            rendered.contains(":zz"),
+            "the prompt still shows what was typed: {rendered}"
+        );
+        assert!(
+            !rendered.contains("mark the open room as read"),
+            "an empty list has nothing to draw: {rendered}"
+        );
+    }
+
+    #[test]
+    fn while_the_command_line_is_open_the_hint_bar_explains_it() {
+        // The normal hints would be lies here: `i` types an i, `j/k` type
+        // letters, `q` types a q. The bar has to follow the mode.
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::EnterCommand);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        assert!(rendered.contains("tab"), "Tab is the completion key");
+        assert!(rendered.contains("complete"), "and the bar should say so");
+        assert!(rendered.contains("enter"), "Enter runs the line");
+        assert!(
+            !rendered.contains("compose"),
+            "the normal-mode hints must not claim keys the prompt is eating: {rendered}"
+        );
+    }
+
+    #[test]
+    fn the_sidebar_nests_rooms_under_their_space() {
+        // Only room rows carry a kind/folder glyph, so a line with a glyph
+        // and a room name is a sidebar row -- the header and the timeline
+        // title reuse the names but never draw the glyphs.
+        fn sidebar_row<'a>(rendered: &'a str, name: &str) -> &'a str {
+            rendered
+                .lines()
+                .find(|line| {
+                    line.contains(name) && (line.contains('\u{f07b}') || line.contains('\u{f1013}'))
+                })
+                .unwrap_or_else(|| panic!("no sidebar row for {name}:\n{rendered}"))
+        }
+
+        // Measure up to the glyph, not to the name: the folder and the
+        // conversation glyphs have different widths, so the name column
+        // would differ even at the same depth. Everything before the glyph
+        // (border, number, indent) is glyph-width independent.
+        fn indent_before_glyph(row: &str) -> usize {
+            row.find(['\u{f07b}', '\u{f1013}', '\u{f10b6}'])
+                .expect("the row carries its glyph")
+        }
+
+        let mut space = room("!s", "Projets", 0, 0);
+        space.is_space = true;
+        let mut child = room("!c", "Enfant", 0, 0);
+        child.depth = 1;
+        let mut app = app_with(vec![space, child, room("!d", "Libre", 0, 0)]);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = terminal.backend().to_string();
+
+        let projets = sidebar_row(&rendered, "Projets");
+        let enfant = sidebar_row(&rendered, "Enfant");
+        let libre = sidebar_row(&rendered, "Libre");
+
+        assert!(
+            projets.contains('\u{f07b}'),
+            "the space wears a folder, not a conversation glyph: {projets}"
+        );
+        assert!(
+            indent_before_glyph(enfant) > indent_before_glyph(projets),
+            "the nested room indents before its glyph:\n  {projets}\n  {enfant}"
+        );
+        assert_eq!(
+            indent_before_glyph(libre),
+            indent_before_glyph(projets),
+            "two top-level rows align: {libre} vs {projets}"
         );
     }
 }

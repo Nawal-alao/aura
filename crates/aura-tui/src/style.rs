@@ -138,6 +138,7 @@ impl Styles {
             crate::keymap::Mode::Normal => self.mode_normal,
             crate::keymap::Mode::Insert => self.mode_insert,
             crate::keymap::Mode::Command => self.mode_command,
+            crate::keymap::Mode::Login => self.mode_insert,
         }
     }
 }

@@ -229,16 +229,16 @@ Clic sur l'icône → `aura open <room_id>` → le daemon forwarde au TUI.
   - [ ] **installation réelle** dans `~/.config/omarchy/plugins/` (non écrite sans approbation)
 - [ ] **Phase 5** — Polish : fuzzy, markdown, threads, `/` autocomplete, images
 
-État vérifié : `cargo test --workspace` = **260 tests verts** (24 core, 65 daemon,
-37 theme, 133 TUI, 1 watcher) ; `cargo clippy --workspace --all-targets` = **0
+État vérifié : `cargo test --workspace` = **287 tests verts** (24 core, 77 daemon,
+37 theme, 148 TUI, 1 doc-test) ; `cargo clippy --workspace --all-targets` = **0
 warning** ; `cargo fmt --all` appliqué. `node omarchy/aura.matrix/tests/model.test.mjs`
 = 10 verts. `qmllint` : 35 avertissements, tous de la même classe que ceux des
 plugins first-party (`Style.font.*` / `bar` en `QObject`).
 
 Le vrai trafic Matrix est désormais validé (voir 6.1 et 14) : session restaurée,
 sync jusqu'à l'état `live`, room list, ouverture d'une room, backfill sur
-PageUp. Restent à valider en réel : l'envoi d'un message / d'une réaction, les
-edits/replies, et l'E2EE (Phase 3).
+PageUp, envoi/réaction/edit/reply/redact sur `#test:matrix.org`. Restent à
+valider en réel : le réveil réseau, et l'E2EE (Phase 3).
 
 ### 6.1 Prochaine étape
 
@@ -246,13 +246,18 @@ Phase 2 est livrée et validée en réel. Ce qui reste :
 
 1. **Valider en réel ce qui n'a été vu qu'en lecture.** Le sync, la room list,
    l'ouverture d'une room et le backfill sont confirmés contre matrix.org
-   (`@nawalalao:matrix.org`). Pas encore exercés en vrai : envoi d'un message,
-   réaction, edit, reply, delete, et le comportement sur un réveil réseau.
+   (`@nawalalao:matrix.org`). Envoi/réaction/edit/reply/redact exercés en vrai
+   sur `#test:matrix.org` — send/edit/reply/redact confirmés dans les logs,
+   comportement sur réveil réseau à couvrir.
    `aura doctor` / `aura status` restent les outils de contrôle.
-2. **Phase 3 — E2EE.** Chiffrement, cross-signing, déchiffrement réel, flow
+2. **Écran de connexion TUI + logout — fait (voir 15).** Écran de connexion
+   (`L`) avec soumission Enter / annulation Esc, déconnexion `Ctrl-x`, et
+   raccourcis clavier revérifiés — `l`/`FocusRight` réparé, `L`/`OpenLogin`
+   installé. Reste à valider en réel contre matrix.org.
+3. **Phase 3 — E2EE.** Chiffrement, cross-signing, déchiffrement réel, flow
    SasV1. C'est le gros morceau restant avant que le client serve à autre chose
    que les rooms publiques.
-3. **Phase 4, reste** : notifications D-Bus + hook `theme-set`, et l'installation
+4. **Phase 4, reste** : notifications D-Bus + hook `theme-set`, et l'installation
    réelle du plugin dans `~/.config/omarchy/plugins/` (à ne pas écrire sans
    approbation).
 
@@ -560,3 +565,377 @@ affiche `@nawalalao:matrix.org` + nom de room + `connected`, les 11 rooms se
 chargent, `Tab` change de room, `Enter` ouvre `#test:matrix.org`, PageUp
 remonte l'historique, l'aide groupée s'affiche. Le cycle de phase du daemon
 est confirmé : `syncing` (~70 s) → `live`, `connected` qui suit.
+
+## 15. Écran de connexion, logout et la garde de session (2026-10-07)
+
+Item 2 de 6.1, corrigé en une passe. Le WIP laissait cinq défauts : `l` avait
+été rebondi sur l'écran de connexion (donc plus de `FocusRight`), Enter
+empilait la connexion sans jamais refermer la popup, les commandes daemon
+`Login`/`Logout` étaient câblées sur le fil sans aucun effet, `Effect::OpenLogin`
+ne menait nulle part, et le serveur ne diffusait jamais le moindre statut.
+
+### Le vrai sujet : changer de session sans écraser le store
+
+Un `matrix_sdk::Client` ouvre le store sqlite de la session — et la doc de la
+lib est formelle : deux `Client` sur le même store, c'est exactement ce que
+`matrix-sdk` ne supporte pas. Or un login/logout en cours de route, c'est
+précisément le moment où l'ancien client pourrait encore être vivant.
+
+Le serveur Unix ne peut pas faire le changement lui-même : il ne possède ni la
+boucle de sync, ni le fichier de session, ni le store. Il reçoit donc une
+`SessionChange::Login/Logout` (canal `mpsc` + réponse `oneshot`) et le daemon
+binaire devient un **superviseur** :
+
+- `SessionSlot = Arc<RwLock<Option<Client>>>`, partagé avec le serveur.
+  Chaque commande tient le **read guard** pendant toute son exécution : prendre
+  le write lock attend donc les commandes en vol, et l'ancien `Client` est
+  intégralement droppé avant le `build_client` suivant. Un clone posé quelque
+  part rouvrirait le store sous le nouveau — c'est pour ça que la commande
+  reçoit un `SessionGuard` (deref vers `Client`) plutôt qu'une copie.
+- La boucle `tokio::select!` entre `changes.recv()` et la fin de la boucle de
+  sync ; elle redémarre le sync dès qu'un slot non vide apparaît, et se met en
+  `pending()` quand il est vide (pas de spin sur une tâche inexistante).
+- La boucle de sync est arrêtée avec `abort()` + `await` du handle : c'est ce
+  qui attend le drop des clones du client. Le publisher de `status.json`, qui
+  avait la vie dure « tant que le daemon tente de reconnexion », est maintenant
+  un `struct Publisher(JoinHandle)` avec `Drop → abort()` : sinon il survivrait
+  au logout et publierait les rooms de l'ancien compte.
+- Sur un login raté, la session précédente est relue depuis le disque
+  (`recover`) : le fichier de session n'est écrit qu'en cas de succès, donc
+  revenir en arrière est toujours possible ; sinon le daemon reste simplement
+  déconnecté au lieu de mourir.
+
+Côté serveur, une commande sans session (`NotLoggedIn`) est refusée en
+`Event::SyncError` **au seul demandeur** — un login en cours sur un TUI n'est
+pas l'erreur de tous les autres.
+
+### Les régressions du WIP
+
+- **`l` / `L`** : `map.bind(Normal, 'l', OpenLogin)` doublonnait la motion vim ;
+  `HashMap::insert` écrase sans plaindre, donc le test de collision entre
+  touches ne peut jamais le voir. `L` garde l'écran de connexion, `l` retrouve
+  `FocusRight` (test `lowercase_l_stays_a_motion_and_shift_l_opens_the_login_screen`).
+- **Enter/Esc** : Enter n'envoyait rien et laissait la popup ouverte (mot de
+  passe qui reste en mémoire autant que la fenêtre vit) ; Esc n'était pas
+  traité. Désormais Enter soumet, vide le mot de passe et ferme (champ vide =
+  popup qui reste), Esc annule en effaçant le mot de passe mais garde l'identifiant.
+- **`Effect::OpenLogin`** : variante morte + bras mort supprimés ; `Action::OpenLogin` reste.
+- **`set_status`** : la sélection suivait l'*index* ; une mention qui réordonne
+  la liste déplaçait le TUI sur la conversation du voisin. Elle suit maintenant
+  le `room_id`, avec repli sur l'ancien clamp.
+
+### Le serveur ne diffusait jamais `Event::Status`
+
+Point découvert en écrivant le logout : `Event::Status` n'était envoyé par
+personne (le doc de `server.rs` parlait même de `Event::Status` là où le code
+n'envoyait qu'un `Snapshot`). Une room n'arrive donc à un TUI que par un
+snapshot — la liste vivait en pratique depuis l'attachement. `publish_forever`
+diffuse maintenant le statut à chaque publication (le fichier ne sert que la
+barre), et le logout publie un statut sans compte : `record_logged_out` vide
+`user_id`/`rooms`, met `connected: false` et garde la raison, là où
+`publish_disconnected` (mort du process) garde les rooms parce qu'elles
+restent vraies.
+
+### État
+
+`cargo fmt` appliqué, `cargo clippy --workspace --all-targets -- -D warnings`
+= 0, `cargo test --workspace` = **270 verts** (24 core, 70 daemon, 37 theme,
+138 TUI, 1 doc-test), soit +10 : les 3 tests Enter/Esc du TUI, le test
+`l`/`L`, le test de sélection par room_id, 2 tests serveur (garde sans
+session, routage login/réponse), 1 test logout/focus serveur, 2 tests
+`Shared` (reset de session, logout sans compte).
+
+Reste à valider **en réel** : login depuis l'écran, logout `Ctrl-x`, re-login,
+et le cycle complet contre matrix.org.
+
+## 16. Aura devient TUI-first : `--login`, daemon sans session, lock d'instance (2026-10-07)
+
+### Le problème
+
+`aura` nu faisait tourner le login *dans le terminal* quand il n'y avait pas de
+session, puis exec le TUI : deux surfaces de login, et le TUI lui-même ne
+savait pas amener l'écran de connexion (`L` existait, mais rien ne poussait
+dedans). Pire, le daemon **refusait de démarrer sans session** (`bail!`), donc
+la séquence « TUI-first » n'avait pas de serveur derrière elle : le login
+devenait impossible justement quand il était le plus nécessaire.
+
+### Ce qui change
+
+- **`aura` nu = daemon + TUI.** `open_tui()` appelle `start_daemon()`
+  (verrou d'instance d'abord, sinon spawn détaché — groupe process propre,
+  stdin null, stdout/stderr → `state/daemon.log`), puis exec `aura-tui`
+  avec `--login` si `session.json` est absent. Le flux terminal de login du
+  CLI disparaît de ce chemin ; le TUI décide de l'écran, le CLI ne fait que
+  transmettre le mot.
+- **`aura-daemon` peut démarrer sans session.** `slot = None` + publication
+  immédiate `record_logged_out("not logged in; press L to log in")` (phase
+  Error, `user_id` vide, fichier `status.json` à jour pour la barre). Un
+  token rejeté dégrade en « the saved session was rejected; press L to log
+  in » au lieu de tuer le superviseur dont l'écran de connexion dépend.
+- **Lock d'instance unique** (`crates/aura-daemon/src/instance.rs`,
+  `std::fs::File::try_lock`, stable 1.89) : `acquire()` en tout premier geste
+  du daemon, `is_running()` comme probe partagé (le probe *prend* puis rend
+  le verrou, il est donc lui-même un arbitrage), `lock_path` = `aura.lock`
+  à côté du socket dans `$XDG_RUNTIME_DIR`. Le fichier socket reste un
+  indicateur non fiable (un crash le laisse derrière) : c'est le verrou qui
+  dit si un daemon vit. Deuxième daemon → `another aura-daemon is already
+  running`, avéré en réel.
+- **Login/logout par le daemon.** `aura login` envoie
+  `Command::Login{user,password,homeserver}` au daemon lancé en arrière plan
+  (attachement = snapshot d'abord, puis attente d'un `Event::Status`
+  accusateur ; `Event::SyncError` = refus propagé tel quel). Repli local
+  uniquement si aucun daemon ne répond *et* le verrou est libre — tenu en
+  main pendant le login local pour que le store n'ait jamais deux ouvreurs.
+  `aura logout` fait pareil : en avant vers le daemon vivant, suppression
+  directe du fichier seulement s'il n'y en a pas.
+- **Le fichier de session transporte son homeserver.** `save_session` écrit
+  le champ `homeserver` à côté des champs du `MatrixSession`, `load_session`
+  rend `SavedSession{session, homeserver}` ; le daemon adopte l'URL avant de
+  construire le client. Sans ça, un login `--homeserver` (ou un homeserver
+  différent de la config) reposerait au démarrage contre le mauvais serveur
+  et serait rejeté en boucle. Fichiers plus vieux : champ absent →
+  comportement d'avant.
+- **`SessionChange::Login` + `homeserver`** : le bras `apply_change` clone
+  les options pour viser un autre serveur, et n'écrit l'URL dans la config
+  du superviseur qu'une fois le login accepté (échec → `recover()` reprend
+  l'ancienne session, qui vit toujours sur son propre serveur).
+- **`Disconnected::NoFocus`** : le serveur effaçait le focus à *chaque*
+  déconnexion. Or la connexion CLI (probe, demande de login) n'envoie jamais
+  `Command::Focus` ; elle repartait donc avec le focus du TUI — room non
+  plus supprimée en notification pendant que l'utilisateur la lit. Désormais
+  `serve_client` note s'il a *parlé* de focus : `NoFocus` → on ne touche à
+  rien, `WasVisible` → on efface (le TUI quitte), `WasAttached` → pareil.
+- **Côté TUI** : `--login` (parse refactorisé en `parse_from`, testable),
+  `App::open_login_screen()` partagé par `L`, `--login`, le logout et la
+  règle `SyncError` (refus reçu en mode Normal *sans compte* → on rouvre
+  l'écran : la fin de la chaîne « appuyez sur L » est automatique ; une
+  session vivante ne garde que la ligne de statut). `Effect::Logout` ouvre
+  l'écran en optimiste dès l'envoi accepté — un logout n'a nulle part d'autre
+  où atterrir ; si l'envoi échoue, on reste où on est.
+
+### Vérifié en réel
+
+`aura-daemon` nu démarre sans session (statut publié `phase error`,
+`warnings: ['not logged in; press L to log in']`, socket en écoute, aucun
+`bail`), un second process refusé par le verrou (exit 1, message exact),
+`aura doctor`/`--help` cohérents avec le nouveau vocabulaire. Les identifiants
+de test manuels restent hors du dépôt, dans `/tmp/opencode/` (jamais commités).
+
+### État
+
+`cargo fmt` appliqué, `cargo clippy --workspace --all-targets -- -D warnings`
+= 0, `cargo test --workspace` = **287 verts** (24 core, 77 daemon, 37 theme,
+148 TUI, 1 doc-test), soit +14 : le lock d'instance, le focus silencieux
+servur, `--login`, logout → écran login, échec d'envoi qui ne change pas
+d'écran, refus qui rouvre l'écran, refus qui ne le rouvre pas, les 2 tests
+`open_login_screen`, et 5 tests de stash de store crypto. Deux bugs réels
+diagnostiqués en chemin. (1) Crash TUI : `String::insert` →
+`panicked ... is_char_boundary` quand un curseur (index **en octets**) se
+désynchronise de son texte — quatre sites corrigés (`login_pass.clear()` sans
+remise à zéro du curseur : Enter, Esc, `open_login_screen` ; et
+`composer_cursor = draft.chars().count()` sur le brouillon d'édition) avec 3
+tests de régression. (2) Re-login impossible après logout : le store sqlite est
+**mono-compte**, chaque password login fabrique un neuf device, et
+`matrix-sdk` refuse d'ouvrir le store qui porte encore l'ancien —
+`MismatchedAccount`, « the account in the store doesn't match the account in
+the constructor ». Fix : `session::login_fresh` stash le store
+(`store.db` → `store.db.bak`) pendant le login frais, le restaure si le login
+échoue (la récupération de session garde ses clés Olm), le jette s'il passe —
+côtés daemon *et* CLI. Binaire reinstallé (`~/.local/bin`, 13:18).
+
+Reste à valider **en réel** : le cycle complet depuis le TUI contre matrix.org
+(login par `L`/`--login` — bloqué par le bug (2), donc à refaire après fix —,
+`Ctrl-x`, re-login, badge de la barre pendant tout ça), et
+`aura login --password-stdin` en script.
+
+
+## 17. Markdown, recherche floue et la ligne `:` qui s'exécute (2026-10-08)
+
+### Ce qui change
+
+- **`markdown.rs`** : les corps viennent en markdown (pulldown-cmark → Spans
+  ratatui). Bold/italic (et ***), code inline et blocs avec l'étiquette de
+  langue, liens `[texte [link:url]]` (jamais l'URL deux fois quand le libellé
+  l'est), images `[img:alt:url]`, titres, citations, filets, listes avec
+  puces/numeros et indentation.
+- **`search.rs`** : recherche floue (SkimMatcherV2) sur la timeline.
+  `SearchMatch { message_index, score }`, résultats triés par score, `n`
+  saute à la suivante, `noh` efface les surlignages.
+- **La ligne `:`** : `autocomplete.rs` + `Action::Complete` (kebab-case en
+  config). Une table `COMMANDS` est à la fois le menu et la source de
+  vérité de `run_command` ; `every_offered_command_actually_executes` garde
+  les deux synchrones. Tab complète, ↑/↓ naviguent sans voler le curseur du
+  texte, Entrée exécute : `q`/`quit`, `help`, `logout`, `markread`,
+  `noh`, inconnu → `unknown command: x`. La hint bar bascule en mode
+  commande (les hints normaux mentiraient : `i`/`j`/`q` tapent des lettres).
+- **`handle_text_entry`** : renvoie un `eaten` et ne resynchronise que pour le
+  slot Command, pour ne pas manger les flèches/Tab.
+- **pump TUI** : après `MAX_ATTEMPTS` le client signale « offline » *une*
+  fois mais continue en `RETRY_SLOW` (5 s) — un daemon qui revient (reboot,
+  upgrade) est repris sans quitter/relancer le TUI. Dépêches `Command` ajoutées
+  pour `logout` et `login` (homeserver `None` = celui du daemon).
+
+### Pièges
+
+1. **`#[serde(rename_all = "kebab-case")]`** sur `Action` : la variante
+   `Complete` s'écrit `"complete"` en config — oublié, la binding Tab ne
+   compile jamais en config.
+
+### État
+
+`aura-tui` = **203 tests** (dont ~14 nouveaux : exécution de chaque commande,
+drift liste↔executeur, Tab, flèches, rendu du menu, hint bar).
+
+## 18. Espaces : l'arborescence `m.space` du daemon à la sidebar (2026-10-08)
+
+### Le problème
+
+Deux directions d'arête existent dans la spec V1.8 : `m.space.parent`
+(déclarée par l'enfant) et `m.space.child` (déclarée par l'espace). Un client
+local qui ne lit que l'une des deux publie une liste plate pour la moitié des
+comptes réels. Mesuré dans le store sqlite du compte matrix.org : **212
+`m.space.child` et zéro `m.space.parent`** — `parent_spaces()` seul ne se
+serait jamais niché.
+
+### Ce qui change
+
+- **`aura-core/state.rs`** : `RoomSummary.is_space: bool` + `depth: u8`, les
+  deux `#[serde(default)]`. Pas de variante `RoomKind` : un lecteur ancien
+  (barre QML) ignore les champs inconnus et tout continue de marcher (test de
+  compat sérialisation).
+- **daemon `rooms.rs`** :
+  - `verified_parents` : l'algorithme de la spec via `room.parent_spaces()`
+    — `Reciprocal` puis `WithPowerlevel`, chaque tier trié par id room (le
+    tie-break canonique n'est pas exposé par l'SDK) ; `Illegitimate`/
+    `Unverifiable` dropés.
+  - `space_child_edges` : l'autre direction, enfant → espace, lue sur toutes
+    les salles du compte. Plusieurs espaces se disputent un enfant → plus
+    petit id (indépendant de l'ordre d'itération) ; events redactés ignorés.
+  - `apply_child_edges` : complète `parents` **après** les arêtes vérifiées —
+    le lien réciproque de la salle gagne toujours ; la liste de l'espace ne
+    sert que si l'enfant n'a rien déclaré ou que son parent a été tué par le
+    cap.
+  - `summarise` : filtre → trie (ordre plat) → `truncate(MAX_ROOMS)` →
+    `nest` : **le cap décide de l'adhésion, l'arbre ne fait que ranger les
+    survivants** ; orphelin (parent mort) promu depth 0 ; garde-cycles `seen`
+    dans `walk`.
+- **TUI `room_item`** : indent `"  "` (cap `MAX_TREE_DEPTH = 4`) entre le
+  numéro vim et le glyphe, dossiers `\u{f07b}` pour les espaces, kind glyphs
+  pour le reste ; un espace est dessiné en couleur de structure, pas en
+  « trafic » ; `depth` vient du daemon — un seul lieu implémente l'arbre.
+
+### Pièges
+
+1. **`TestBackend::to_string()` ment sur les colonnes** : `buffer_view`
+   enveloppe chaque ligne de `"` et saute les cellules de continuation des
+   symboles multi-large. Le `find(name)` comparaît des colonnes fantaisistes.
+   L'assertion compare désormais le préfixe **avant le glyphe**
+   (`indent_before_glyph`), indépendant de la largeur des glyphes.
+
+### Vérifié en réel
+
+Rebuild release, les trois binaires reinstallés dans `~/.local/bin/`, daemon
+restarté. `status.json` publie l'arbre réel (Matrix Community → Matrix HQ /
+matrix.org website / #matrix-dev / … → Spec/Guides → matrix.org website (OLD)
+en depth 2) et le TUI en tmux rend l'indentation 0/1/2, phase `live`, aucun
+warn nouveau dans le log.
+
+### État
+
+`cargo test --workspace` = **363 verts** (25 core, 97 daemon, 37 theme, 203
+TUI, 1 doc), `cargo clippy --workspace --all-targets` : 7 warnings, tous
+préexistants (client.rs large_enum_variant + images.rs ×6) — le code nouveau
+est propre. +3 tests daemon (arête d'espace, ordre réciproque prioritaire,
+arête morte). Le preview de test montre un espace « Projets » avec deux
+enfants.
+
+## 19. Remarque : le daemon faisait chauffer la machine (2026-10-08)
+
+Le 2026-10-08 en fin de matinée, le PC chauffait en permanence (CPU 74-78 °C,
+ventilateur à 6200 RPM = max). Diagnostic : `aura-daemon` (PID lancé ~11:59,
+arrêté ~14:15) tournait à **~77 % d'un cœur en continu** (mesuré : 490 ticks/5 s),
+soit 52 min de CPU en 2 h 13, avec **27 Go écrits sur le disque** et le WAL
+`matrix-sdk-state.sqlite3-wal` à 80 Mo. `i/o` : 62 M reads + 34 M writes syscalls.
+Après `kill` du daemon : CPU 74 → 65 °C en quelques secondes.
+
+Faits marqués pour la suite :
+
+- **Pas d'unité systemd** pour aura-daemon (lancé manuellement) → pas de
+  redémarrage automatique après l'arrêt, et aucune trace dans le journal.
+- Le `daemon.log` s'arrête à 10:36 alors que le daemon vivait jusqu'à 14:15 :
+  les WARN de reconnexion réseau (07:11, 09:22, 09:36) sont les dernières
+  lignes — **le log ne montre rien de l'activité CPU** (aucun log entre 09:36
+  et la mort, ni sur la boucle de sync).
+- `status.json` était bien à jour (`revision: 151`, `phase: live`) au moment
+  de l'arrêt : le daemon travaillait, il ne s'agissait pas d'une boucle morte.
+- Le CPU ne tournait pas sur du trafic Matrix visible dans les logs →
+  **suspicion : soit la reconstruction/publish de status, soit le WAL sqlite
+  qui grossit, soit quelque chose qui spin sans logguer.** À investiguer si le
+  problème revient (reprofil : `perf`/`strace -p` sur le PID, ou comparer CPU
+  avec sync actif vs. sync en backoff).
+
+### Résolu (2026-10-09) : le publish n'était ni borné ni incrémental
+
+Enquête complémentaire (section 19 en entier) :
+
+- **`absorb` = non borné.** Il appelait `mark_dirty()` à **chaque** réponse
+  `/sync` (mêmes les réponses vides où `changed == false`). Le publisher se
+  réveillait donc à *chaque* synchro (plusieurs fois par minute sur un compte
+  actif) et relisait **tous les comptes du compte** à chaque fois.
+- **`build_status` = revision toujours incrémentée.** `revision + 1`
+  systématique rendait le garde `status == *previous` de `publish_once`
+  **mort** : une fois réveillé, on reconstruisait et on écrivait toujours
+  (champ `revision` différent), même quand rien n'avait bougé.
+- **Reconstruction coûteuse.** `collect_facts` lit les heroes, les
+  `joined_user_ids`, le dernier événement et `parent_spaces` par salle ;
+  `space_child_edges` scanne le `m.space.child` de tout le compte. 27 Go
+  écrits sur le disque et 62 M reads en 2 h 13 = signature d'un rebuild
+  répété, pas d'un seul événement.
+- backlog `matrix-sdk` : le cache d'événements a un ralentissement connu
+  (passthrough #5554, lock cross-process / verrou d'écriture sqlite) quand le
+  store grandit. Non reprodruit localement mais cohérent avec le WAL à 80 Mo.
+- **Repro live impossible** : la session de test était morte
+  (`M_UNKNOWN_TOKEN`), et le daemon bouclait en 401 avec backoff ~30 s —
+  certes pas le CPU (68 ticks/40 s), mais une vraie boucle sans fin.
+
+Le fix déplace la décision d'écriture dans **`publish_once`** et borne le
+travail :
+
+- **`Shared`** porte désormais un cache : `facts: HashMap<room_id, RoomFacts>`,
+  `dirty_rooms: HashSet`, edges `HashMap<bool/string>`, `edges_dirty` et
+  `full_refresh` en `AtomicBool` (+ `token_dead`). Le `dirty` Notify ne
+  change pas.
+- **`absorb`** fait exactement ce que son nom promet : il `touch_rooms()` les
+  salles nommées par la réponse (lecture des faits *déférée* au publisher),
+  ne marque le status que si `changed || !connected`, et `mark_edges_dirty()`
+  seulement sur du state movement réel.
+- **`publish_once`** : `take_full_refresh() || facts_are_empty()` → rebuild
+  complet ; sinon seules les salles `dirty` sont relues (`collect_facts`),
+  les autres viennent du cache ; les edges ne sont recalculés que si state
+  changé / rien en cache / `edges_need_refresh()` ; la décision d'écrire
+  compare le **contenu** (`status_content_changed`, qui ignore `revision` et
+  `last_sync`) — si rien n'a changé, on écrit `last_sync` seulement quand il
+  a ≥ 30 s (`LAST_SYNC_REFRESH`, réveil périodique dans `publish_forever`).
+- **Tout le reste essaie de lever le rideau si ça revient** : un rebuild
+  > 1,5 s (`SLOW_PUBLISH`) envoie un WARN avec compteurs (salles, relues,
+  arêtes).
+- **`Command::Resync`** passe par `force_full_refresh()` (le cache est
+  suspect, on convient que seul un rebuild complet donne la vérité).
+
+Les règles du server (`focus`) et du superviseur sont inchangées, mais le
+`Command::Relogin` de server.rs répète le `SyncError` du fix token : le TUI
+se range du bon côté même si le daemon a été redémarré.
+
+#### Tests
+
+`cargo test --workspace` : **367 verts** (normal — 363 + 4 nouveaux daemon :
+cache incrémental borné par les salles vivantes, dédup des touches, full
+refresh one-shot, `status_content_changed` ignore revision/last_sync).
+`cargo clippy -p aura-daemon --all-targets` : **0 warning**.
+
+#### À surveiller en réel
+
+Si la chauffe revient, le WARN « status rebuild is slow » donne le compteur
+de salles relues (== la cause), et `RUST_LOG=warn aura daemon` montre
+maintenant un unique message par token mort toutes les 5 min au lieu d'une
+ligne + une requête toutes les 30 s.

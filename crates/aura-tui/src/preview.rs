@@ -29,8 +29,23 @@ fn now() -> u64 {
 /// The rooms, worst-news-first so the preview exercises the ordering the daemon
 /// would have produced: a mention, a busy direct, a quiet one, and a muted room
 /// that should be visibly deprioritised.
+///
+/// The first three rows are also the sidebar's tree: a space heading with two
+/// rooms nested under it, so the indent and the folder glyph are on screen
+/// without a Matrix account.
 fn rooms(clock: u64) -> Vec<RoomSummary> {
     vec![
+        RoomSummary {
+            room_id: "!aura-demo-projets:matrix.org".to_string(),
+            name: "Projets".to_string(),
+            kind: RoomKind::Group,
+            counts: RoomCounts::default(),
+            last_activity: clock - 45,
+            notification_count: 0,
+            preview: String::new(),
+            is_space: true,
+            depth: 0,
+        },
         RoomSummary {
             room_id: "!aura-demo-general:matrix.org".to_string(),
             name: "Aura — développement".to_string(),
@@ -43,19 +58,8 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             last_activity: clock - 45,
             notification_count: 7,
             preview: "je relance le build, ça prend 4 min".to_string(),
-        },
-        RoomSummary {
-            room_id: "@ana:matrix.org".to_string(),
-            name: "Ana".to_string(),
-            kind: RoomKind::Direct,
-            counts: RoomCounts {
-                unread: 2,
-                mentions: 0,
-                pending_echo: 0,
-            },
-            last_activity: clock - 600,
-            notification_count: 2,
-            preview: "tu viens au café demain ?".to_string(),
+            is_space: false,
+            depth: 1,
         },
         RoomSummary {
             room_id: "!aura-demo-random:matrix.org".to_string(),
@@ -69,6 +73,23 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             last_activity: clock - 7200,
             notification_count: 41,
             preview: "quelqu'un a vu passer la tornade ?".to_string(),
+            is_space: false,
+            depth: 1,
+        },
+        RoomSummary {
+            room_id: "@ana:matrix.org".to_string(),
+            name: "Ana".to_string(),
+            kind: RoomKind::Direct,
+            counts: RoomCounts {
+                unread: 2,
+                mentions: 0,
+                pending_echo: 0,
+            },
+            last_activity: clock - 600,
+            notification_count: 2,
+            preview: "tu viens au café demain ?".to_string(),
+            is_space: false,
+            depth: 0,
         },
         RoomSummary {
             room_id: "@brune:matrix.org".to_string(),
@@ -82,6 +103,8 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             last_activity: clock - 86400,
             notification_count: 0,
             preview: "👍".to_string(),
+            is_space: false,
+            depth: 0,
         },
         RoomSummary {
             room_id: "!aura-demo-newsletter:matrix.org".to_string(),
@@ -95,6 +118,8 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             last_activity: clock - 172800,
             notification_count: 0,
             preview: "This week in Rust — async closures, and a lot of argument".to_string(),
+            is_space: false,
+            depth: 0,
         },
     ]
 }
@@ -175,6 +200,8 @@ fn msg(sender: &str, body: &str, timestamp: u64, is_own: bool) -> Message {
         timestamp,
         decrypted: true,
         is_own,
+        thread_root: None,
+        reply: None,
         reactions: Vec::new(),
     }
 }
@@ -253,7 +280,11 @@ mod tests {
     #[test]
     fn a_preview_fills_the_room_list() {
         let app = previewed();
-        assert_eq!(app.status.rooms.len(), 5, "several rooms to look at");
+        assert_eq!(app.status.rooms.len(), 6, "several rooms to look at");
+        assert!(
+            app.status.rooms[0].is_space && app.status.rooms[1].depth == 1,
+            "and the fixture carries the tree: a space with a room under it"
+        );
         assert!(matches!(app.connection, Connection::Preview));
         assert_eq!(app.status.revision, 1);
     }

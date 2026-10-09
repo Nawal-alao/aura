@@ -18,9 +18,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context;
 use aura_core::{Command, Event, Snapshot};
 use matrix_sdk::Client;
 use matrix_sdk::Room;
+use matrix_sdk::encryption::verification::{SasState, Verification};
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::Receipts;
 use matrix_sdk::room::edit::EditedContent;
@@ -31,13 +33,58 @@ use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::message::{
     AddMentions, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
-use matrix_sdk::ruma::{EventId, RoomId};
+use matrix_sdk::ruma::{EventId, RoomId, UserId};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio_stream::StreamExt;
 
 use crate::messages;
 use crate::sync::Shared;
+
+/// The session every command acts with, or none while logged out.
+///
+/// Shared with the supervisor in `main`, which is the only writer: a command
+/// holds the read guard for its whole duration, so a session swap waits for
+/// in-flight commands. That wait is what keeps two `matrix_sdk::Client`s from
+/// ever opening the same sqlite store at once -- a clone would outlive the
+/// swap and reopen it underneath the new session.
+pub type SessionSlot = Arc<tokio::sync::RwLock<Option<Client>>>;
+
+/// A session change the socket server cannot perform on its own.
+///
+/// The supervisor owns the sync loop, the session file and the store; the
+/// server owns only the socket. It forwards these and waits for the answer,
+/// because the client that pressed Enter is owed a reply.
+pub enum SessionChange {
+    /// Log in as `user`, replacing whatever session is active.
+    Login {
+        user: String,
+        password: String,
+        /// See [`Command::Login::homeserver`]: `None` keeps the configuration.
+        homeserver: Option<String>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    /// Stop syncing and forget the session.
+    Logout {
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+}
+
+/// A command refused because there is no session to act with.
+///
+/// Answered as [`Event::SyncError`] to the asking client alone: a login in
+/// progress on another TUI is not every other TUI's error.
+#[derive(Debug)]
+pub struct NotLoggedIn;
+
+impl std::fmt::Display for NotLoggedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not logged in; press L to log in")
+    }
+}
+
+impl std::error::Error for NotLoggedIn {}
 
 /// Commands sent to a client task once it disconnects.
 ///
@@ -47,18 +94,56 @@ use crate::sync::Shared;
 enum Disconnected {
     /// The client had reported itself visible.
     WasVisible,
-    /// The client was attached but never reported focus.
+    /// The client had sent focus updates without being visible at the end.
     WasAttached,
+    /// The connection never mentioned focus: a probe, or the CLI asking for a
+    /// login. It never owned the focus, so leaving must not erase the focus a
+    /// live TUI is still using.
+    NoFocus,
 }
 
 /// Shared state a connected client can observe.
 struct Hub {
-    client: Client,
+    session: SessionSlot,
     shared: Arc<Shared>,
     events: broadcast::Sender<Event>,
     /// The last known focus, so a new client's snapshot is consistent with what
     /// the bar widget is already rendering.
     focus: Mutex<FocusState>,
+    /// How to reach the supervisor for a session change.
+    changes: mpsc::UnboundedSender<SessionChange>,
+}
+
+impl Hub {
+    /// The session to act with, held for as long as the command runs.
+    ///
+    /// A guard rather than a clone (see [`SessionSlot`]); refusal when there is
+    /// none, so a command racing a logout says what to do instead of failing
+    /// somewhere deep in the SDK.
+    async fn client(&self) -> anyhow::Result<SessionGuard<'_>> {
+        let guard = self.session.read().await;
+        if guard.is_some() {
+            Ok(SessionGuard(guard))
+        } else {
+            Err(anyhow::Error::new(NotLoggedIn))
+        }
+    }
+}
+
+/// A read guard already checked to carry a session.
+///
+/// Derefs to the [`Client`] so command arms read exactly as they did when the
+/// client lived in the hub directly.
+struct SessionGuard<'a>(tokio::sync::RwLockReadGuard<'a, Option<Client>>);
+
+impl std::ops::Deref for SessionGuard<'_> {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        self.0
+            .as_ref()
+            .expect("Hub::client only builds a guard over a present session")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,10 +158,11 @@ struct FocusState {
 /// clean up after itself, and refusing to start because of a stale file would
 /// turn one crash into a machine that needs manual repair.
 pub async fn serve(
-    client: Client,
+    session: SessionSlot,
     shared: Arc<Shared>,
     events: broadcast::Sender<Event>,
     path: PathBuf,
+    changes: mpsc::UnboundedSender<SessionChange>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -87,10 +173,11 @@ pub async fn serve(
     tracing::info!(socket = %path.display(), "listening for clients");
 
     let hub = Arc::new(Hub {
-        client,
+        session,
         shared,
         events,
         focus: Mutex::new(FocusState::default()),
+        changes,
     });
 
     // A client that disconnects reports back through this channel so focus and
@@ -110,9 +197,19 @@ pub async fn serve(
                 });
             }
             Some(state) = gone_rx.recv() => {
+                if state == Disconnected::NoFocus {
+                    // It never spoke about focus, so there is nothing of its
+                    // own to clear -- and clearing someone else's would leave
+                    // the real TUI's room unsuppressed for notifications.
+                    continue;
+                }
                 let mut focus = hub.focus.lock().await;
                 focus.visible = false;
                 focus.room_id = None;
+                // The visible client left: notifications should go to the bar.
+                if state == Disconnected::WasVisible {
+                    hub.shared.set_client_attached(false);
+                }
                 if state != Disconnected::WasAttached {
                     hub.shared.mark_dirty();
                 }
@@ -170,6 +267,10 @@ async fn serve_client(
     write_half.flush().await?;
 
     let mut reported_visible = false;
+    // Whether this connection ever spoke about focus. One that never did (the
+    // CLI asking for a login, a probe) does not own the focus and must not
+    // clear it on the way out; a real client always gets there within a pass.
+    let mut spoke_focus = false;
 
     loop {
         tokio::select! {
@@ -180,6 +281,7 @@ async fn serve_client(
                     Some(command) => command,
                     None => break,
                 };
+                spoke_focus |= matches!(command, Command::Focus(_));
                 match handle(&hub, command).await {
                     Ok(outcome) => {
                         if let Some(visible) = outcome.visibility {
@@ -201,7 +303,28 @@ async fn serve_client(
                     }
                     // A command the homeserver rejected is worth surfacing, but
                     // not worth dropping the TUI's connection over.
-                    Err(error) => tracing::warn!(%error, "command failed"),
+                    Err(error) => {
+                        if error.downcast_ref::<NotLoggedIn>().is_some() {
+                            // The refusal itself is the answer: sent to this
+                            // client alone, because a session change on another
+                            // TUI is not everyone's error.
+                            let mut line = Vec::new();
+                            encode(
+                                &mut line,
+                                &Event::SyncError {
+                                    message: error.to_string(),
+                                },
+                            )?;
+                            if write_half.write_all(&line).await.is_err() {
+                                break;
+                            }
+                            if write_half.flush().await.is_err() {
+                                break;
+                            }
+                        } else {
+                            tracing::warn!(%error, "command failed");
+                        }
+                    }
                 }
             }
             event = events.recv() => {
@@ -230,8 +353,10 @@ async fn serve_client(
 
     let _ = gone.send(if reported_visible {
         Disconnected::WasVisible
-    } else {
+    } else if spoke_focus {
         Disconnected::WasAttached
+    } else {
+        Disconnected::NoFocus
     });
     Ok(())
 }
@@ -301,9 +426,18 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
         }
         Command::Focus(update) => {
             let mut focus = hub.focus.lock().await;
-            focus.room_id = update.room_id.clone();
+            // Only a real change wakes the publisher. A client re-announcing the
+            // focus it already holds is answered with a status event (focus
+            // feeds `client_attached`), and without this guard a TUI reporting
+            // on every pass turned that answer into the next report -- a loop
+            // rewriting status.json several times a second.
+            let changed = focus.room_id != update.room_id || focus.visible != update.visible;
+            focus.room_id = update.room_id;
             focus.visible = update.visible;
-            hub.shared.mark_dirty();
+            hub.shared.set_client_attached(update.visible);
+            if changed {
+                hub.shared.mark_dirty();
+            }
             Ok(Outcome {
                 visibility: Some(update.visible),
                 ..Outcome::default()
@@ -312,39 +446,108 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
         Command::Open { room_id } => {
             // Opening a room from the bar or a toast means the user is reading
             // it, so counting it as read is what they expect.
-            mark_read(&hub.client, &room_id).await?;
+            let client = hub.client().await?;
+            mark_read(&client, &room_id).await?;
             announce_open(&hub.events, &room_id);
             Ok(Outcome::default())
         }
         Command::MarkRead { room_id } => {
-            mark_read(&hub.client, &room_id).await?;
+            let client = hub.client().await?;
+            mark_read(&client, &room_id).await?;
             Ok(Outcome::default())
         }
         Command::Send { room_id, body } => {
-            send_message(&hub.client, &room_id, &body).await?;
+            let client = hub.client().await?;
+            send_message(&client, &room_id, &body).await?;
             Ok(Outcome::default())
         }
         Command::Leave { room_id } => {
-            leave(&hub.client, &room_id).await?;
+            let client = hub.client().await?;
+            leave(&client, &room_id).await?;
             Ok(Outcome::default())
         }
         Command::Relogin => {
             // Re-authentication needs a password, and the daemon has no
-            // terminal. Saying so is more useful than a silent no-op.
+            // terminal. The login screen now exists, so name it.
             let _ = hub.events.send(Event::SyncError {
-                message: "session expired: run `aura login` in a terminal".to_string(),
+                message: "session expired: press L in the TUI to log in again, or run `aura login`"
+                    .to_string(),
             });
             Ok(Outcome::default())
         }
+        Command::Logout => {
+            // The supervisor owns the sync loop, the store and the session
+            // file; all the server can do is ask it, and wait so the answer
+            // reaches whoever pressed Ctrl-x.
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            hub.changes
+                .send(SessionChange::Logout { reply: reply_tx })
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor is gone"))?;
+            let message = reply_rx
+                .await
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor dropped the logout"))?;
+            match message {
+                Ok(()) => {
+                    // Focus names rooms of an account that is no longer here.
+                    hub.focus.lock().await.room_id = None;
+                    let status = hub.shared.published_status();
+                    let _ = hub.events.send(Event::Status(Box::new(status)));
+                    Ok(Outcome::default())
+                }
+                Err(message) => Ok(Outcome {
+                    reply: vec![Event::SyncError { message }],
+                    ..Outcome::default()
+                }),
+            }
+        }
+        Command::Login {
+            user,
+            password,
+            homeserver,
+        } => {
+            // Same hand-off as the logout: the store may only be reopened once
+            // the old session is gone, which only the supervisor can arrange.
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            hub.changes
+                .send(SessionChange::Login {
+                    user,
+                    password,
+                    homeserver,
+                    reply: reply_tx,
+                })
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor is gone"))?;
+            let result = reply_rx
+                .await
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor dropped the login"))?;
+            match result {
+                Ok(()) => {
+                    // The new account's status (empty room list, no user yet)
+                    // goes out immediately; its own publishes follow.
+                    let status = hub.shared.published_status();
+                    let _ = hub.events.send(Event::Status(Box::new(status)));
+                    Ok(Outcome::default())
+                }
+                Err(message) => Ok(Outcome {
+                    reply: vec![Event::SyncError { message }],
+                    ..Outcome::default()
+                }),
+            }
+        }
         Command::Resync => {
-            hub.shared.mark_dirty();
+            // A resync is the user asking for the truth: every cached fact is
+            // suspect, so the publisher rebuilds the whole list rather than
+            // trusting the incremental cache.
+            hub.shared.force_full_refresh();
             Ok(Outcome::default())
         }
         // Answered to the requester alone, not broadcast. Every other TUI is
         // looking at a different room, and a batch of fifty rows landing in a
         // room nobody opened is pure noise.
         Command::History { room_id } => Ok(Outcome {
-            reply: backfill(&hub.client, &room_id).await?,
+            reply: {
+                let client = hub.client().await?;
+                backfill(&client, &room_id).await?
+            },
             ..Outcome::default()
         }),
         Command::React {
@@ -352,11 +555,13 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             target_event_id,
             key,
         } => {
-            send_reaction(&hub.client, &room_id, &target_event_id, &key).await?;
+            let client = hub.client().await?;
+            send_reaction(&client, &room_id, &target_event_id, &key).await?;
             Ok(Outcome::default())
         }
         Command::Redact { room_id, event_id } => {
-            redact(&hub.client, &room_id, &event_id).await?;
+            let client = hub.client().await?;
+            redact(&client, &room_id, &event_id).await?;
             Ok(Outcome::default())
         }
         Command::Edit {
@@ -364,7 +569,8 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             event_id,
             new_body,
         } => {
-            send_edit(&hub.client, &room_id, &event_id, &new_body).await?;
+            let client = hub.client().await?;
+            send_edit(&client, &room_id, &event_id, &new_body).await?;
             Ok(Outcome::default())
         }
         Command::Reply {
@@ -372,7 +578,37 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             target_event_id,
             body,
         } => {
-            send_reply(&hub.client, &room_id, &target_event_id, &body).await?;
+            let client = hub.client().await?;
+            send_reply(&client, &room_id, &target_event_id, &body).await?;
+            Ok(Outcome::default())
+        }
+        Command::StartVerification { user_id } => {
+            let client = hub.client().await?;
+            start_verification(&client, &user_id, &hub.events).await?;
+            Ok(Outcome::default())
+        }
+        Command::AcceptVerification {
+            user_id,
+            transaction_id,
+        } => {
+            let client = hub.client().await?;
+            accept_verification(&client, &user_id, &transaction_id, &hub.events).await?;
+            Ok(Outcome::default())
+        }
+        Command::CancelVerification {
+            user_id,
+            transaction_id,
+        } => {
+            let client = hub.client().await?;
+            cancel_verification(&client, &user_id, &transaction_id, &hub.events).await?;
+            Ok(Outcome::default())
+        }
+        Command::ConfirmVerification {
+            user_id,
+            transaction_id,
+        } => {
+            let client = hub.client().await?;
+            confirm_verification(&client, &user_id, &transaction_id, &hub.events).await?;
             Ok(Outcome::default())
         }
     }
@@ -623,12 +859,23 @@ async fn leave(client: &Client, room_id: &str) -> anyhow::Result<()> {
 /// How many past messages a room switch loads.
 const BACKFILL_LIMIT: u64 = 50;
 
+/// How many `/messages` pages one room switch may consume.
+///
+/// Fifty events is not fifty messages: in a room where joins outnumber chat
+/// (Matrix Community, any busy space) a single page can be fifty
+/// `m.room.member` rows and nothing else, and stopping there shows an empty
+/// timeline in a room that is very much alive. Paging keeps the count in
+/// messages instead of events, capped so a pathological room cannot turn one
+/// switch into an unbounded burst of requests.
+const BACKFILL_PAGES: u32 = 10;
+
 /// The `/messages` query for a room the TUI just opened.
 ///
 /// Factored out so the direction and the (absence of a) start token can be
 /// asserted: `from` wants a pagination token, and passing an event id instead is
 /// the kind of mistake that compiles, reads plausibly, and comes back as an empty
-/// timeline rather than as an error.
+/// timeline rather than as an error. Only the first page has no token; the
+/// backfill loop threads the previous response's `end` into later calls.
 fn history_options() -> MessagesOptions {
     let mut options = MessagesOptions::backward();
     // `limit` is a public field, not a builder method, and the struct is
@@ -642,30 +889,55 @@ fn history_options() -> MessagesOptions {
 /// `/messages` rather than the event cache: the cache only holds what `/sync`
 /// has seen, so a client attaching on Monday morning would see no history at all
 /// for a quiet room -- the preview line from the room list and nothing else.
-/// Backward from the end of the accessible timeline, which is the newest thing
-/// the server will show us.
+/// Backward from the end of the accessible timeline, paging while the rows so
+/// far hold fewer than [`BACKFILL_LIMIT`] messages (see [`BACKFILL_PAGES`]).
 async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Vec<Event>> {
     let Some(room) = lookup(client, room_id) else {
         anyhow::bail!("cannot load history for {room_id}: the room is not joined");
     };
-
-    // Deliberately no `from`: `backward()` with no token starts at the end of
-    // the accessible timeline, which is exactly the newest fifty rows. `from`
-    // wants a `prev_batch` or a start/end token from a previous call, and
-    // feeding it `latest_event().event_id()` would send an EventId where the
-    // server expects a pagination token -- a request it can only reject or
-    // misread as matching nothing.
-    let batch = room.messages(history_options()).await?;
     let own_user_id = client.user_id().map_or("", |id| id.as_str());
 
-    // `/messages` returns newest-first; a timeline reads oldest-first, and
-    // reversing here means the TUI can prepend the batch without re-sorting.
-    let mut batch: Vec<messages::Rendered> = batch
-        .chunk
-        .iter()
-        .filter_map(|event| messages::render_event(room_id, event, own_user_id))
-        .collect();
-    batch.reverse();
+    // Pages arrive newest-first, each older than the last: keeping the rendered
+    // rows in arrival order and reversing once at the end yields oldest-first.
+    let mut rendered_rows: Vec<messages::Rendered> = Vec::new();
+    let mut message_rows = 0usize;
+    let mut from: Option<String> = None;
+
+    for page in 0..BACKFILL_PAGES {
+        let mut options = history_options();
+        options.from = from;
+        let batch = match room.messages(options).await {
+            Ok(batch) => batch,
+            // Without a first page there is no history to show at all, so the
+            // error is the answer. A later page failing only means the room is
+            // shorter than asked for in an unusual way: keep what is already
+            // loaded rather than throwing it away.
+            Err(error) if page == 0 => return Err(error.into()),
+            Err(error) => {
+                tracing::warn!(%error, room_id, "history pagination stopped early");
+                break;
+            }
+        };
+
+        from = batch.end;
+        for event in &batch.chunk {
+            let Some(rendered) = messages::render_event(room_id, event, own_user_id) else {
+                continue;
+            };
+            if let messages::Rendered::Row(message) = &rendered
+                && message.has_body()
+            {
+                message_rows += 1;
+            }
+            rendered_rows.push(rendered);
+        }
+
+        if message_rows as u64 >= BACKFILL_LIMIT || batch.chunk.is_empty() || from.is_none() {
+            break;
+        }
+    }
+
+    rendered_rows.reverse();
 
     // Rows first, edits after: an edit can only rewrite a row, and handing them
     // over in the other order would leave the TUI queueing an edit for a line it
@@ -673,7 +945,7 @@ async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Vec<Event>> 
     let mut events = Vec::new();
     let mut messages = Vec::new();
     let mut edits = Vec::new();
-    for rendered in batch {
+    for rendered in rendered_rows {
         match rendered {
             messages::Rendered::Row(message) if message.has_body() => messages.push(message),
             messages::Rendered::Edit(edit) => edits.push(edit),
@@ -722,6 +994,191 @@ async fn snapshot(hub: &Hub) -> Snapshot {
         active_room: focus.room_id.clone(),
         revision: hub.shared.published_status().revision,
     }
+}
+
+/// Starts a verification flow with another user.
+async fn start_verification(
+    client: &Client,
+    user_id: &str,
+    events: &broadcast::Sender<Event>,
+) -> anyhow::Result<()> {
+    let encryption = client.encryption();
+    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
+
+    // Get the user's identity to start verification
+    let user_identity = encryption
+        .get_user_identity(&user_id)
+        .await
+        .with_context(|| "getting user identity")?
+        .ok_or_else(|| anyhow::anyhow!("user identity not found"))?;
+
+    let verification_request = user_identity
+        .request_verification()
+        .await
+        .with_context(|| "requesting verification")?;
+
+    // Get the transaction ID (flow_id) before starting SAS
+    let transaction_id = verification_request.flow_id().to_string();
+    let other_user_id = user_id.to_string();
+
+    // Transition to SAS verification
+    let sas_verification = verification_request
+        .start_sas()
+        .await
+        .with_context(|| "starting SAS verification")?
+        .ok_or_else(|| anyhow::anyhow!("SAS verification not available"))?;
+
+    let other_device_id = sas_verification.other_device().device_id().to_string();
+
+    // Listen for emoji changes using the changes stream
+    let events_emoji = events.clone();
+    let tx_id_emoji = transaction_id.clone();
+    let sas_emoji = sas_verification.clone();
+    tokio::spawn(async move {
+        let mut stream = sas_emoji.changes();
+        while let Some(state) = stream.next().await {
+            if let SasState::KeysExchanged { .. } = state
+                && sas_emoji.can_be_presented()
+                && let Some(emoji) = sas_emoji.emoji()
+            {
+                let emoji_strings: Vec<String> =
+                    emoji.iter().map(|e| e.symbol.to_string()).collect();
+                let _ = events_emoji.send(Event::VerificationEmoji {
+                    transaction_id: tx_id_emoji.clone(),
+                    emoji: emoji_strings,
+                });
+                break;
+            }
+        }
+    });
+
+    // Listen for completion using the changes stream
+    let events_done = events.clone();
+    let tx_id_done = transaction_id.clone();
+    let sas_done = sas_verification.clone();
+    tokio::spawn(async move {
+        let mut stream = sas_done.changes();
+        while let Some(state) = stream.next().await {
+            match state {
+                SasState::Done { .. } => {
+                    let _ = events_done.send(Event::VerificationDone {
+                        transaction_id: tx_id_done.clone(),
+                    });
+                    break;
+                }
+                SasState::Cancelled(cancel_info) => {
+                    let reason = cancel_info.reason().to_string();
+                    let _ = events_done.send(Event::VerificationCancelled {
+                        transaction_id: tx_id_done.clone(),
+                        reason,
+                    });
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let _ = events.send(Event::VerificationStarted {
+        transaction_id,
+        other_user_id,
+        other_device_id,
+    });
+
+    Ok(())
+}
+
+/// Accepts an incoming verification request.
+async fn accept_verification(
+    client: &Client,
+    user_id: &str,
+    transaction_id: &str,
+    events: &broadcast::Sender<Event>,
+) -> anyhow::Result<()> {
+    let encryption = client.encryption();
+    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
+
+    let verification_request = encryption
+        .get_verification_request(&user_id, transaction_id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("verification request not found"))?;
+
+    verification_request
+        .accept()
+        .await
+        .with_context(|| "accepting verification")?;
+
+    let _ = events.send(Event::VerificationDone {
+        transaction_id: transaction_id.to_string(),
+    });
+
+    Ok(())
+}
+
+/// Cancels an ongoing verification.
+async fn cancel_verification(
+    client: &Client,
+    user_id: &str,
+    transaction_id: &str,
+    events: &broadcast::Sender<Event>,
+) -> anyhow::Result<()> {
+    let encryption = client.encryption();
+    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
+
+    // Try to get as verification request first (for pending requests)
+    if let Some(verification_request) = encryption
+        .get_verification_request(&user_id, transaction_id)
+        .await
+    {
+        verification_request
+            .cancel()
+            .await
+            .with_context(|| "cancelling verification request")?;
+    } else if let Some(Verification::SasV1(sas)) =
+        encryption.get_verification(&user_id, transaction_id).await
+    {
+        sas.cancel()
+            .await
+            .with_context(|| "cancelling SAS verification")?;
+    }
+
+    let _ = events.send(Event::VerificationCancelled {
+        transaction_id: transaction_id.to_string(),
+        reason: "cancelled by user".to_string(),
+    });
+
+    Ok(())
+}
+
+/// Confirms the SAS emoji match during verification.
+async fn confirm_verification(
+    client: &Client,
+    user_id: &str,
+    transaction_id: &str,
+    events: &broadcast::Sender<Event>,
+) -> anyhow::Result<()> {
+    let encryption = client.encryption();
+    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
+
+    let verification = encryption
+        .get_verification(&user_id, transaction_id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("verification not found"))?;
+
+    let sas_verification = verification
+        .sas()
+        .ok_or_else(|| anyhow::anyhow!("verification is not a SAS flow"))?;
+
+    sas_verification
+        .confirm()
+        .await
+        .with_context(|| "confirming verification")?;
+
+    let _ = events.send(Event::VerificationDone {
+        transaction_id: transaction_id.to_string(),
+    });
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -998,6 +1455,7 @@ mod tests {
                 decrypted: true,
                 timestamp: 1_700_000_000,
                 is_own: false,
+                reply: None,
             }],
         });
         // One line, however many rows the batch carries: the reader splits on
@@ -1077,6 +1535,20 @@ mod tests {
             .expect("an unauthenticated client needs no session")
     }
 
+    /// The shared session slot `serve` expects, holding `client`.
+    fn session_slot(client: Client) -> SessionSlot {
+        Arc::new(tokio::sync::RwLock::new(Some(client)))
+    }
+
+    /// The session-change channel `serve` expects, receiver kept alive by the
+    /// caller so a hand-off does not fail with "the supervisor is gone".
+    fn session_changes() -> (
+        mpsc::UnboundedSender<SessionChange>,
+        mpsc::UnboundedReceiver<SessionChange>,
+    ) {
+        mpsc::unbounded_channel()
+    }
+
     /// Reads one event from the daemon, or `None` if nothing arrives in time.
     ///
     /// A timeout rather than a bare `read_line`, so "nothing was sent" is an
@@ -1126,11 +1598,13 @@ mod tests {
         let (events, _keep_alive) = broadcast::channel(16);
         let shared = Arc::new(Shared::default());
 
+        let (changes, _changes) = session_changes();
         let serving = tokio::spawn(serve(
-            offline_client().await,
+            session_slot(offline_client().await),
             Arc::clone(&shared),
             events,
             path.clone(),
+            changes,
         ));
 
         // A closure rather than a bare `async` block: the block would be a single
@@ -1296,6 +1770,12 @@ mod tests {
                 room_id: "!a:matrix.org".into(),
             },
             Command::Relogin,
+            Command::Logout,
+            Command::Login {
+                user: "@me:matrix.org".into(),
+                password: "pw".into(),
+                homeserver: None,
+            },
             Command::Resync,
             Command::React {
                 room_id: "!a:matrix.org".into(),
@@ -1321,5 +1801,317 @@ mod tests {
             let parsed: Command = serde_json::from_slice(&encoded).expect("round trip");
             assert_eq!(encode(&parsed), encoded, "round trip changed {command:?}");
         }
+    }
+
+    /// Attaches a client and consumes the snapshot every attach starts with,
+    /// so anything read afterwards is a reply rather than the handshake.
+    async fn attached(
+        path: &Path,
+    ) -> (
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::unix::OwnedWriteHalf,
+    ) {
+        let stream = connect_when_listening(path).await;
+        let (read, write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        let attach = read_event(&mut reader, Duration::from_secs(10))
+            .await
+            .expect("every attach starts with a snapshot");
+        assert!(
+            matches!(attach, Event::Snapshot(_)),
+            "expected the attach snapshot, got {attach:?}"
+        );
+        (reader, write)
+    }
+
+    #[tokio::test]
+    async fn a_command_with_no_session_says_how_to_get_one_back() {
+        // The TUI stays open across a logout and across a login in progress.
+        // Pressing Enter on a message then has to answer, and the answer has
+        // to name the key that fixes it -- a silent no-op is indistinguishable
+        // from a bug.
+        let path = socket_path("logged-out");
+        let (events, _keep_alive) = broadcast::channel(16);
+        let shared = Arc::new(Shared::default());
+        let (changes, _changes) = session_changes();
+        let slot: SessionSlot = Arc::new(tokio::sync::RwLock::new(None));
+
+        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes));
+
+        let (mut reader, mut write) = attached(&path).await;
+        write
+            .write_all(&encode(&Command::Send {
+                room_id: "!a:matrix.org".into(),
+                body: "salut".into(),
+            }))
+            .await
+            .expect("send");
+        write.flush().await.expect("flush");
+
+        let reply = read_event(&mut reader, Duration::from_secs(10))
+            .await
+            .expect("the refusal arrives");
+        let Event::SyncError { message } = reply else {
+            panic!("expected a refusal, got {reply:?}")
+        };
+        assert!(
+            message.contains("not logged in"),
+            "the refusal has to name the problem: {message}"
+        );
+        assert!(
+            message.contains('L'),
+            "and the key that resolves it: {message}"
+        );
+
+        serving.abort();
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn a_login_is_handed_to_the_supervisor_and_its_answer_comes_back() {
+        // The server cannot touch the session store: it forwards the
+        // credentials and waits, because the TUI closed its login popup on
+        // Enter and the user is owed a reply.
+        let path = socket_path("login-handoff");
+        let (events, _keep_alive) = broadcast::channel(16);
+        let shared = Arc::new(Shared::default());
+        let (changes, mut changes_rx) = session_changes();
+        let slot: SessionSlot = Arc::new(tokio::sync::RwLock::new(None));
+
+        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes));
+
+        // The supervisor stand-in: it receives exactly what the TUI sent, and
+        // refuses them the way a homeserver would.
+        tokio::spawn(async move {
+            let Some(SessionChange::Login {
+                user,
+                password,
+                homeserver,
+                reply,
+            }) = changes_rx.recv().await
+            else {
+                panic!("expected a login hand-off");
+            };
+            assert_eq!(user, "@me:matrix.org", "credentials must survive the hop");
+            assert_eq!(password, "pw");
+            assert_eq!(
+                homeserver, None,
+                "the TUI's screen has one server field too few to send a URL"
+            );
+            let _ = reply.send(Err("login failed: M_FORBIDDEN".to_string()));
+        });
+
+        let (mut reader, mut write) = attached(&path).await;
+        write
+            .write_all(&encode(&Command::Login {
+                user: "@me:matrix.org".into(),
+                password: "pw".into(),
+                homeserver: None,
+            }))
+            .await
+            .expect("login");
+        write.flush().await.expect("flush");
+
+        let reply = read_event(&mut reader, Duration::from_secs(10))
+            .await
+            .expect("the answer arrives");
+        let Event::SyncError { message } = reply else {
+            panic!("expected the supervisor's answer, got {reply:?}")
+        };
+        assert!(
+            message.contains("M_FORBIDDEN"),
+            "the supervisor's reason must reach the TUI: {message}"
+        );
+
+        serving.abort();
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn a_logout_forgets_the_focus_it_was_serving() {
+        // Focus names a room of the account that just left. Carrying it into
+        // the next snapshot would drop a freshly attached TUI onto a room that
+        // may not exist any more.
+        let path = socket_path("logout-focus");
+        let (events, _keep_alive) = broadcast::channel(16);
+        let shared = Arc::new(Shared::default());
+        let (changes, mut changes_rx) = session_changes();
+        let slot: SessionSlot = session_slot(offline_client().await);
+
+        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes));
+
+        tokio::spawn(async move {
+            let Some(SessionChange::Logout { reply }) = changes_rx.recv().await else {
+                panic!("expected a logout hand-off");
+            };
+            let _ = reply.send(Ok(()));
+        });
+
+        let (mut reader, mut write) = attached(&path).await;
+
+        write
+            .write_all(&encode(&Command::Focus(FocusUpdate {
+                room_id: Some("!a:matrix.org".into()),
+                visible: true,
+            })))
+            .await
+            .expect("focus");
+        write.flush().await.expect("flush");
+        // Focus produces no reply, so the next event read is whatever comes
+        // from the logout below.
+        write
+            .write_all(&encode(&Command::Logout))
+            .await
+            .expect("logout");
+        write.flush().await.expect("flush");
+
+        // The logout answers with the status of an account that is gone.
+        let broadcast = read_event(&mut reader, Duration::from_secs(10))
+            .await
+            .expect("the logout is acknowledged");
+        assert!(
+            matches!(broadcast, Event::Status(_)),
+            "expected the post-logout status, got {broadcast:?}"
+        );
+
+        write
+            .write_all(&encode(&Command::Snapshot))
+            .await
+            .expect("snapshot");
+        write.flush().await.expect("flush");
+        let reply = read_event(&mut reader, Duration::from_secs(10))
+            .await
+            .expect("the snapshot arrives");
+        let Event::Snapshot(snapshot) = reply else {
+            panic!("expected a snapshot, got {reply:?}")
+        };
+        assert_eq!(
+            snapshot.active_room, None,
+            "the focus belonged to the account that logged out"
+        );
+
+        serving.abort();
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_spoke_keeps_the_focus() {
+        // The CLI asks for a login over a connection that says nothing else.
+        // Closing it must not take the focus a live TUI is still using: the
+        // daemon cleared the focus on *every* disconnect, so a password
+        // prompt's come-and-go silently switched notifications back on for
+        // the room the user was reading.
+        let path = socket_path("silent-disconnect");
+        let (events, _keep_alive) = broadcast::channel(16);
+        let shared = Arc::new(Shared::default());
+        let (changes, _changes) = session_changes();
+        let serving = tokio::spawn(serve(
+            session_slot(offline_client().await),
+            Arc::clone(&shared),
+            events,
+            path.clone(),
+            changes,
+        ));
+
+        // A TUI reading a room: attach, then claim the focus.
+        let (mut reader, mut write) = attached(&path).await;
+        write
+            .write_all(&encode(&Command::Focus(FocusUpdate {
+                room_id: Some("!a:matrix.org".into()),
+                visible: true,
+            })))
+            .await
+            .expect("focus");
+        write.flush().await.expect("flush");
+
+        // The silent client: attach, say nothing at all, leave.
+        {
+            let (_read, _write) = attached(&path).await;
+        }
+
+        // The disconnect is processed in a task of its own; there is no reply
+        // to wait for, so give it the time it needs to do the wrong thing.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        write
+            .write_all(&encode(&Command::Snapshot))
+            .await
+            .expect("snapshot");
+        write.flush().await.expect("flush");
+        let reply = read_event(&mut reader, Duration::from_secs(10))
+            .await
+            .expect("the snapshot arrives");
+        let Event::Snapshot(snapshot) = reply else {
+            panic!("expected a snapshot, got {reply:?}")
+        };
+        assert_eq!(
+            snapshot.active_room.as_deref(),
+            Some("!a:matrix.org"),
+            "a connection that never mentioned focus must not clear someone else's"
+        );
+
+        serving.abort();
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn a_focus_the_daemon_already_holds_does_not_wake_the_publisher() {
+        // Each publish pushes a status event, and a chatty client answers that
+        // event with its next focus report: waking the publisher on every
+        // report, even an identical one, turns the exchange into a loop
+        // rewriting status.json several times a second for as long as a TUI
+        // stays attached.
+        let path = socket_path("focus-idempotent");
+        let (events, _keep_alive) = broadcast::channel(16);
+        let shared = Arc::new(Shared::default());
+        let (changes, _changes) = session_changes();
+        let serving = tokio::spawn(serve(
+            session_slot(offline_client().await),
+            Arc::clone(&shared),
+            events,
+            path.clone(),
+            changes,
+        ));
+
+        let (mut reader, mut write) = attached(&path).await;
+        let focus = encode(&Command::Focus(FocusUpdate {
+            room_id: Some("!a:matrix.org".into()),
+            visible: true,
+        }));
+
+        write.write_all(&focus).await.expect("focus");
+        write.flush().await.expect("flush");
+        tokio::time::timeout(Duration::from_secs(10), shared.wait_dirty())
+            .await
+            .expect("the first focus is a change and must wake the publisher");
+
+        // The same focus again. Commands on one connection are handled in
+        // order, so the snapshot request is only answered once the
+        // re-announcement above has run: its reply proves the silence below
+        // is the daemon ignoring an identical focus, not the daemon being
+        // slow to process it.
+        write.write_all(&focus).await.expect("re-announce");
+        write.flush().await.expect("flush");
+        write
+            .write_all(&encode(&Command::Snapshot))
+            .await
+            .expect("snapshot");
+        write.flush().await.expect("flush");
+
+        let reply = read_event(&mut reader, Duration::from_secs(10))
+            .await
+            .expect("the snapshot arrives after the re-announcement was handled");
+        let Event::Snapshot(_) = reply else {
+            panic!("expected a snapshot, got {reply:?}")
+        };
+
+        let woken = tokio::time::timeout(Duration::from_millis(300), shared.wait_dirty()).await;
+        assert!(
+            woken.is_err(),
+            "re-announcing the same focus must not wake the publisher"
+        );
+
+        serving.abort();
+        let _ = tokio::fs::remove_file(&path).await;
     }
 }

@@ -26,6 +26,13 @@ crossterm = "=0.29.0"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.13.3"
 toml = "1.1.6"
+pulldown-cmark = "0.13"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+image = "0.25"
+base64 = "0.22"
+tokio = { version = "1.53", features = ["fs", "io-util", "sync", "time"] }
+dirs = "5.0"
+fuzzy-matcher = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 # localtime_r, so message clocks are local rather than UTC.

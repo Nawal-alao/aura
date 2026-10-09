@@ -13,6 +13,6 @@ pub use config::{
     status_path, store_path,
 };
 pub use state::{
-    Command, CountsByRoom, Event, FocusUpdate, Phase, RoomCounts, RoomKind, RoomSummary, Snapshot,
-    Status, TimelineMessage,
+    Command, CountsByRoom, Event, FocusUpdate, Phase, ReplyQuote, RoomCounts, RoomKind,
+    RoomSummary, Snapshot, Status, TimelineMessage,
 };

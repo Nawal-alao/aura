@@ -4,9 +4,13 @@
 //! state, so this binary can be closed and reopened without dropping encryption
 //! keys or missing notifications.
 
+mod autocomplete;
 mod client;
+mod images;
 mod keymap;
+mod markdown;
 mod preview;
+mod search;
 mod style;
 mod ui;
 
@@ -42,6 +46,8 @@ usage: aura-tui [--preview] [--no-follow]
                 daemon takes over the preview, but nothing is ever sent back.
   --no-follow   Keep the fixture for the whole session instead of letting a
                 running daemon replace it.
+  --login       Open on the login screen. What `aura` passes when no session is
+                saved, so a fresh machine never sees an empty room list first.
 
 keys:
   j / arrows    move       i / a / o   composer      ?  keymap
@@ -56,6 +62,13 @@ struct Options {
     /// Attach to a running daemon. On by default: a plain `aura-tui` is a client,
     /// and only `--no-follow` asks for a fixture that a daemon cannot replace.
     follow: bool,
+    /// Start on the login screen.
+    ///
+    /// Decided by the launcher rather than here: `aura` reads the session file
+    /// once, before the daemon exists, and this flag is its answer. Inferring
+    /// it from the daemon's status would race the very login it is meant to
+    /// lead to.
+    login: bool,
 }
 
 impl Default for Options {
@@ -67,13 +80,22 @@ impl Default for Options {
         Self {
             preview: false,
             follow: true,
+            login: false,
         }
     }
 }
 
 fn parse_args() -> anyhow::Result<Options> {
+    parse_from(std::env::args().skip(1))
+}
+
+/// Parses the arguments after the program name.
+///
+/// Separated from reading `argv` so a test can hand it a fixed list instead of
+/// pretending to be a different command line.
+fn parse_from(args: impl IntoIterator<Item = String>) -> anyhow::Result<Options> {
     let mut options = Options::default();
-    for arg in std::env::args().skip(1) {
+    for arg in args {
         match arg.as_str() {
             "--preview" => options.preview = true,
             // Implies preview, so `aura-tui --no-follow` on its own still shows
@@ -82,6 +104,7 @@ fn parse_args() -> anyhow::Result<Options> {
                 options.preview = true;
                 options.follow = false;
             }
+            "--login" => options.login = true,
             "-h" | "--help" => {
                 println!("{}", USAGE);
                 std::process::exit(0);
@@ -149,6 +172,11 @@ fn run(
         preview::load(&mut app);
     } else {
         app.set_connection(Connection::Connecting);
+    }
+    if options.login {
+        // Before the first draw: an empty room list with no explanation is the
+        // one screen a fresh machine must never see.
+        app.open_login_screen();
     }
 
     // The socket path is resolved here rather than in the client so the TUI can
@@ -221,9 +249,11 @@ fn run(
             }
         }
 
-        // Focus is reported every pass: it is cheap, and comparing against the
-        // last value means the daemon is not woken on every keystroke.
-        report_focus(&app, &client);
+        // Reported once per change, not once per pass: an unconditional report
+        // is answered by the daemon with a status event, and a status event
+        // starts the next pass -- a loop that rewrote status.json several times
+        // a second for as long as the TUI ran.
+        report_focus(&mut app, &client);
     }
 
     Ok(())
@@ -238,6 +268,10 @@ fn apply_incoming(app: &mut App, client: &Client, incoming: &std::sync::mpsc::Re
                 // synced. The daemon's phase -- carried on the snapshot that
                 // always follows -- drives the header, so "connected" never
                 // flashes for a session whose initial sync is still running.
+                //
+                // Focus, though, is per-connection state on the daemon side, so
+                // the next pass has to send it again.
+                app.last_reported_focus = None;
             }
             Incoming::Disconnected(reason) => {
                 // An empty reason means "the socket just came up", which is a
@@ -245,6 +279,7 @@ fn apply_incoming(app: &mut App, client: &Client, incoming: &std::sync::mpsc::Re
                 if reason.is_empty() {
                     continue;
                 }
+                app.last_reported_focus = None;
                 app.set_connection(Connection::Offline(reason));
             }
             Incoming::Event(event) => apply_event(app, client, event),
@@ -349,6 +384,14 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             // A status line, not a dialog: the daemon losing sync is something the
             // user may want to ignore for a while.
             app.status_line = Some(message.clone());
+            // With no account behind the TUI, though, the refusal is a dead end
+            // rather than a blip -- every session-bound command ends the same
+            // way, and the login screen is the only place that leads anywhere.
+            // An empty `user_id` is what says "sessionless"; a working session
+            // keeps its status line and its room list.
+            if app.mode == Mode::Normal && app.status.user_id.is_empty() {
+                app.open_login_screen();
+            }
             app.invalidate();
         }
         Event::KeyRequest { requester, room_id } => {
@@ -364,6 +407,44 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         Event::VerificationNeeded { user_id } => {
             app.status_line = Some(format!("cross-signing needed for {user_id}"));
             app.invalidate();
+        }
+        Event::VerificationStarted {
+            transaction_id,
+            other_user_id,
+            other_device_id,
+        } => {
+            app.status_line = Some(format!(
+                "verification started with {other_user_id} ({other_device_id})"
+            ));
+            app.verification_transaction_id = Some(transaction_id.clone());
+            app.invalidate();
+        }
+        Event::VerificationEmoji {
+            transaction_id,
+            emoji,
+        } => {
+            if app.verification_transaction_id.as_deref() == Some(transaction_id) {
+                let emoji_str = emoji.join(" ");
+                app.status_line = Some(format!("verify emojis: {emoji_str}"));
+                app.invalidate();
+            }
+        }
+        Event::VerificationDone { transaction_id } => {
+            if app.verification_transaction_id.as_deref() == Some(transaction_id) {
+                app.status_line = Some("verification completed".to_string());
+                app.verification_transaction_id = None;
+                app.invalidate();
+            }
+        }
+        Event::VerificationCancelled {
+            transaction_id,
+            reason,
+        } => {
+            if app.verification_transaction_id.as_deref() == Some(transaction_id) {
+                app.status_line = Some(format!("verification cancelled: {reason}"));
+                app.verification_transaction_id = None;
+                app.invalidate();
+            }
         }
         // A heartbeat carries no information, so there is nothing to redraw.
         Event::Heartbeat => {}
@@ -466,6 +547,22 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "re-authenticate");
             }
         }
+        Effect::Logout => {
+            if !client.logout() {
+                unreachable_daemon(app, "log out");
+                return;
+            }
+            // Optimistic: the daemon answers with the logged-out status within
+            // a moment, and the login screen is where a logout leads no matter
+            // what -- waiting for the broadcast to prove it would leave the
+            // user looking at an account that is already gone.
+            app.open_login_screen();
+        }
+        Effect::Login { user, password } => {
+            if !client.login(&user, &password) {
+                unreachable_daemon(app, "log in");
+            }
+        }
         Effect::FocusComposer => app.focus_composer = true,
     }
 }
@@ -485,13 +582,23 @@ fn unreachable_daemon(app: &mut App, action: &str) {
 /// separate notion of focus to infer. The daemon uses this to suppress toasts
 /// for the room the user is already reading, so a stale value would silence a
 /// notification the user is waiting for.
-fn report_focus(app: &App, client: &Client) {
+fn report_focus(app: &mut App, client: &Client) {
     if app.should_quit || app.read_only {
         // See `App::read_only`: a focus report tells the daemon to stop
         // notifying about this room, which a preview window must not do.
         return;
     }
-    client.report_focus(app.focused_room.as_deref(), true);
+    if app.last_reported_focus.as_ref() == Some(&app.focused_room) {
+        // Already known daemon-side; re-announcing it would only wake the
+        // publisher (see `App::last_reported_focus`).
+        return;
+    }
+    // A failed send leaves the remembered value untouched, so the next pass
+    // tries again -- which is what makes a reconnect re-report the focus the
+    // daemon lost when the socket dropped.
+    if client.report_focus(app.focused_room.as_deref(), true) {
+        app.last_reported_focus = Some(app.focused_room.clone());
+    }
 }
 
 /// Maps a crossterm key to an [`Action`] and applies it.
@@ -506,6 +613,64 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     let translated = translate(&key);
     let Some(translated) = translated else { return };
+
+    if app.mode == Mode::Login {
+        match &translated {
+            crate::keymap::Key::Named(n) if n == "tab" => {
+                app.login_focus = match app.login_focus {
+                    ui::LoginFocus::User => ui::LoginFocus::Pass,
+                    ui::LoginFocus::Pass => ui::LoginFocus::User,
+                };
+                app.dirty = true;
+                return;
+            }
+            crate::keymap::Key::Named(n) if n == "backtab" => {
+                app.login_focus = match app.login_focus {
+                    ui::LoginFocus::User => ui::LoginFocus::Pass,
+                    ui::LoginFocus::Pass => ui::LoginFocus::User,
+                };
+                app.dirty = true;
+                return;
+            }
+            crate::keymap::Key::Named(n) if n == "enter" => {
+                let user = app.login_user.trim().to_string();
+                let pass = app.login_pass.clone();
+                if !user.is_empty() && !pass.is_empty() {
+                    app.pending = Some(ui::Effect::Login {
+                        user,
+                        password: pass,
+                    });
+                    // The form has done its job. Leaving the popup up after
+                    // Enter would look like the keystroke was ignored, and the
+                    // password has no business sitting in memory once it has
+                    // been handed to the daemon. An empty field keeps the popup
+                    // open instead: there was nothing to submit. The cursor goes
+                    // with it -- it is a byte index into text that no longer
+                    // exists, and the next insert would slice mid-string.
+                    app.login_pass.clear();
+                    app.login_pass_cursor = 0;
+                    app.mode = Mode::Normal;
+                }
+                app.dirty = true;
+                return;
+            }
+            crate::keymap::Key::Named(n) if n == "esc" => {
+                // The password typed so far is discarded, not kept for the
+                // next attempt: Esc means "I am not doing this right now".
+                // The cursor follows the text it was counting into.
+                app.login_pass.clear();
+                app.login_pass_cursor = 0;
+                app.mode = Mode::Normal;
+                app.dirty = true;
+                return;
+            }
+            _ => {}
+        }
+        if handle_text_entry(app, &translated) {
+            return;
+        }
+        return;
+    }
 
     // Text entry is checked before the keymap, so typing a literal character
     // inserts text instead of triggering the binding for that character. Only
@@ -529,6 +694,8 @@ enum TextSlot {
     Search,
     Command,
     Composer,
+    LoginUser,
+    LoginPass,
 }
 
 fn active_text_slot(app: &App) -> Option<TextSlot> {
@@ -537,6 +704,12 @@ fn active_text_slot(app: &App) -> Option<TextSlot> {
     }
     if app.mode == Mode::Command && app.command_line.is_some() {
         return Some(TextSlot::Command);
+    }
+    if app.mode == Mode::Login {
+        return match app.login_focus {
+            ui::LoginFocus::User => Some(TextSlot::LoginUser),
+            ui::LoginFocus::Pass => Some(TextSlot::LoginPass),
+        };
     }
     if app.mode == Mode::Insert && app.pane == ui::Pane::Composer {
         return Some(TextSlot::Composer);
@@ -562,9 +735,11 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
             &mut app.command_cursor,
         ),
         TextSlot::Composer => (&mut app.composer, &mut app.composer_cursor),
+        TextSlot::LoginUser => (&mut app.login_user, &mut app.login_user_cursor),
+        TextSlot::LoginPass => (&mut app.login_pass, &mut app.login_pass_cursor),
     };
 
-    match key {
+    let eaten = match key {
         Key::Char(c) => {
             text.insert(*cursor, *c);
             *cursor += c.len_utf8();
@@ -585,7 +760,17 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
             true
         }
         _ => false,
+    };
+
+    // The `:` prompt has a listener: every edit re-filters the suggestions
+    // under it, so the list tracks what is typed instead of lagging a keystroke
+    // behind. Keys that were not edits (the arrows, Tab) fall through to the
+    // keymap untouched.
+    if eaten && matches!(slot, TextSlot::Command) {
+        let line = app.command_line.clone().unwrap_or_default();
+        app.autocomplete.update_input(&line, app.command_cursor);
     }
+    eaten
 }
 
 /// Crossterm event to the keymap's spelling.
@@ -697,6 +882,8 @@ mod tests {
             last_activity: 0,
             notification_count: 0,
             preview: String::new(),
+            is_space: false,
+            depth: 0,
         }
     }
 
@@ -926,6 +1113,8 @@ mod tests {
                     last_activity: 0,
                     notification_count: 0,
                     preview: "vrai".to_string(),
+                    is_space: false,
+                    depth: 0,
                 }],
                 ..aura_core::Status::default()
             })),
@@ -1041,6 +1230,8 @@ mod tests {
                 timestamp: 1,
                 decrypted: true,
                 is_own: false,
+                thread_root: None,
+                reply: None,
                 reactions: Vec::new(),
             },
             "!a:matrix.org",
@@ -1121,5 +1312,262 @@ mod tests {
         assert_eq!(display_width("漢字"), 4);
         assert_eq!(display_width("a漢b"), 4);
         assert_eq!(display_width(""), 0);
+    }
+
+    /// A login form filled in and submitted.
+    fn login_form() -> App {
+        let mut app = App::new(aura_theme::Theme::default(), aura_core::Status::default());
+        app.mode = crate::keymap::Mode::Login;
+        app.login_user = "@me:matrix.org".to_string();
+        app.login_pass = "pw".to_string();
+        app
+    }
+
+    #[test]
+    fn enter_on_the_login_screen_submits_and_closes_it() {
+        // Regression: Enter queued the login but left the popup open, so the
+        // keystroke looked ignored -- and the password stayed in memory for
+        // as long as the window was open.
+        let mut app = login_form();
+
+        handle_key(&mut app, press(KeyCode::Enter));
+
+        assert_eq!(
+            app.mode,
+            crate::keymap::Mode::Normal,
+            "the popup must close"
+        );
+        assert_eq!(
+            app.pending,
+            Some(ui::Effect::Login {
+                user: "@me:matrix.org".to_string(),
+                password: "pw".to_string(),
+            }),
+            "and the credentials must actually be queued"
+        );
+        assert!(
+            app.login_pass.is_empty(),
+            "the password has no business lingering once it has been sent"
+        );
+    }
+
+    #[test]
+    fn enter_with_an_empty_login_field_keeps_the_form_open() {
+        // Nothing was submitted, so closing the popup would look like the
+        // credentials had been rejected.
+        let mut app = login_form();
+        app.login_pass.clear();
+
+        handle_key(&mut app, press(KeyCode::Enter));
+
+        assert_eq!(
+            app.mode,
+            crate::keymap::Mode::Login,
+            "nothing to submit yet"
+        );
+        assert_eq!(app.pending, None, "and nothing was queued");
+    }
+
+    #[test]
+    fn esc_on_the_login_screen_cancels_and_forgets_the_password() {
+        let mut app = login_form();
+
+        handle_key(&mut app, press(KeyCode::Esc));
+
+        assert_eq!(app.mode, crate::keymap::Mode::Normal);
+        assert_eq!(app.pending, None, "cancelling must not send anything");
+        assert!(
+            app.login_pass.is_empty(),
+            "Esc means \"not right now\", so what was typed is discarded"
+        );
+        // The user id is worth keeping: retyping it is pure friction.
+        assert_eq!(app.login_user, "@me:matrix.org");
+    }
+
+    #[test]
+    fn retyping_a_password_after_a_submission_does_not_take_the_tui_down() {
+        // Regression: Enter emptied the password but left its cursor where
+        // the old text ended. When the refusal reopened the screen, the next
+        // character hit `String::insert` mid-string (`is_char_boundary`) and
+        // panicked the whole interface away.
+        let mut app = login_form();
+        app.login_pass_cursor = app.login_pass.len();
+
+        handle_key(&mut app, press(KeyCode::Enter));
+        assert_eq!(
+            app.login_pass_cursor, 0,
+            "the cursor follows the text it counted into"
+        );
+
+        // The daemon refuses and the screen reopens (see the SyncError rule).
+        app.open_login_screen();
+        app.login_focus = ui::LoginFocus::Pass;
+        handle_key(&mut app, press(KeyCode::Char('x')));
+
+        assert_eq!(app.login_pass, "x", "typing starts from the cleared field");
+    }
+
+    #[test]
+    fn retyping_a_password_after_cancelling_does_not_take_the_tui_down() {
+        // Same trap through Esc, which discards the password the same way
+        // Enter consumes it.
+        let mut app = login_form();
+        app.login_pass_cursor = app.login_pass.len();
+
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert_eq!(app.login_pass_cursor, 0);
+
+        app.open_login_screen();
+        app.login_focus = ui::LoginFocus::Pass;
+        handle_key(&mut app, press(KeyCode::Char('y')));
+
+        assert_eq!(app.login_pass, "y");
+    }
+
+    #[test]
+    fn the_login_flag_parses() {
+        // `aura` decides to start on the login screen; the TUI only carries
+        // the word, so a dropped flag would show a fresh machine the empty
+        // room list this whole flow exists to avoid.
+        let options = super::parse_from(["--login".to_string()]).expect("--login is a flag");
+        assert!(options.login);
+        assert!(!options.preview, "the flag implies nothing else");
+        assert!(options.follow, "and the daemon is still followed");
+
+        let plain = super::parse_from(Vec::new()).expect("no arguments is fine");
+        assert!(!plain.login, "a plain aura-tui never forces the screen");
+    }
+
+    #[test]
+    fn logout_lands_on_the_login_screen() {
+        // A logout has nowhere to lead but back in: the room list that
+        // remains belongs to an account that no longer exists.
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        let (client, sent) = super::Client::recording();
+
+        super::apply_effect(&mut app, ui::Effect::Logout, &client);
+
+        assert_eq!(
+            app.mode,
+            crate::keymap::Mode::Login,
+            "the login screen follows a logout"
+        );
+        assert!(
+            matches!(
+                sent.try_recv().expect("the logout was sent"),
+                aura_core::Command::Logout
+            ),
+            "and the daemon was actually told"
+        );
+    }
+
+    #[test]
+    fn a_logout_that_could_not_be_sent_stays_where_it_is() {
+        // Switching screens on a send that never happened would leave the
+        // user logging into an account that was never logged out.
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        let (client, _sent) = super::Client::detached();
+
+        super::apply_effect(&mut app, ui::Effect::Logout, &client);
+
+        assert_eq!(app.mode, crate::keymap::Mode::Normal);
+        assert!(
+            app.status_line
+                .as_deref()
+                .is_some_and(|line| line.contains("daemon unreachable")),
+            "and the failure is explained"
+        );
+    }
+
+    #[test]
+    fn a_refusal_with_no_account_behind_it_reopens_the_login_screen() {
+        // Enter closes the form optimistically, so a refusal arrives to a
+        // Normal-mode window; with no account anywhere in the TUI the only
+        // useful reaction is the screen the user can retry from.
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        let (client, _sent) = super::Client::detached();
+
+        apply_event(
+            &mut app,
+            &client,
+            Event::SyncError {
+                message: "login failed: M_FORBIDDEN".to_string(),
+            },
+        );
+
+        assert_eq!(app.mode, crate::keymap::Mode::Login);
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("login failed: M_FORBIDDEN"),
+            "the reason stays visible under the popup"
+        );
+    }
+
+    #[test]
+    fn the_focus_is_reported_once_per_change() {
+        // The daemon answers a focus report with a status event, and a status
+        // event starts the next pass: reporting unconditionally kept both
+        // processes in a loop that rewrote status.json several times a second
+        // for as long as the TUI ran.
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        let (client, sent) = crate::Client::recording();
+
+        app.set_focused_room(Some("!a:matrix.org".into()));
+        super::report_focus(&mut app, &client);
+        super::report_focus(&mut app, &client);
+        super::report_focus(&mut app, &client);
+
+        let first = sent
+            .try_recv()
+            .expect("the first report reaches the daemon");
+        assert!(matches!(first, aura_core::Command::Focus(_)));
+        assert!(
+            sent.try_recv().is_err(),
+            "re-announcing the same room must not reach the daemon"
+        );
+
+        app.set_focused_room(Some("!b:matrix.org".into()));
+        super::report_focus(&mut app, &client);
+        let second = sent.try_recv().expect("a room change is reported");
+        match second {
+            aura_core::Command::Focus(update) => {
+                assert_eq!(update.room_id.as_deref(), Some("!b:matrix.org"));
+            }
+            other => panic!("expected a focus report, got {other:?}"),
+        }
+
+        // A failed send is not remembered: after a reconnect the daemon has
+        // forgotten the focus too, and the next pass has to try again.
+        let offline = crate::Client::detached().0;
+        let mut fresh = App::new(aura_theme::Theme::default(), Default::default());
+        fresh.set_focused_room(Some("!a:matrix.org".into()));
+        super::report_focus(&mut fresh, &offline);
+        assert_eq!(
+            fresh.last_reported_focus, None,
+            "a send that never left must be retried"
+        );
+    }
+
+    #[test]
+    fn a_refusal_in_a_working_session_is_only_a_status_line() {
+        // Yanking the login screen over a live session because one command
+        // failed would be a worse surprise than the message itself.
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.set_status(super::Status {
+            user_id: "@me:matrix.org".to_string(),
+            ..super::Status::default()
+        });
+        let (client, _sent) = super::Client::detached();
+
+        apply_event(
+            &mut app,
+            &client,
+            Event::SyncError {
+                message: "login failed: M_FORBIDDEN".to_string(),
+            },
+        );
+
+        assert_eq!(app.mode, crate::keymap::Mode::Normal);
+        assert!(app.status_line.is_some(), "the message still shows");
     }
 }

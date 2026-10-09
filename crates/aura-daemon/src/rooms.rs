@@ -16,12 +16,18 @@
 //! [`RoomFacts`]. Everything below it is pure and unit-tested, because a
 //! [`matrix_sdk::Room`] cannot be constructed without a homeserver.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
+use matrix_sdk::Client;
 use matrix_sdk::Room;
+use matrix_sdk::deserialized_responses::SyncOrStrippedState;
 use matrix_sdk::latest_events::LatestEventValue;
 use matrix_sdk::notification_settings::RoomNotificationMode;
+use matrix_sdk::room::ParentSpace;
+use matrix_sdk::ruma::events::SyncStateEvent;
+use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
+use tokio_stream::StreamExt;
 
 use crate::messages;
 
@@ -53,6 +59,14 @@ pub struct RoomFacts {
     /// Unix seconds of the newest event we have seen.
     pub last_activity: u64,
     pub preview: Option<String>,
+    /// The room is an `m.space` container: a heading in the sidebar, not a
+    /// place people talk.
+    pub is_space: bool,
+    /// Parent spaces, best candidate first: the room's own verified
+    /// [`m.space.parent`](https://spec.matrix.org/v1.8/client-server-api/#mspaceparent)
+    /// edges first (see [`verified_parents`]), then a fallback filled from the
+    /// spaces' `m.space.child` lists (see [`apply_child_edges`]).
+    pub parents: Vec<String>,
 }
 
 impl RoomFacts {
@@ -88,7 +102,7 @@ impl RoomFacts {
         }
     }
 
-    fn to_summary(&self) -> RoomSummary {
+    fn to_summary(&self, depth: u8) -> RoomSummary {
         RoomSummary {
             room_id: self.room_id.clone(),
             name: self.display_name(),
@@ -105,40 +119,112 @@ impl RoomFacts {
                 .as_deref()
                 .map(|body| truncate(body, PREVIEW_CHARS))
                 .unwrap_or_default(),
+            is_space: self.is_space,
+            depth,
         }
     }
 }
 
-/// Sorts, filters and caps rooms into the published list.
+/// Sorts, filters, caps and nests rooms into the published list.
 ///
 /// Left rooms are dropped entirely: a room the user has left should not reappear
 /// in the room list, and the SDK keeps it around for a while.
+///
+/// The cap runs before the tree is built on purpose: which rooms make the list
+/// is a relevance question (mentions, unread, recency) and must not change just
+/// because a space happened to group them. Nesting then only arranges the
+/// survivors, and a room whose parent was culled is promoted to top level
+/// rather than left dangling under a heading that is not there.
 pub fn summarise(facts: Vec<RoomFacts>) -> Vec<RoomSummary> {
-    let mut summaries: Vec<RoomSummary> = facts
-        .iter()
-        .filter(|facts| !facts.left)
-        .map(RoomFacts::to_summary)
-        .collect();
+    let mut kept: Vec<RoomFacts> = facts.into_iter().filter(|facts| !facts.left).collect();
 
-    summaries.sort_by(|a, b| {
+    kept.sort_by(|a, b| {
         // Mute first, before mentions. A user who muted a room has already said
         // "don't interrupt me for this", and a loud muted room sitting above an
         // active DM makes the whole list untrustworthy. The room stays visible
         // and keeps its unread badge; it just stops competing for attention.
-        demoted(&a.kind).cmp(&demoted(&b.kind)).then_with(|| {
-            b.counts
-                .mentions
-                .cmp(&a.counts.mentions)
+        demoted(&a.kind()).cmp(&demoted(&b.kind())).then_with(|| {
+            b.mentions
+                .cmp(&a.mentions)
                 // A room with anything unread stays above the quiet ones even
                 // if it has been quiet for a week.
-                .then_with(|| b.counts.unread.min(1).cmp(&a.counts.unread.min(1)))
+                .then_with(|| b.unread().min(1).cmp(&a.unread().min(1)))
                 .then_with(|| b.last_activity.cmp(&a.last_activity))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.display_name().cmp(&b.display_name()))
         })
     });
 
-    summaries.truncate(MAX_ROOMS);
-    summaries
+    kept.truncate(MAX_ROOMS);
+    nest(&kept)
+}
+
+/// The first verified parent of `facts` that survived the cap, if any.
+///
+/// A parent that was culled, never joined, or never verified leaves the room
+/// parentless as far as the sidebar is concerned.
+fn parent_of<'a>(facts: &'a RoomFacts, ids: &HashSet<&'a str>) -> Option<&'a str> {
+    facts
+        .parents
+        .iter()
+        .map(String::as_str)
+        .find(|parent| ids.contains(parent))
+}
+
+/// Reorders the capped list into sidebar tree order and stamps each depth.
+///
+/// Each room sits directly under its first parent that survived the cap,
+/// depth-first, so a space's children can never drift away from it in the
+/// flat list. Parentless rooms -- and rooms whose parent was culled or never
+/// joined -- keep the relevance order they already had.
+fn nest(kept: &[RoomFacts]) -> Vec<RoomSummary> {
+    let ids: HashSet<&str> = kept.iter().map(|facts| facts.room_id.as_str()).collect();
+
+    // `kept` is already in relevance order, so the children of a space walk
+    // in the same order the flat list would have shown them.
+    let mut children: HashMap<&str, Vec<&RoomFacts>> = HashMap::new();
+    for facts in kept {
+        if let Some(parent) = parent_of(facts, &ids) {
+            children.entry(parent).or_default().push(facts);
+        }
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut ordered: Vec<(&RoomFacts, u8)> = Vec::with_capacity(kept.len());
+    for facts in kept {
+        if parent_of(facts, &ids).is_none() {
+            walk(facts, 0, &children, &mut seen, &mut ordered);
+        }
+    }
+    // Anything left has no root: only possible in a cycle (A claims B claims
+    // A). Emitting it flat terminates instead of hanging the status publish,
+    // and `seen` guarantees each room is emitted exactly once.
+    for facts in kept {
+        walk(facts, 0, &children, &mut seen, &mut ordered);
+    }
+
+    ordered
+        .into_iter()
+        .map(|(facts, depth)| facts.to_summary(depth))
+        .collect()
+}
+
+/// Depth-first emit of one room and everything nested under it.
+fn walk<'a>(
+    facts: &'a RoomFacts,
+    depth: u8,
+    children: &HashMap<&'a str, Vec<&'a RoomFacts>>,
+    seen: &mut HashSet<&'a str>,
+    ordered: &mut Vec<(&'a RoomFacts, u8)>,
+) {
+    if !seen.insert(facts.room_id.as_str()) {
+        return;
+    }
+    ordered.push((facts, depth));
+    if let Some(kids) = children.get(facts.room_id.as_str()) {
+        for kid in kids {
+            walk(kid, depth.saturating_add(1), children, seen, ordered);
+        }
+    }
 }
 
 /// Whether a kind sorts after everything else.
@@ -146,7 +232,6 @@ fn demoted(kind: &RoomKind) -> bool {
     matches!(kind, RoomKind::LowPriority)
 }
 
-/// Builds the published status from collected facts.
 /// Builds the next status from freshly read room facts and the sync loop's
 /// notion of whether it is still connected.
 ///
@@ -172,6 +257,28 @@ pub fn build_status(facts: Vec<RoomFacts>, previous: &Status, now: u64, connecte
         phase: previous.phase,
         ..Status::default()
     };
+
+    // A restored session only receives timelines for rooms the server has
+    // something new to say about, so `latest_event` is empty for every quiet
+    // room and its preview would go blank until somebody speaks. The last
+    // published status already carries that knowledge: carry it forward for
+    // rooms that are still in the list, while a fresh fact always wins.
+    for room in &mut status.rooms {
+        let Some(was) = previous
+            .rooms
+            .iter()
+            .find(|old| old.room_id == room.room_id)
+        else {
+            continue;
+        };
+        if room.preview.is_empty() && !was.preview.is_empty() {
+            room.preview.clone_from(&was.preview);
+        }
+        if room.last_activity == 0 {
+            room.last_activity = was.last_activity;
+        }
+    }
+
     status.recompute_totals();
     status
 }
@@ -261,6 +368,127 @@ pub async fn collect_facts(room: &Room, activity: &Activity) -> RoomFacts {
         // the first sync completes.
         last_activity: last_activity.max(remembered_activity),
         preview,
+        is_space: room.is_space(),
+        parents: verified_parents(room).await,
+    }
+}
+
+/// The spaces this room should sit under, best candidate first.
+///
+/// The SDK implements the spec's verification for us: a parent counts only
+/// when it names this room as a child (`m.space.child`), or when the author of
+/// the `m.space.parent` event had the power to write that child edge. A parent
+/// that fails both checks is dropped -- a stray `m.space.parent` must not be
+/// able to park someone else's room inside a space they control the look of.
+///
+/// Verified relationships rank above power-backed ones, and each tier sorts by
+/// room id: the SDK returns parents "in no particular order", and a sidebar
+/// that reshuffles between publishes would throw the user's selection around.
+/// (The spec's canonical-parent tie-break is not exposed by the SDK;
+/// alphabetical is at least stable.)
+async fn verified_parents(room: &Room) -> Vec<String> {
+    let stream = match room.parent_spaces().await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                room_id = %room.room_id(),
+                "could not read m.space.parent"
+            );
+            return Vec::new();
+        }
+    };
+    tokio::pin!(stream);
+
+    let mut verified = Vec::new();
+    let mut power_backed = Vec::new();
+    while let Some(result) = stream.next().await {
+        match result {
+            Ok(ParentSpace::Reciprocal(parent)) => {
+                verified.push(parent.room_id().to_string());
+            }
+            Ok(ParentSpace::WithPowerlevel(parent)) => {
+                power_backed.push(parent.room_id().to_string());
+            }
+            // Illegitimate: the parent does not list this room and the edge's
+            // author could not have made it. Unverifiable: we are not in the
+            // parent, so there is nothing to check against -- and a room we
+            // are not in cannot appear in our sidebar anyway.
+            Ok(ParentSpace::Illegitimate(_)) | Ok(ParentSpace::Unverifiable(_)) => {}
+            Err(error) => {
+                tracing::warn!(%error, room_id = %room.room_id(), "could not verify a parent space");
+            }
+        }
+    }
+
+    verified.sort();
+    power_backed.sort();
+    verified.extend(power_backed);
+    verified
+}
+
+/// Every `m.space.child` edge in the account's rooms: child id -> space id.
+///
+/// [`verified_parents`] reads `m.space.parent`, the edge the *child* declares.
+/// Plenty of accounts never write that event -- the space's own `m.space.child`
+/// list is the only direction that exists (it is what `/hierarchy` serves), and
+/// a sidebar built only from `m.space.parent` shows such an account a flat list
+/// no matter how deeply its spaces nest.
+///
+/// When several spaces claim the same child the smallest space id wins: the
+/// choice must not depend on iteration order, or the sidebar would reshuffle
+/// between publishes.
+pub async fn space_child_edges(client: &Client) -> HashMap<String, String> {
+    let mut edges: HashMap<String, String> = HashMap::new();
+    for room in client.rooms() {
+        let space = room.room_id().to_string();
+        let events = match room
+            .get_state_events_static::<SpaceChildEventContent>()
+            .await
+        {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(%error, room_id = %room.room_id(), "could not read m.space.child");
+                continue;
+            }
+        };
+        for event in events {
+            // A redacted edge is a withdrawn claim and must not nest anything;
+            // a failed deserialization is somebody else's malformed state.
+            let child = match event.deserialize() {
+                Ok(SyncOrStrippedState::Sync(SyncStateEvent::Original(e))) => e.state_key,
+                Ok(SyncOrStrippedState::Stripped(e)) => e.state_key,
+                Ok(SyncOrStrippedState::Sync(SyncStateEvent::Redacted(_))) => continue,
+                Err(_) => continue,
+            };
+            edges
+                .entry(child.to_string())
+                .and_modify(|current| {
+                    if space.as_str() < current.as_str() {
+                        *current = space.clone();
+                    }
+                })
+                .or_insert_with(|| space.clone());
+        }
+    }
+    edges
+}
+
+/// Appends the `m.space.child` fallback after each room's declared parents.
+///
+/// Order matters: [`verified_parents`] edges stay in front, so a reciprocal
+/// relationship the room itself confirms always wins over a space's unilateral
+/// listing. The fallback only helps when the declared parents are useless to
+/// the sidebar (none declared, or none survived the cap), and [`parent_of`]
+/// still drops edges pointing outside the published list.
+pub fn apply_child_edges(facts: &mut [RoomFacts], edges: &HashMap<String, String>) {
+    for facts in facts.iter_mut() {
+        let Some(parent) = edges.get(&facts.room_id) else {
+            continue;
+        };
+        if !facts.parents.iter().any(|declared| declared == parent) {
+            facts.parents.push(parent.clone());
+        }
     }
 }
 
@@ -306,8 +534,12 @@ impl Activity {
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, MAX_ROOMS, PREVIEW_CHARS, RoomFacts, build_status, summarise, truncate};
-    use aura_core::{RoomKind, Status};
+    use super::{
+        Activity, MAX_ROOMS, PREVIEW_CHARS, RoomFacts, apply_child_edges, build_status, nest,
+        summarise, truncate,
+    };
+    use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
+    use std::collections::HashMap;
 
     fn facts(room_id: &str, activity: u64) -> RoomFacts {
         RoomFacts {
@@ -322,7 +554,256 @@ mod tests {
             mentions: 0,
             last_activity: activity,
             preview: None,
+            is_space: false,
+            parents: Vec::new(),
         }
+    }
+
+    fn in_space(room_id: &str, parents: &[&str]) -> RoomFacts {
+        let mut room = facts(room_id, 0);
+        room.parents = parents.iter().map(|parent| parent.to_string()).collect();
+        room
+    }
+
+    fn as_space(room_id: &str) -> RoomFacts {
+        let mut room = facts(room_id, 0);
+        room.is_space = true;
+        room
+    }
+
+    /// What `nest` decided, as `(name, depth)` pairs: `facts()` names every
+    /// room "Ana", so the ids carry the identity.
+    fn tree(kept: &[RoomFacts]) -> Vec<(String, u8)> {
+        nest(kept)
+            .into_iter()
+            .map(|room| (room.room_id, room.depth))
+            .collect()
+    }
+
+    #[test]
+    fn a_space_carries_its_children_and_grandchildren() {
+        let kept = vec![
+            as_space("!space:matrix.org"),
+            in_space("!kid:matrix.org", &["!space:matrix.org"]),
+            in_space("!grandkid:matrix.org", &["!kid:matrix.org"]),
+            // Top level throughout: nothing claims it.
+            facts("!loose:matrix.org", 0),
+        ];
+
+        assert_eq!(
+            tree(&kept),
+            [
+                ("!space:matrix.org".to_string(), 0),
+                ("!kid:matrix.org".to_string(), 1),
+                ("!grandkid:matrix.org".to_string(), 2),
+                ("!loose:matrix.org".to_string(), 0),
+            ],
+            "each room sits directly under its parent, roots in flat order"
+        );
+    }
+
+    #[test]
+    fn a_space_row_is_marked_as_one_on_the_wire() {
+        let ordered = nest(&[as_space("!space:matrix.org")]);
+        assert!(ordered[0].is_space, "the sidebar draws a folder from this");
+        assert_eq!(ordered[0].depth, 0);
+    }
+
+    #[test]
+    fn children_keep_the_flat_lists_order_under_their_space() {
+        // Nesting is a re-arrangement, not a re-sort: whatever order the
+        // relevance rules produced is the order the children appear in under
+        // their space.
+        let kept = vec![
+            as_space("!space:matrix.org"),
+            in_space("!first:matrix.org", &["!space:matrix.org"]),
+            in_space("!second:matrix.org", &["!space:matrix.org"]),
+        ];
+
+        let nested = tree(&kept);
+        let ids: Vec<&str> = nested.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "!space:matrix.org",
+                "!first:matrix.org",
+                "!second:matrix.org"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_room_whose_parent_missed_the_cap_stays_visible_at_top_level() {
+        // The cap runs first: `!culled` is not in `kept`, so its child must
+        // not dangle under a heading that never made the list.
+        let kept = vec![in_space("!child:matrix.org", &["!culled:matrix.org"])];
+
+        assert_eq!(
+            tree(&kept),
+            [("!child:matrix.org".to_string(), 0)],
+            "promoted, not dropped and not stuck at a phantom depth"
+        );
+    }
+
+    #[test]
+    fn a_parent_cycle_emits_every_room_exactly_once() {
+        // A claims B as its parent and B claims A: nothing is a root, and a
+        // naive walk would spin forever inside the status publish.
+        let kept = vec![
+            in_space("!a:matrix.org", &["!b:matrix.org"]),
+            in_space("!b:matrix.org", &["!a:matrix.org"]),
+        ];
+
+        let ordered = tree(&kept);
+        assert_eq!(ordered.len(), 2, "both rooms survive, neither twice");
+        assert_eq!(ordered[0], ("!a:matrix.org".to_string(), 0));
+        assert_eq!(ordered[1], ("!b:matrix.org".to_string(), 1));
+    }
+
+    #[test]
+    fn parentless_rooms_keep_the_relevance_order() {
+        let kept = vec![
+            facts("!busy:matrix.org", 900),
+            facts("!quiet:matrix.org", 100),
+            facts("!medium:matrix.org", 500),
+        ];
+
+        let nested = tree(&kept);
+        let ids: Vec<&str> = nested.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "!busy:matrix.org",
+                "!quiet:matrix.org",
+                "!medium:matrix.org"
+            ],
+            "an account without spaces must render exactly as it did before"
+        );
+    }
+
+    #[test]
+    fn the_cap_decides_membership_and_nesting_only_arranges_the_survivors() {
+        // Push the space below the cap with activity alone; its child, which
+        // is active, must stay and fall back to top level.
+        let mut space = as_space("!space:matrix.org");
+        space.last_activity = 0;
+        let mut child = in_space("!child:matrix.org", &["!space:matrix.org"]);
+        child.last_activity = 999;
+
+        let mut fillers = Vec::new();
+        // One short of the cap: the cap then takes every filler plus the
+        // active child, and drops only the space at the bottom.
+        for index in 0..MAX_ROOMS - 1 {
+            fillers.push(facts(&format!("!filler{index}:matrix.org"), 10_000));
+        }
+        fillers.push(child);
+        fillers.push(space);
+
+        let rooms = summarise(fillers);
+        assert_eq!(rooms.len(), MAX_ROOMS);
+        assert!(
+            rooms.iter().all(|room| room.room_id != "!space:matrix.org"),
+            "the space was culled by the cap"
+        );
+        let child = rooms
+            .iter()
+            .find(|room| room.room_id == "!child:matrix.org")
+            .expect("the active child survived");
+        assert_eq!(child.depth, 0, "and was promoted rather than orphaned");
+    }
+
+    #[test]
+    fn a_spaces_own_child_list_nests_a_room_that_declares_nothing() {
+        // The reverse edge: this account's spaces maintain m.space.child and
+        // never write m.space.parent, which is exactly what the real store
+        // held -- a flat list until the fallback existed.
+        let mut all = vec![
+            as_space("!space:matrix.org"),
+            facts("!kid:matrix.org", 500),
+            facts("!other:matrix.org", 400),
+        ];
+        let mut edges = HashMap::new();
+        edges.insert(
+            "!kid:matrix.org".to_string(),
+            "!space:matrix.org".to_string(),
+        );
+        apply_child_edges(&mut all, &edges);
+
+        assert_eq!(all[1].parents, ["!space:matrix.org"]);
+        let rooms = summarise(all);
+        let space = rooms
+            .iter()
+            .position(|room| room.room_id == "!space:matrix.org")
+            .expect("the space is in the list");
+        assert_eq!(
+            rooms[space + 1].room_id,
+            "!kid:matrix.org",
+            "the child walks directly under its space"
+        );
+        assert_eq!(rooms[space + 1].depth, 1, "and one level down");
+        assert_eq!(rooms[0].room_id, "!other:matrix.org");
+    }
+
+    #[test]
+    fn a_declared_parent_ranks_in_front_of_a_space_that_also_claims_the_child() {
+        // Both directions exist: the room's own verified parent wins, the
+        // space's listing stays as the second choice.
+        let mut all = vec![
+            as_space("!space:matrix.org"),
+            facts("!other:matrix.org", 600),
+            in_space("!kid:matrix.org", &["!declared:matrix.org"]),
+            facts("!declared:matrix.org", 800),
+        ];
+        let mut edges = HashMap::new();
+        edges.insert(
+            "!kid:matrix.org".to_string(),
+            "!space:matrix.org".to_string(),
+        );
+        apply_child_edges(&mut all, &edges);
+
+        let kid = all
+            .iter()
+            .find(|facts| facts.room_id == "!kid:matrix.org")
+            .unwrap();
+        assert_eq!(
+            kid.parents,
+            ["!declared:matrix.org", "!space:matrix.org"],
+            "the reciprocal edge keeps the front of the queue"
+        );
+
+        let rooms = summarise(all);
+        let kid = rooms
+            .iter()
+            .find(|room| room.room_id == "!kid:matrix.org")
+            .unwrap();
+        let declared = rooms
+            .iter()
+            .position(|room| room.room_id == "!declared:matrix.org")
+            .unwrap();
+        assert_eq!(kid.depth, 1, "nested under the declared parent");
+        assert_eq!(
+            rooms[declared + 1].room_id,
+            "!kid:matrix.org",
+            "and directly below it"
+        );
+    }
+
+    #[test]
+    fn an_edge_to_a_room_the_account_never_sees_still_nests_nothing() {
+        // The fallback must not resurrect a parent the cap or the membership
+        // list already rejected: `parent_of` filters, and this pins the
+        // fallback down as a plain candidate, not a bypass.
+        let mut all = vec![facts("!kid:matrix.org", 500)];
+        let mut edges = HashMap::new();
+        edges.insert(
+            "!kid:matrix.org".to_string(),
+            "!absent:matrix.org".to_string(),
+        );
+        apply_child_edges(&mut all, &edges);
+
+        let rooms = summarise(all);
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].depth, 0, "no visible parent, no nesting");
     }
 
     #[test]
@@ -507,6 +988,57 @@ mod tests {
         assert_eq!(status.badge_count(), 4);
         assert_eq!(status.last_sync, 1_700_000_000);
         assert_eq!(status.warnings, previous.warnings);
+    }
+
+    #[test]
+    fn a_quiet_room_keeps_the_preview_it_was_last_seen_with() {
+        // A restored session only receives timelines for rooms the server has
+        // something new to say about: without carrying the last published
+        // previews forward, every quiet room went blank until someone spoke.
+        let previous = Status {
+            revision: 3,
+            rooms: vec![RoomSummary {
+                room_id: "!quiet:matrix.org".into(),
+                name: "Quiet".into(),
+                kind: RoomKind::Direct,
+                counts: RoomCounts::default(),
+                last_activity: 1_600_000_000,
+                notification_count: 0,
+                preview: "the last thing said".into(),
+                is_space: false,
+                depth: 0,
+            }],
+            ..Status::default()
+        };
+
+        let mut loud = facts("!loud:matrix.org", 42);
+        loud.preview = Some("fresh from sync".into());
+
+        let status = build_status(
+            vec![facts("!quiet:matrix.org", 0), loud],
+            &previous,
+            1_700_000_000,
+            true,
+        );
+
+        let kept = status
+            .rooms
+            .iter()
+            .find(|room| room.room_id == "!quiet:matrix.org")
+            .expect("the quiet room is still joined");
+        assert_eq!(kept.preview, "the last thing said");
+        assert_eq!(
+            kept.last_activity, 1_600_000_000,
+            "ordering across restarts"
+        );
+
+        let fresh = status
+            .rooms
+            .iter()
+            .find(|room| room.room_id == "!loud:matrix.org")
+            .expect("the active room is in the list");
+        assert_eq!(fresh.preview, "fresh from sync", "a live fact wins");
+        assert_eq!(fresh.last_activity, 42);
     }
 
     #[test]

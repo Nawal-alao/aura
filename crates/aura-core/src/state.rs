@@ -46,6 +46,24 @@ pub struct RoomSummary {
     /// Text for the bar tooltip, pre-truncated so the widget stays cheap.
     #[serde(default)]
     pub preview: String,
+    /// Whether the room is an `m.space` container rather than a place where
+    /// people talk.
+    ///
+    /// Deliberately a field and not a [`RoomKind`]: the kind answers "how much
+    /// should this room interrupt me", and a space answers it with the same
+    /// rules as any other room. What differs is what the sidebar draws.
+    #[serde(default)]
+    pub is_space: bool,
+    /// Nesting level in the sidebar tree: `0` is top level, `1` sits directly
+    /// under a space, and so on.
+    ///
+    /// The daemon publishes the resolved number -- it is the one that knows
+    /// which parents survived the room cap -- and the TUI only draws what it
+    /// says, so the tree has exactly one implementation. `#[serde(default)]`
+    /// keeps a status written by an older daemon reading as a flat list
+    /// instead of failing to parse.
+    #[serde(default)]
+    pub depth: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +189,17 @@ pub enum Command {
     Leave { room_id: String },
     /// Trigger a login / re-authentication flow.
     Relogin,
+    /// Forget the saved session and stop syncing.
+    Logout,
+    /// Log in with provided credentials.
+    Login {
+        user: String,
+        password: String,
+        /// Another homeserver than the configured one, for `aura login
+        /// --homeserver`; `None` keeps the daemon's configuration.
+        #[serde(default)]
+        homeserver: Option<String>,
+    },
     /// Ask the daemon to restart the sync loop.
     Resync,
     /// Load recent history for a room the TUI just opened.
@@ -217,6 +246,43 @@ pub enum Command {
         target_event_id: String,
         body: String,
     },
+    /// Start device verification with another user.
+    StartVerification { user_id: String },
+    /// Accept an incoming verification request.
+    AcceptVerification {
+        user_id: String,
+        transaction_id: String,
+    },
+    /// Cancel an ongoing verification.
+    CancelVerification {
+        user_id: String,
+        transaction_id: String,
+    },
+    /// Confirm the SAS emoji match during verification.
+    ConfirmVerification {
+        user_id: String,
+        transaction_id: String,
+    },
+}
+
+/// The quoted half of a reply, carried on the row that answers it.
+///
+/// A reply names its target with `m.in_reply_to`; clients without reply
+/// support instead prefix the body with a `> <@author> quote` fallback. The
+/// daemon keeps both halves: `in_reply_to` lets the TUI resolve the quote
+/// against rows it already holds (which is the only way a reply sent by this
+/// client has a quote at all, since modern `make_reply_to` adds no fallback),
+/// and `author`/`body` cover a target that never arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyQuote {
+    /// The event being answered.
+    pub in_reply_to: String,
+    /// Sender of the quoted message, parsed out of the fallback when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// First line of the quoted message, same provenance as `author`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// One row of a timeline, as carried inside [`Event::History`].
@@ -237,6 +303,9 @@ pub struct TimelineMessage {
     pub timestamp: u64,
     #[serde(default)]
     pub is_own: bool,
+    /// Present when this row answers an earlier message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ReplyQuote>,
 }
 
 /// The TUI's focus report. `visible` is false when the TUI is backgrounded,
@@ -266,6 +335,27 @@ pub enum Event {
         timestamp: u64,
         #[serde(default)]
         is_own: bool,
+        /// Optional Matrix content URI for images/files (mxc://...)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mxc_uri: Option<String>,
+        /// Optional image width in pixels
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_width: Option<u32>,
+        /// Optional image height in pixels
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_height: Option<u32>,
+        /// Optional file size in bytes
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_size: Option<u64>,
+        /// Optional file name
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
+        /// Optional thread root event ID (for messages in a thread)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_root: Option<String>,
+        /// Present when this row answers an earlier message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<ReplyQuote>,
     },
     /// An existing message was rewritten by its author.
     ///
@@ -335,6 +425,24 @@ pub enum Event {
         #[serde(default)]
         is_own: bool,
     },
+    /// A verification flow has started with another device.
+    VerificationStarted {
+        transaction_id: String,
+        other_user_id: String,
+        other_device_id: String,
+    },
+    /// The SAS emoji to compare with the other party.
+    VerificationEmoji {
+        transaction_id: String,
+        emoji: Vec<String>,
+    },
+    /// Verification completed successfully.
+    VerificationDone { transaction_id: String },
+    /// Verification was cancelled or failed.
+    VerificationCancelled {
+        transaction_id: String,
+        reason: String,
+    },
     /// Recent history for one room, oldest first, in reply to
     /// [`Command::History`].
     ///
@@ -372,6 +480,8 @@ mod tests {
             last_activity: 0,
             notification_count: 0,
             preview: String::new(),
+            is_space: false,
+            depth: 0,
         }
     }
 
@@ -437,6 +547,21 @@ mod tests {
         assert_eq!(parsed.revision, 3);
         assert!(parsed.rooms.is_empty());
         assert_eq!(parsed.badge_count(), 0);
+    }
+
+    #[test]
+    fn a_room_written_before_spaces_existed_still_parses() {
+        // The daemon grew `is_space` and `depth` after the first release: a
+        // status file on disk, or a socket from a daemon that predates the
+        // upgrade, has neither. The fields have defaults so that reads as
+        // "a flat list of plain rooms" rather than a parse error.
+        let parsed: RoomSummary = serde_json::from_str(
+            r##"{"room_id":"!a:matrix.org","name":"Ana","kind":"direct","last_activity":1}"##,
+        )
+        .unwrap();
+        assert!(!parsed.is_space);
+        assert_eq!(parsed.depth, 0);
+        assert_eq!(parsed.counts, RoomCounts::default());
     }
 
     #[test]
