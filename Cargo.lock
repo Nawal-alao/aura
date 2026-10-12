@@ -218,12 +218,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "aura-cli"
+name = "aura-matrix"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aura-core",
- "aura-daemon",
+ "aura-matrix-core",
+ "aura-matrix-daemon",
  "libc",
  "serde_json",
  "tokio",
@@ -232,7 +232,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "aura-core"
+name = "aura-matrix-core"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -244,12 +244,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "aura-daemon"
+name = "aura-matrix-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aura-core",
- "aura-theme",
+ "aura-matrix-core",
+ "aura-matrix-theme",
  "matrix-sdk",
  "serde",
  "serde_json",
@@ -262,7 +262,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "aura-theme"
+name = "aura-matrix-theme"
 version = "0.1.0"
 dependencies = [
  "notify",
@@ -273,12 +273,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "aura-tui"
+name = "aura-matrix-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aura-core",
- "aura-theme",
+ "aura-matrix-core",
+ "aura-matrix-theme",
  "base64 0.22.1",
  "crossterm",
  "dirs",
@@ -291,6 +291,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "toml",
  "tracing",

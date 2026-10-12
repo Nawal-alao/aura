@@ -1,11 +1,21 @@
 [package]
-name = "aura-core"
+name = "aura-matrix-core"
 description = "Shared types for the Aura daemon and its clients: state, IPC, configuration."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
+
+[lib]
+# Keep the crate name `aura_core` so the rest of the workspace is untouched by
+# the published package name.
+name = "aura_core"
+path = "src/lib.rs"
 
 [dependencies]
 serde = { workspace = true }

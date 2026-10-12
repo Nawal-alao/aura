@@ -1,11 +1,21 @@
 [package]
-name = "aura-theme"
+name = "aura-matrix-theme"
 description = "Reads the active Omarchy theme and exposes a resolved, watchable palette."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
+
+[lib]
+# Keep the crate name `aura_theme` so the rest of the workspace is untouched by
+# the published package name.
+name = "aura_theme"
+path = "src/lib.rs"
 
 [dependencies]
 serde = { workspace = true }

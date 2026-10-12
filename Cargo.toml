@@ -13,11 +13,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
-publish = false
+repository = "https://github.com/Nawal-alao/aura"
+keywords = ["matrix", "chat", "tui", "terminal", "client"]
+categories = ["command-line-utilities"]
+publish = true
 
 [workspace.dependencies]
-aura-core = { path = "crates/aura-core" }
-aura-theme = { path = "crates/aura-theme" }
+aura-core = { package = "aura-matrix-core", path = "crates/aura-core", version = "0.1.0" }
+aura-theme = { package = "aura-matrix-theme", path = "crates/aura-theme", version = "0.1.0" }
+aura-daemon = { package = "aura-matrix-daemon", path = "crates/aura-daemon", version = "0.1.0" }
 
 anyhow = "=1.0.104"
 serde = { version = "=1.0.229", features = ["derive"] }

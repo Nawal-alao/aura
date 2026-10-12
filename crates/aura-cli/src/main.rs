@@ -34,6 +34,8 @@ usage:
   aura logout
         Log out: the running daemon forgets the session, or the session file
         is removed directly when no daemon is running.
+  aura open <room_id>
+        Tell the daemon to open a room (used by notifications and the bar).
   aura doctor
         Report configuration, paths and whether a session is usable.
   aura status
@@ -79,6 +81,7 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
     match command {
         "login" => login(&args[1..]).await,
         "logout" => logout().await,
+        "open" => open(&args[1..]),
         "doctor" => doctor(),
         "status" => status(),
         "preview" => preview(&args[1..]),
@@ -698,6 +701,23 @@ impl Drop for EchoGuard {
 
 fn display(value: &str) -> &str {
     if value.is_empty() { "(unset)" } else { value }
+}
+
+/// `aura open <room_id>`
+fn open(args: &[String]) -> anyhow::Result<()> {
+    let room_id = args.first().context("usage: aura open <room_id>")?;
+    if !room_id.starts_with('!') {
+        bail!("`{room_id}` is not a room id; it has to look like !room:server");
+    }
+    let options = Options::from_env().context("loading Aura configuration")?;
+    if !aura_daemon::instance::is_running(&options.socket) {
+        bail!("aura-daemon is not running; nothing would open");
+    }
+    let stream = connect(&options, 50)?;
+    let command = Command::Open { room_id: room_id.clone() };
+    let mut writer = io::BufWriter::new(stream.try_clone()?);
+    aura_core::ipc::write_line(&mut writer, &command).context("sending the open command")?;
+    Ok(())
 }
 
 /// One-word description of the sync phase for `aura doctor`.

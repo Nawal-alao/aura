@@ -1,10 +1,14 @@
 [package]
-name = "aura-tui"
+name = "aura-matrix-tui"
 description = "Terminal UI for Aura: vim-like modal Matrix client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
 
 [[bin]]
@@ -22,6 +26,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 ratatui = "=0.30.2"
+thiserror = "2.0.17"
 crossterm = "=0.29.0"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.13.3"

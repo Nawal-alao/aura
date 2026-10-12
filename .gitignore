@@ -1,3 +1,9 @@
 /target
 **/*.rs.bk
 *.zip
+
+# visual verification artifacts (Playwright / raw captures), never tracked
+.playwright-mcp/
+.visual/
+.shots/
+.tmp-shot.png
