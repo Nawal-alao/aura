@@ -10,14 +10,25 @@ fn rgb(value: Rgb) -> Color {
     Color::Rgb(value.r, value.g, value.b)
 }
 
+/// How far the domain beside a link is pulled toward the theme's dim grey.
+const DOMAIN_MIX: f32 = 0.6;
+
+/// Contrast floor for the domain beside a link: readable, and quieter than the
+/// label it annotates.
+const DOMAIN_CONTRAST: f32 = 3.5;
+
+/// How many cells a bare address is shown at before it is abbreviated.
+const MAX_BARE_URL_CELLS: usize = 60;
+
 /// Converts markdown text to a vector of ratatui Lines (each Line = one visual line).
 ///
 /// This handles:
 /// - Bold (**text**), Italic (*text*), Bold+Italic (***text***)
 /// - Inline code (`code`)
 /// - Code blocks (```lang\ncode\n```), with the fence's language as a label
-/// - Links ([text](url)) as `text [link:url]`; when the label *is* the url,
-///   just `[link:url]`, never the url twice
+/// - Links ([text](url)) as the label, underlined, with the destination's
+///   domain beside it when the label does not already say it -- never the
+///   address twice, and never a literal `[link:...]`
 /// - Images ([alt](url)) as `[img:alt:url]`
 /// - Headers (# ## ###)
 /// - Blockquotes (> text)
@@ -25,12 +36,52 @@ fn rgb(value: Rgb) -> Color {
 /// - Lists (- item, 1. item), with `•`/numbered markers and nested indent
 /// - Strikethrough (~~text~~)
 pub fn markdown_to_lines(markdown: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let mut discarded = Vec::new();
+    markdown_to_lines_with_links(markdown, theme, &LinkDisplay::default(), &mut discarded)
+}
+
+/// How a link's destination is spelled out beside its label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkDisplay {
+    /// Show the destination's domain after a label that does not name it.
+    pub domain_hint: bool,
+}
+
+impl Default for LinkDisplay {
+    fn default() -> Self {
+        Self { domain_hint: true }
+    }
+}
+
+/// The same render, with the links it drew handed back.
+///
+/// A renderer that only draws the label has thrown away the address, and the
+/// reader then has no way to open or copy what they just read -- so the links
+/// come back alongside the lines, in the order they appear. `links` is the
+/// caller's accumulator, exactly as `ids` is the registry that keeps a link's
+/// marker stable across a redraw.
+pub fn markdown_to_lines_with_links(
+    markdown: &str,
+    theme: &Theme,
+    display: &LinkDisplay,
+    links: &mut Vec<crate::links::Link>,
+) -> Vec<Line<'static>> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_FOOTNOTES);
     options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+
+    // The whole body is cleaned before anything is parsed, not just the pieces
+    // a later pass happens to look at: a sender who can choose a message can
+    // choose its bytes, and one of them can be a sequence that rewrites the
+    // reader's terminal or hides one word inside another. Cleaning first means
+    // every line, every label and every address that follows is already safe,
+    // and the markdown structure that survives is the structure the sender
+    // actually meant to send.
+    let markdown = crate::links::sanitize(markdown);
+    let markdown = markdown.as_str();
 
     let parser = Parser::new_ext(markdown, options);
 
@@ -59,6 +110,14 @@ pub fn markdown_to_lines(markdown: &str, theme: &Theme) -> Vec<Line<'static>> {
     let link_style = Style::default()
         .fg(rgb(theme.accent))
         .add_modifier(Modifier::UNDERLINED);
+    // The domain beside a link is drawn quieter than the label: the reader
+    // needs it, and it must not compete with the words they are reading.
+    let link_domain_style = Style::default().fg(rgb(
+        theme
+            .accent
+            .mix(theme.faint, DOMAIN_MIX)
+            .ensure_contrast(theme.background, theme.foreground, DOMAIN_CONTRAST),
+    ));
     let heading_style = Style::default()
         .fg(rgb(theme.accent))
         .add_modifier(Modifier::BOLD);
@@ -251,23 +310,76 @@ pub fn markdown_to_lines(markdown: &str, theme: &Theme) -> Vec<Line<'static>> {
                         style_stack.pop();
                         if let Some(url) = link_url.take() {
                             // The label, styled as it was rendered, spans from
-                            // where the link started to here.
+                            // where the link started to here. It becomes the
+                            // link's own text: underlined, in the link colour,
+                            // and never accompanied by a literal `[link:...]`.
                             let spans: Vec<Span<'static>> =
                                 current_line.drain(link_start..).collect();
+                            // The label is untrusted text like any other: a
+                            // sender who can choose a label can choose the bytes
+                            // behind it, and one of them could be an escape
+                            // sequence that rewrites the reader's terminal.
+                            // Cleaning it here rather than at the keypress means
+                            // the drawn text is what a `gx` would open.
+                            let spans: Vec<Span<'static>> = spans
+                                .into_iter()
+                                .map(|span| {
+                                    Span::styled(
+                                        crate::links::sanitize(span.content.as_ref()),
+                                        span.style,
+                                    )
+                                })
+                                .collect();
                             let label: String =
                                 spans.iter().map(|span| span.content.as_ref()).collect();
-                            if label == url {
-                                // An autolink: the label *is* the target, so
-                                // show it once, in the conventional form.
-                                current_line
-                                    .push(Span::styled(format!("[link:{url}]"), link_style));
+
+                            // What the reader sees, and what the terminal would
+                            // open, are kept apart from here on.
+                            links.push(crate::links::Link {
+                                url: url.clone(),
+                                label: label.clone(),
+                            });
+
+                            // A bare address shown in full is the one case where
+                            // the label *is* the address: it is shortened for the
+                            // shelf but never rewritten, and never shown twice.
+                            let autolink = label == url;
+                            let shown = if autolink {
+                                crate::links::shorten(&url, MAX_BARE_URL_CELLS)
                             } else {
-                                current_line.extend(spans);
-                                if !label.is_empty() {
-                                    current_line.push(Span::raw(" "));
+                                label
+                            };
+                            for span in spans {
+                                if autolink {
+                                    // The label's own styling is dropped: the
+                                    // address reads as one token.
+                                    current_line.push(Span::styled(shown.clone(), link_style));
+                                } else {
+                                    let mut styled = span;
+                                    styled.style = styled.style.patch(link_style);
+                                    current_line.push(styled);
                                 }
-                                current_line
-                                    .push(Span::styled(format!("[link:{url}]"), link_style));
+                            }
+
+                            // The warning half of the link: the domain the
+                            // address actually goes to, whenever the label has
+                            // not already said so. A reader who cannot see where
+                            // a link goes cannot decline it.
+                            if display.domain_hint && !autolink {
+                                let domain = crate::links::domain_of(&url);
+                                // Compared case-insensitively: a sender who
+                                // wrote `Docs.RS` has named the host as plainly
+                                // as one who wrote `docs.rs`.
+                                if !domain.is_empty()
+                                    && !shown
+                                        .to_lowercase()
+                                        .contains(&domain.to_lowercase())
+                                {
+                                    current_line.push(Span::styled(
+                                        format!(" ({domain})"),
+                                        link_domain_style,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -306,9 +418,40 @@ pub fn markdown_to_lines(markdown: &str, theme: &Theme) -> Vec<Line<'static>> {
                 if in_code_block {
                     code_block_content.push_str(&content);
                 } else {
-                    let span = Span::raw(content);
-                    let styled_span = apply_style(span, &style_stack);
-                    current_line.push(styled_span);
+                    // A bare address in prose is still a link: it gets the same
+                    // underline and colour as a labelled one, and is handed back
+                    // for `gx`/`gy` like any other. Splitting the text on the
+                    // addresses it contains is what makes that possible without
+                    // a second pass that would have to know where the URLs are.
+                    for piece in crate::links::split_on_urls(&content) {
+                        match piece {
+                            crate::links::Piece::Text(text) => {
+                                let span = Span::raw(text.to_string());
+                                let styled_span = apply_style(span, &style_stack);
+                                current_line.push(styled_span);
+                            }
+                            crate::links::Piece::Url(url) => {
+                                links.push(crate::links::Link {
+                                    url: url.clone(),
+                                    label: crate::links::shorten(
+                                        &url,
+                                        MAX_BARE_URL_CELLS,
+                                    ),
+                                });
+                                // The span's own styling is kept, so a URL
+                                // inside a heading or a code span reads as one.
+                                // The prose around the URL keeps its own
+                                // styling; the address gets the link's on top
+                                // of it, so one inside a heading still reads
+                                // as a heading.
+                                let styled = apply_style(Span::raw(url), &style_stack);
+                                current_line.push(Span::styled(
+                                    styled.content,
+                                    styled.style.patch(link_style),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             Event::Code(text) => {
@@ -366,6 +509,30 @@ pub fn markdown_to_lines(markdown: &str, theme: &Theme) -> Vec<Line<'static>> {
     }
 
     lines
+}
+
+/// The first line of `markdown`, as plain text with every formatting marker
+/// dropped.
+///
+/// Used for the one-line preview a reply shows of its target: the sender wrote
+/// `**Juice**`, but a quote that printed the asterisks back would read as a bug
+/// rather than as emphasis. Only the first source line is kept -- a quote is a
+/// hint at what is being answered, not the message itself -- so a soft break
+/// (the newline inside a paragraph) ends the scan.
+pub fn plain_first_line(markdown: &str) -> String {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    let parser = Parser::new_ext(markdown, options);
+
+    let mut text = String::new();
+    for event in parser {
+        match event {
+            Event::Text(content) | Event::Code(content) => text.push_str(&content),
+            Event::SoftBreak | Event::HardBreak => break,
+            _ => {}
+        }
+    }
+    text.trim().to_string()
 }
 
 /// Simple version that returns a single Line (for previews, room list, etc.)
@@ -453,14 +620,101 @@ mod tests {
         assert!(lines.len() >= 2);
     }
 
+    /// A label is what the reader sees; the address behind it is not printed.
+    /// Only the domain is added, and only when the label has not already said
+    /// where the link goes.
     #[test]
-    fn test_link() {
-        let theme = test_theme();
-        let spans = markdown_to_spans("[link](https://example.com)", &theme);
-        assert!(spans.iter().any(|s| s.content.contains("link:")));
+    fn a_label_link_shows_the_label_and_names_the_domain() {
+        let (lines, links) = render("[Docs](https://docs.rs)");
+        assert_eq!(link_labels(&links), vec!["Docs"]);
+        assert_eq!(
+            line_texts(&lines),
+            vec!["Docs (docs.rs)"],
+            "the label, then where it goes in parentheses"
+        );
     }
 
+    /// A label that already names its destination adds nothing: `Docs.rs` has
+    /// said all there is to say about where a link to docs.rs goes.
     #[test]
+    fn a_label_that_names_its_domain_adds_no_hint() {
+        let (lines, links) = render("[Docs.rs](https://docs.rs)");
+        assert_eq!(line_texts(&lines), vec!["Docs.rs"], "no second hint");
+        assert_eq!(link_labels(&links), vec!["Docs.rs"]);
+    }
+
+    /// The domain hint is a choice: a reader on a narrow, familiar list can
+    /// switch it off and get the label alone.
+    #[test]
+    fn the_domain_hint_can_be_switched_off() {
+        let (lines, _) = render_with(
+            "[Docs](https://docs.rs)",
+            LinkDisplay { domain_hint: false },
+        );
+        assert_eq!(line_texts(&lines), vec!["Docs"]);
+    }
+
+    /// An autolink is the address, shown once -- and shortened for the shelf
+    /// without the address itself being rewritten.
+    #[test]
+    fn an_autolink_is_shown_exactly_once() {
+        let (lines, links) = render("<https://example.com/a>");
+        assert_eq!(line_texts(&lines), vec!["https://example.com/a"]);
+        assert_eq!(
+            links.first().map(|link| link.url.as_str()),
+            Some("https://example.com/a"),
+            "the address is kept whole for opening, only the label is short"
+        );
+    }
+
+    /// A bare address is abbreviated for display, and the whole address is
+    /// still what a click would open.
+    #[test]
+    fn a_long_address_is_abbreviated_on_screen_and_whole_in_memory() {
+        let long = format!("https://example.org/{}", "a".repeat(200));
+        let (lines, links) = render(&format!("<{long}>"));
+        let shown = line_texts(&lines).join("\n");
+        assert!(
+            shown.len() < long.len(),
+            "the line is shortened, got {shown}"
+        );
+        assert!(shown.contains('\u{2026}'), "and says so: {shown}");
+        assert_eq!(links[0].url, long, "the address is untouched");
+    }
+
+    /// Rendering a link must not put a literal `[link:...]` on the screen, and
+    /// the renderer must hand the links back so a key can act on them.
+    #[test]
+    fn no_link_marker_is_printed() {
+        let (lines, links) = render("see [Docs](https://docs.rs) and https://example.com");
+        assert!(!line_texts(&lines).join("\n").contains("link:"));
+        assert_eq!(
+            link_labels(&links),
+            vec!["Docs", "https://example.com"],
+            "both the labelled and the bare link are handed back"
+        );
+    }
+
+    /// Renders and hands both the lines and the links back.
+    fn render(markdown: &str) -> (Vec<Line<'static>>, Vec<crate::links::Link>) {
+        render_with(markdown, LinkDisplay::default())
+    }
+
+    fn render_with(
+        markdown: &str,
+        display: LinkDisplay,
+    ) -> (Vec<Line<'static>>, Vec<crate::links::Link>) {
+        let theme = test_theme();
+        let mut links = Vec::new();
+        let lines = markdown_to_lines_with_links(markdown, &theme, &display, &mut links);
+        (lines, links)
+    }
+
+    /// The label of each link, which is what a picker should show a reader.
+    fn link_labels(links: &[crate::links::Link]) -> Vec<String> {
+        links.iter().map(|link| link.label.clone()).collect()
+    }
+
     fn test_blockquote() {
         let theme = test_theme();
         let lines = markdown_to_lines("> quoted text", &theme);
@@ -501,28 +755,14 @@ mod tests {
     }
 
     #[test]
-    fn a_labeled_link_keeps_the_label_and_names_the_target_once() {
+    fn a_labeled_link_never_prints_a_link_marker() {
         let theme = test_theme();
         let lines = line_texts(&markdown_to_lines("[Docs](https://docs.rs)", &theme));
         let text = lines.join("\n");
         assert!(text.contains("Docs"), "{text}");
         assert!(
-            text.contains("[link:https://docs.rs]"),
-            "the target is named, got: {text}"
-        );
-    }
-
-    #[test]
-    fn an_autolink_is_shown_exactly_once() {
-        // The label and the target are the same bytes; appending the marker
-        // to the label would print the url twice on one line.
-        assert_eq!(
-            only_line("<https://example.com/a>"),
-            "[link:https://example.com/a]"
-        );
-        assert_eq!(
-            only_line("[https://example.com/a](https://example.com/a)"),
-            "[link:https://example.com/a]"
+            !text.contains("[link:"),
+            "the literal marker is gone, got: {text}"
         );
     }
 
@@ -536,6 +776,25 @@ mod tests {
             only_line("![](mxc://server/id)"),
             "[img:mxc://server/id]",
             "no alt: the url alone still says what arrived"
+        );
+    }
+
+    #[test]
+    fn a_reply_preview_drops_the_markup_but_keeps_the_words() {
+        // A reply quoting `**Juice**` must not print the asterisks back: the
+        // original renders bold, and a quote that shows raw markers reads as a
+        // rendering failure.
+        assert_eq!(plain_first_line("**Juice**"), "Juice");
+        assert_eq!(plain_first_line("*italique* et `code`"), "italique et code");
+        assert_eq!(
+            plain_first_line("[Docs](https://docs.rs)"),
+            "Docs",
+            "a link label is kept, its target is not part of the words"
+        );
+        assert_eq!(
+            plain_first_line("première ligne\nseconde ligne"),
+            "première ligne",
+            "only the first source line is quoted"
         );
     }
 

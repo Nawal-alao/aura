@@ -97,6 +97,8 @@ mod tests {
             decrypted: true,
             is_own: false,
             thread_root: None,
+            mxc_uri: None,
+            file_name: None,
             reply: None,
             reactions: vec![],
         }

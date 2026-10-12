@@ -159,6 +159,26 @@ impl Client {
         })
     }
 
+    /// Asks the daemon to join a room by alias or id.
+    ///
+    /// The answer comes back as a broadcast `Event::OpenRoom` once the daemon
+    /// has resolved the alias, so this deliberately does not open anything
+    /// locally: a reader who asked for `#general:example.com` ends up in a room
+    /// whose id they never typed.
+    pub fn join_room(&self, room_or_alias: &str) -> bool {
+        self.send(Command::Join {
+            room_or_alias: room_or_alias.to_string(),
+            via: Vec::new(),
+        })
+    }
+
+    /// Leaves a room, by id.
+    pub fn leave_room(&self, room_id: &str) -> bool {
+        self.send(Command::Leave {
+            room_id: room_id.to_string(),
+        })
+    }
+
     pub fn send_message(&self, room_id: &str, body: &str) -> bool {
         self.send(Command::Send {
             room_id: room_id.to_string(),
@@ -192,12 +212,34 @@ impl Client {
         })
     }
 
-    /// Answers a message below it.
-    pub fn reply(&self, room_id: &str, target_event_id: &str, body: &str) -> bool {
+    /// Answers a message below it. `thread` forces the answer into a thread
+    /// rooted at the target.
+    pub fn reply(&self, room_id: &str, target_event_id: &str, body: &str, thread: bool) -> bool {
         self.send(Command::Reply {
             room_id: room_id.to_string(),
             target_event_id: target_event_id.to_string(),
             body: body.to_string(),
+            thread,
+        })
+    }
+
+    /// Asks the daemon to download and open an attachment.
+    ///
+    /// The TUI cannot fetch media itself: the daemon owns the access token, and
+    /// encrypted media can only be decrypted on that side.
+    pub fn open_media(&self, mxc_uri: &str, file_name: Option<&str>) -> bool {
+        self.send(Command::OpenMedia {
+            mxc_uri: mxc_uri.to_string(),
+            file_name: file_name.map(str::to_string),
+        })
+    }
+
+    /// Asks the daemon to download an attachment to a local file. The daemon
+    /// answers with [`aura_core::Event::MediaReady`] carrying the path.
+    pub fn fetch_media(&self, mxc_uri: &str, file_name: Option<&str>) -> bool {
+        self.send(Command::FetchMedia {
+            mxc_uri: mxc_uri.to_string(),
+            file_name: file_name.map(str::to_string),
         })
     }
 
@@ -238,6 +280,56 @@ impl Client {
             // The login screen has no homeserver field: `None` keeps the
             // daemon's configuration (or the server the last session used).
             homeserver: None,
+        })
+    }
+
+    /// Asks the daemon to start verifying another user's devices.
+    pub fn start_verification(&self, user_id: &str) -> bool {
+        self.send(Command::StartVerification {
+            user_id: user_id.to_string(),
+        })
+    }
+
+    /// Asks the daemon to accept a request that arrived from `user_id`.
+    pub fn accept_verification(&self, user_id: &str, transaction_id: &str) -> bool {
+        self.send(Command::AcceptVerification {
+            user_id: user_id.to_string(),
+            transaction_id: transaction_id.to_string(),
+        })
+    }
+
+    /// Tells the daemon the emoji matched, completing the flow.
+    pub fn confirm_verification(&self, user_id: &str, transaction_id: &str) -> bool {
+        self.send(Command::ConfirmVerification {
+            user_id: user_id.to_string(),
+            transaction_id: transaction_id.to_string(),
+        })
+    }
+
+    /// Drops a waiting request or a live flow.
+    pub fn cancel_verification(&self, user_id: &str, transaction_id: &str) -> bool {
+        self.send(Command::CancelVerification {
+            user_id: user_id.to_string(),
+            transaction_id: transaction_id.to_string(),
+        })
+    }
+
+    /// Asks the daemon where key backup and recovery stand.
+    pub fn recovery_status(&self) -> bool {
+        self.send(Command::RecoveryStatus)
+    }
+
+    /// Asks the daemon to create a recovery key (and a key backup if needed).
+    pub fn recovery_enable(&self, passphrase: Option<&str>) -> bool {
+        self.send(Command::RecoveryEnable {
+            passphrase: passphrase.map(str::to_string),
+        })
+    }
+
+    /// Asks the daemon to unlock the account with a recovery key.
+    pub fn recovery_recover(&self, key: &str) -> bool {
+        self.send(Command::RecoveryRecover {
+            key: key.to_string(),
         })
     }
 }

@@ -45,6 +45,7 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             preview: String::new(),
             is_space: true,
             depth: 0,
+            ..Default::default()
         },
         RoomSummary {
             room_id: "!aura-demo-general:matrix.org".to_string(),
@@ -60,6 +61,7 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             preview: "je relance le build, ça prend 4 min".to_string(),
             is_space: false,
             depth: 1,
+            ..Default::default()
         },
         RoomSummary {
             room_id: "!aura-demo-random:matrix.org".to_string(),
@@ -75,6 +77,7 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             preview: "quelqu'un a vu passer la tornade ?".to_string(),
             is_space: false,
             depth: 1,
+            ..Default::default()
         },
         RoomSummary {
             room_id: "@ana:matrix.org".to_string(),
@@ -90,6 +93,7 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             preview: "tu viens au café demain ?".to_string(),
             is_space: false,
             depth: 0,
+            ..Default::default()
         },
         RoomSummary {
             room_id: "@brune:matrix.org".to_string(),
@@ -105,6 +109,7 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             preview: "👍".to_string(),
             is_space: false,
             depth: 0,
+            ..Default::default()
         },
         RoomSummary {
             room_id: "!aura-demo-newsletter:matrix.org".to_string(),
@@ -120,6 +125,7 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             preview: "This week in Rust — async closures, and a lot of argument".to_string(),
             is_space: false,
             depth: 0,
+            ..Default::default()
         },
     ]
 }
@@ -127,6 +133,27 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
 /// Timelines for the rooms a reviewer would look at first: one with a mention, a
 /// conversation with enough length to check wrapping and the scrollback
 /// indicator, and one empty room so the "no messages yet" state is visible too.
+/// A reply: an answer, plus the reference it is answering. The reference is a
+/// real quote line with an author of its own, which `msg` never produces, so the
+/// quoted-reference rendering is reachable in preview rather than only in a
+/// live room.
+fn quote(
+    sender: &str,
+    body: &str,
+    timestamp: u64,
+    is_own: bool,
+    quoted_author: &str,
+    quoted_body: &str,
+) -> Message {
+    let mut answer = msg(sender, body, timestamp, is_own);
+    answer.reply = Some(aura_core::ReplyQuote {
+        in_reply_to: "$aura-demo-quoted".into(),
+        author: Some(quoted_author.into()),
+        body: Some(quoted_body.into()),
+    });
+    answer
+}
+
 fn timelines(clock: u64) -> Vec<(&'static str, Vec<Message>)> {
     let general = vec![
         msg(
@@ -154,6 +181,19 @@ fn timelines(clock: u64) -> Vec<(&'static str, Vec<Message>)> {
             "en cours, c'est du `status.json` statique, rien à voir avec Matrix",
             clock - 240,
             true,
+        ),
+        // A reply, so the whole quoted-reference path -- the glyph, the rail a
+        // long quote continues on, and the colours -- is something a reviewer
+        // can look at without a daemon. The quoted line is deliberately long
+        // enough to need its second row, because that row is the one that
+        // carries the alignment.
+        quote(
+            "moi",
+            "je regarde ça : on garde la dernière room connue, comme ça le TUI bouge pas",
+            clock - 200,
+            true,
+            "brune",
+            "il faut garder la dernière room connue pour que le TUI ne bouge pas entre deux redemarrages du daemon",
         ),
         msg(
             "ana",
@@ -201,6 +241,8 @@ fn msg(sender: &str, body: &str, timestamp: u64, is_own: bool) -> Message {
         decrypted: true,
         is_own,
         thread_root: None,
+        mxc_uri: None,
+        file_name: None,
         reply: None,
         reactions: Vec::new(),
     }
@@ -238,27 +280,33 @@ pub fn load(app: &mut App) {
     // Opening on the timeline rather than the room list: that is the view that has
     // to fit, and it is where the clocks, wrapping and the empty states are.
     // `i` reveals the composer from here.
-    let first = app.status.rooms.first().map(|room| room.room_id.clone());
     for (room_id, messages) in timelines(clock) {
         for message in messages {
             app.push_message(message, room_id);
         }
     }
-    if let Some(room_id) = first.as_deref()
-        && app.select_room(room_id)
-    {
-        // The first fixture room is the busy one, so this lands on a conversation
-        // rather than on an empty timeline.
+    // Land on a conversation, not on the space heading that owns it: the first
+    // fixture room is the space, and selecting it opens an empty timeline that
+    // reads as a bug. Fall back to the first room with a timeline, then to the
+    // first non-space room.
+    let first = app
+        .status
+        .rooms
+        .iter()
+        .find(|room| !room.is_space && app.messages(&room.room_id).is_some())
+        .or_else(|| app.status.rooms.iter().find(|room| !room.is_space))
+        .map(|room| room.room_id.clone());
+    if let Some(room_id) = first.as_deref() {
+        app.select_room(room_id);
     }
 
     app.set_connection(Connection::Preview);
 
-    // Says `q` because that is what is actually bound. An earlier version of this
-    // string said Ctrl-Q, which is not a binding anywhere in the keymap -- the
-    // kind of small lie that leaves someone pressing a key that does nothing.
-    app.status_line =
-        Some("aperçu : données fictives, rien n'est envoyé — q pour quitter".to_string());
-    app.invalidate();
+    // Short on purpose. The bar has to hold the hints as well, and an earlier
+    // banner spelled out "— q pour quitter" back when the only way out on
+    // screen was Ctrl-c; `q/Ctrl-c quit` is a hint now. The rooms being
+    // fictional is the header's job, which already says "preview".
+    app.ask("aperçu : rien n'est envoyé".to_string());
 }
 
 /// An app ready to preview, for tests.

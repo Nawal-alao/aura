@@ -125,8 +125,17 @@ pub enum Action {
     DeleteMessage,
     ReactToMessage,
     ReplyToMessage,
+    ReplyInThread,
+    OpenAttachment,
     ToggleReaction,
     MarkRead,
+
+    // links, on the row under the cursor
+    OpenLink,
+    CopyLink,
+
+    // sidebar
+    ToggleSpace,
 
     // search and command line
     Search,
@@ -139,6 +148,8 @@ pub enum Action {
     // panes and modes
     ToggleHelp,
     ToggleRoomInfo,
+    ShrinkPane,
+    GrowPane,
     ToggleCompose,
 
     Quit,
@@ -164,36 +175,43 @@ impl Action {
             Self::FocusRight => "focus the timeline",
             Self::NextRoom => "next room",
             Self::PrevRoom => "previous room",
-            Self::OpenRoom => "open the selected room",
-            Self::Insert => "start composing",
+            Self::OpenRoom => "open room",
+            Self::Insert => "compose",
             Self::Append => "compose on a new line",
-            Self::NewLine => "newline in the composer",
-            Self::Send => "send the message",
+            Self::NewLine => "newline",
+            Self::Send => "send",
             Self::Esc => "back to normal mode",
-            Self::DeleteWord => "delete the word before the cursor",
-            Self::DeleteLine => "clear the composer line",
+            Self::DeleteWord => "delete word",
+            Self::DeleteLine => "clear line",
             Self::KillLine => "clear the composer",
-            Self::Yank => "copy the message under the cursor",
+            Self::Yank => "copy the message",
             Self::Paste => "paste",
             Self::Undo => "undo",
-            Self::EditMessage => "edit the message under the cursor",
-            Self::DeleteMessage => "delete the message under the cursor",
-            Self::ReactToMessage => "react to the message under the cursor",
-            Self::ReplyToMessage => "reply in a thread",
-            Self::ToggleReaction => "add or remove your reaction",
+            Self::EditMessage => "edit message",
+            Self::DeleteMessage => "delete message",
+            Self::ReactToMessage => "react",
+            Self::ReplyToMessage => "reply",
+            Self::ReplyInThread => "reply in thread",
+            Self::OpenAttachment => "open attachment",
+            Self::ToggleReaction => "toggle your reaction",
             Self::MarkRead => "mark the room read",
             Self::Search => "search the timeline",
             Self::SearchNext => "next match",
             Self::SearchPrev => "previous match",
             Self::EnterCommand => "open the command line",
             Self::Accept => "accept",
-            Self::Complete => "complete from suggestions",
+            Self::Complete => "complete",
             Self::ToggleHelp => "toggle help",
             Self::ToggleRoomInfo => "toggle the room info pane",
-            Self::ToggleCompose => "focus or unfocus the composer",
+            Self::ShrinkPane => "narrow the focused pane",
+            Self::GrowPane => "widen the focused pane",
+            Self::ToggleCompose => "focus the composer",
+            Self::ToggleSpace => "fold the space",
+            Self::OpenLink => "open the link",
+            Self::CopyLink => "copy the link",
             Self::Quit => "quit",
             Self::ForceQuit => "quit immediately",
-            Self::Resync => "restart the sync loop",
+            Self::Resync => "restart the sync",
             Self::Relogin => "log in again",
             Self::Logout => "log out",
             Self::OpenLogin => "open login screen",
@@ -235,8 +253,8 @@ impl Category {
             Category::Navigation => "Navigation",
             Category::Messages => "Messages",
             Category::Composer => "Composer",
-            Category::Search => "Recherche",
-            Category::Misc => "Divers",
+            Category::Search => "Search",
+            Category::Misc => "Misc",
         }
     }
 }
@@ -258,14 +276,20 @@ impl Action {
             | Self::PrevRoom
             | Self::OpenRoom
             | Self::MarkRead
-            | Self::ToggleRoomInfo => Navigation,
+            | Self::ToggleRoomInfo
+            | Self::ShrinkPane
+            | Self::GrowPane => Navigation,
             Self::ReactToMessage
             | Self::ReplyToMessage
+            | Self::ReplyInThread
+            | Self::OpenAttachment
             | Self::EditMessage
             | Self::DeleteMessage
             | Self::ToggleReaction
             | Self::Yank
             | Self::Undo => Messages,
+            Self::ToggleSpace => Navigation,
+            Self::OpenLink | Self::CopyLink => Messages,
             Self::Insert
             | Self::Append
             | Self::NewLine
@@ -412,7 +436,10 @@ pub fn defaults() -> Keymap {
         },
         Action::PageUp,
     );
-    map.bind(Mode::Normal, Key::Char('g'), Action::Top);
+    // `g` is a prefix, as in vim, and is never an action on its own: `gg`
+    // goes to the top, `gx`/`gy` are the link verbs. Binding the bare `g`
+    // would make `gx` act as "top" the moment the first key landed.
+    map.bind(Mode::Normal, Key::Named("gg".into()), Action::Top);
     map.bind(Mode::Normal, Key::Char('G'), Action::Bottom);
     map.bind(Mode::Normal, Key::Char('h'), Action::FocusLeft);
     // `l` is vim's motion to the right, and it was rebound to OpenLogin while
@@ -445,6 +472,11 @@ pub fn defaults() -> Keymap {
     // `R` for reply keeps the single-letter reply key next to the other chat
     // verbs; Shift survives, so `r` (react) and `R` (reply) do not collide.
     map.bind(Mode::Normal, Key::Char('R'), Action::ReplyToMessage);
+    // `t` starts (or continues) a thread on the message under the cursor, next
+    // to the flat `R` reply so the two answers are one keystroke apart.
+    map.bind(Mode::Normal, Key::Char('t'), Action::ReplyInThread);
+    // `O` opens the attachment on the cursor's row with the system viewer.
+    map.bind(Mode::Normal, Key::Char('O'), Action::OpenAttachment);
     map.bind(Mode::Normal, Key::Char('L'), Action::OpenLogin);
     map.bind(
         Mode::Normal,
@@ -465,6 +497,13 @@ pub fn defaults() -> Keymap {
         Action::Undo,
     );
     map.bind(Mode::Normal, Key::Char('c'), Action::MarkRead);
+    // Space rather than a letter: every vim-shaped letter is taken, and a key
+    // that reads as "open this" is the one people reach for on a heading.
+    map.bind(Mode::Normal, Key::Char(' '), Action::ToggleSpace);
+    // `g`-prefixed exactly as in vim: these are verbs on something the row
+    // points at, and the pairing with `y`/`p` is what makes them guessable.
+    map.bind(Mode::Normal, Key::Named("gx".into()), Action::OpenLink);
+    map.bind(Mode::Normal, Key::Named("gy".into()), Action::CopyLink);
 
     // Normal mode: panes, search, commands.
     map.bind(Mode::Normal, Key::Char('/'), Action::Search);
@@ -476,6 +515,13 @@ pub fn defaults() -> Keymap {
     // toggle. `A` reads as "toggle the About/info pane" and stays out of the
     // way of j/k/i/a/o.
     map.bind(Mode::Normal, Key::Char('A'), Action::ToggleRoomInfo);
+
+    // Resizing the pane under focus. `-` and `+` read as "smaller/larger", and
+    // `=` is the unshifted key neighbours press for `+`. The mouse can also
+    // drag the divider; these are the keyboard path to the same widths.
+    map.bind(Mode::Normal, Key::Char('-'), Action::ShrinkPane);
+    map.bind(Mode::Normal, Key::Char('+'), Action::GrowPane);
+    map.bind(Mode::Normal, Key::Char('='), Action::GrowPane);
 
     // Quitting. `q` is vim's habit and must work in Normal mode; `Q` skips any
     // unsent-composer prompt. Ctrl-c is handled outside the keymap as an
@@ -576,12 +622,20 @@ mod tests {
         assert_eq!(lookup(Mode::Normal, "j"), Some(Action::Down));
         assert_eq!(lookup(Mode::Normal, "k"), Some(Action::Up));
         assert_eq!(lookup(Mode::Normal, "G"), Some(Action::Bottom));
-        assert_eq!(lookup(Mode::Normal, "g"), Some(Action::Top));
+        assert_eq!(lookup(Mode::Normal, "gg"), Some(Action::Top));
         assert_eq!(lookup(Mode::Normal, "R"), Some(Action::ReplyToMessage));
         assert_eq!(lookup(Mode::Normal, "r"), Some(Action::ReactToMessage));
         assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));
         assert_eq!(lookup(Mode::Normal, ":"), Some(Action::EnterCommand));
         assert_eq!(lookup(Mode::Normal, "esc"), None);
+    }
+
+    #[test]
+    fn the_resize_keys_are_minus_and_plus() {
+        assert_eq!(lookup(Mode::Normal, "-"), Some(Action::ShrinkPane));
+        assert_eq!(lookup(Mode::Normal, "+"), Some(Action::GrowPane));
+        // The unshifted neighbour of `+`, so widening needs no shift.
+        assert_eq!(lookup(Mode::Normal, "="), Some(Action::GrowPane));
     }
 
     #[test]
@@ -671,6 +725,40 @@ mod tests {
         // `insert` must be reachable in normal mode, so it is worth confirming
         // the listing is not accidentally empty per mode.
         assert!(bindings.iter().any(|(_, a)| *a == Action::Insert));
+    }
+
+    /// The link verbs are part of the discoverable surface: a key nobody can
+    /// find is a key nobody uses, and these are the ones a reader has to guess
+    /// at otherwise. They sit with the message verbs rather than the
+    /// navigation ones, because they act on the row under the cursor.
+    #[test]
+    fn the_link_verbs_are_listed_in_the_help() {
+        let map = defaults();
+        let bindings = map.bindings(Mode::Normal);
+        let (_, open) = bindings
+            .iter()
+            .find(|(_, action)| *action == Action::OpenLink)
+            .expect("the open-link verb has a binding");
+        let (_, copy) = bindings
+            .iter()
+            .find(|(_, action)| *action == Action::CopyLink)
+            .expect("the copy-link verb has a binding");
+
+        assert_eq!(Action::OpenLink.category(), Category::Messages);
+        assert_eq!(Action::CopyLink.category(), Category::Messages);
+        assert!(!open.describe().is_empty());
+        assert!(!copy.describe().is_empty());
+
+        // They are reachable as a real key sequence, not just a description.
+        let grouped = map.bindings_by_category(Mode::Normal);
+        let (_, listed) = grouped
+            .iter()
+            .find(|(category, _)| *category == Category::Messages)
+            .expect("the message category is listed");
+        assert!(
+            listed.iter().any(|(_, action)| *action == Action::OpenLink),
+            "and it shows up where a reader looks for it"
+        );
     }
 
     #[test]

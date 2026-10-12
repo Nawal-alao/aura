@@ -10,24 +10,62 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("q", "quit aura"),
     ("quit", "quit aura"),
     ("help", "toggle the help pane"),
+    ("join", "join a room by alias or id"),
+    ("leave", "leave the open room"),
     ("logout", "log out of the session"),
     ("markread", "mark the open room as read"),
     ("noh", "clear search highlights"),
+    ("theme", "choose a theme"),
+    ("recovery", "key backup and recovery"),
+    ("verify", "verify a user's other devices"),
+    ("accept", "accept a waiting verification"),
+    ("confirm", "confirm the verification emoji"),
+    ("cancel", "cancel the verification"),
 ];
 
-/// A completion offered under the `:` prompt.
-#[derive(Debug, Clone)]
+/// The command table as suggestions, for [`Autocomplete::set_source`].
+pub fn commands() -> Vec<Suggestion> {
+    COMMANDS
+        .iter()
+        .map(|(command, description)| Suggestion {
+            text: (*command).to_string(),
+            description: (*description).to_string(),
+        })
+        .collect()
+}
+
+/// A completion offered under a prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suggestion {
     /// The word that completes the line.
     pub text: String,
-    /// What the command does, drawn beside the selected suggestion.
+    /// What the suggestion is, drawn beside the selected one.
     pub description: String,
 }
 
-/// Autocomplete state for the command line: the input being completed, which
-/// suggestions match it, and which of those is selected.
+/// What part of the input a suggestion is matched against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchOn {
+    /// The word being typed: the text after the last space. Right for a
+    /// command line, where the first word is the command.
+    Word,
+    /// The whole input, trimmed. Right for a search prompt, where the query
+    /// spans spaces and the completion is a previous query.
+    WholeInput,
+}
+
+/// Autocomplete state for a prompt: the input being completed, the source of
+/// suggestions, which of them match, and which is selected.
+///
+/// One engine serves both the `:` line (commands) and the `/` prompt (recent
+/// searches): the matching and selection rules are the same, and only the
+/// source list and the part of the input matched differ.
 pub struct Autocomplete {
-    /// Current input text (after the `:`).
+    /// Everything offerable, before filtering.
+    source: Vec<Suggestion>,
+    /// Which part of the input the suggestions are matched against.
+    match_on: MatchOn,
+    /// Current input text (after the prompt marker).
     input: String,
     /// Current cursor position within input.
     cursor: usize,
@@ -38,10 +76,12 @@ pub struct Autocomplete {
 }
 
 impl Autocomplete {
-    /// Creates a new autocomplete engine with the command table loaded and
-    /// nothing typed yet -- so opening `:` lists every command.
+    /// Creates a new engine with the command table loaded and nothing typed
+    /// yet -- so opening `:` lists every command.
     pub fn new() -> Self {
         let mut engine = Self {
+            source: commands(),
+            match_on: MatchOn::Word,
             input: String::new(),
             cursor: 0,
             filtered: Vec::new(),
@@ -51,6 +91,18 @@ impl Autocomplete {
         engine
     }
 
+    /// Replaces the suggestion source and the matching rule, then refilters
+    /// against the current input.
+    ///
+    /// Used when a prompt opens: the `:` line wants commands matched on the
+    /// word being typed, the `/` prompt wants recent searches matched on the
+    /// whole query.
+    pub fn set_source(&mut self, source: Vec<Suggestion>, match_on: MatchOn) {
+        self.source = source;
+        self.match_on = match_on;
+        self.filter();
+    }
+
     /// Updates the input text and cursor position, then refilters.
     pub fn update_input(&mut self, input: &str, cursor: usize) {
         self.input = input.to_string();
@@ -58,19 +110,21 @@ impl Autocomplete {
         self.filter();
     }
 
-    /// Filters the suggestions for the word being typed.
+    /// Filters the source for the part of the input being completed.
     ///
-    /// Matching is a case-insensitive substring test on the command name, so
-    /// `:he` finds `help` and `:read` would find `markread`.
+    /// Matching is a case-insensitive substring test, so `:he` finds `help`
+    /// and a search for `ala` recalls `alacritty`.
     fn filter(&mut self) {
-        let prefix = self.current_word_prefix().to_lowercase();
-        self.filtered = COMMANDS
+        let needle = match self.match_on {
+            MatchOn::Word => self.current_word_prefix(),
+            MatchOn::WholeInput => self.input.trim().to_string(),
+        }
+        .to_lowercase();
+        self.filtered = self
+            .source
             .iter()
-            .filter(|(command, _)| command.to_lowercase().contains(&prefix))
-            .map(|(command, description)| Suggestion {
-                text: (*command).to_string(),
-                description: (*description).to_string(),
-            })
+            .filter(|suggestion| suggestion.text.to_lowercase().contains(&needle))
+            .cloned()
             .collect();
         self.selected = if self.filtered.is_empty() {
             None
@@ -130,10 +184,13 @@ impl Autocomplete {
     /// prompt.
     pub fn apply_selected(&mut self) -> Option<String> {
         let replacement = self.selected_suggestion()?.text.clone();
-        let start = self.input[..self.cursor]
-            .rfind(' ')
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let start = match self.match_on {
+            MatchOn::Word => self.input[..self.cursor]
+                .rfind(' ')
+                .map(|i| i + 1)
+                .unwrap_or(0),
+            MatchOn::WholeInput => 0,
+        };
         self.input.replace_range(start..self.cursor, &replacement);
         self.cursor = start + replacement.len();
         self.filter();
@@ -181,7 +238,7 @@ mod tests {
     #[test]
     fn typing_narrows_to_the_commands_containing_the_word() {
         let mut autocomplete = Autocomplete::new();
-        autocomplete.update_input("he", 2);
+        autocomplete.update_input("hel", 3);
         let offered: Vec<&str> = autocomplete
             .filtered_suggestions()
             .iter()
@@ -215,7 +272,7 @@ mod tests {
         autocomplete.prev();
         assert_eq!(
             autocomplete.selected_suggestion().map(|s| s.text.as_str()),
-            Some("noh"),
+            COMMANDS.last().map(|(command, _)| *command),
             "wrapped to the last command"
         );
     }
@@ -232,6 +289,38 @@ mod tests {
 
         let applied = autocomplete.apply_selected().expect("still selected");
         assert_eq!(applied, "markread", "a second Tab does not double the word");
+    }
+
+    #[test]
+    fn whole_input_matching_completes_a_previous_search() {
+        let mut autocomplete = Autocomplete::new();
+        autocomplete.set_source(
+            vec![
+                Suggestion {
+                    text: "alacritty config".into(),
+                    description: "recent search".into(),
+                },
+                Suggestion {
+                    text: "aura roadmap".into(),
+                    description: "recent search".into(),
+                },
+            ],
+            MatchOn::WholeInput,
+        );
+        autocomplete.update_input("ala", 3);
+        let offered: Vec<&str> = autocomplete
+            .filtered_suggestions()
+            .iter()
+            .map(|suggestion| suggestion.text.as_str())
+            .collect();
+        assert_eq!(offered, vec!["alacritty config"]);
+
+        let applied = autocomplete.apply_selected().expect("selected");
+        assert_eq!(
+            applied, "alacritty config",
+            "the whole query is replaced, not just the last word"
+        );
+        assert_eq!(autocomplete.cursor(), applied.len());
     }
 
     #[test]

@@ -1,0 +1,407 @@
+//! The hint bar and the keymap popup.
+//!
+//! Both answer "what can I press", one in a line at the bottom and one over
+//! the whole frame. They share `render_key`, since the bar and the popup must
+//! spell a key the same way or the help contradicts the bar it sits over.
+
+use crate::style::Styles;
+use crate::ui::{App, Tone};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+/// Width of the key column in the help popup.
+const HELP_KEY_COLUMN: usize = 12;
+
+/// How far a binding is indented under its section header.
+const HELP_INDENT: usize = 2;
+
+/// A single column reads best narrow; letting it stretch to the window would
+/// defeat the point of the centered popup.
+const HELP_MAX_WIDTH: u16 = 56;
+const HELP_MIN_WIDTH: u16 = 24;
+
+/// The key as a user would write it, for the help popup and `aura keymap`.
+pub fn render_key(key: &crate::keymap::Key) -> String {
+    match key {
+        // A bare space would render as an empty cell, which reads as "no key"
+        // rather than "press space".
+        crate::keymap::Key::Char(' ') => "space".to_string(),
+        crate::keymap::Key::Char(c) => c.to_string(),
+        crate::keymap::Key::Named(name) => name.clone(),
+        crate::keymap::Key::Modified { modifier, key } => format!("{modifier}-{key}"),
+    }
+}
+
+/// Lays the help out as one column: a section per category, each a quiet header
+/// over its `key  description` rows, with a blank line between sections.
+///
+/// One column rather than a grid. Two columns of key/value pairs read as a wall
+/// of text; a single column with air between the sections is what makes the
+/// list scannable, at the cost of being taller -- which is what the scroll in
+/// [`draw_help`] is for.
+fn help_lines(
+    groups: &[(
+        crate::keymap::Category,
+        Vec<(crate::keymap::Key, crate::keymap::Action)>,
+    )],
+    styles: &Styles,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    for (category, bindings) in groups {
+        if bindings.is_empty() {
+            continue;
+        }
+        // Air before every section but the first: the grouping is carried by the
+        // gap as much as by the header.
+        if !lines.is_empty() {
+            lines.push(Line::from(Span::raw("")));
+        }
+        lines.push(Line::from(Span::styled(
+            category.label().to_string(),
+            styles.accent,
+        )));
+
+        for (key, action) in bindings {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{:indent$}{:<key$}",
+                        "",
+                        render_key(key),
+                        indent = HELP_INDENT,
+                        key = HELP_KEY_COLUMN,
+                    ),
+                    styles.help_key,
+                ),
+                Span::styled(action.describe().to_string(), styles.help_text),
+            ]));
+        }
+    }
+
+    lines
+}
+
+pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
+    let styles = app.styles;
+    let lines = help_lines(&app.keymap.bindings_by_category(app.mode), &styles);
+    let content = lines.len() as u16;
+
+    let width = area
+        .width
+        .saturating_sub(4)
+        .clamp(HELP_MIN_WIDTH, HELP_MAX_WIDTH)
+        .min(area.width);
+    // The border eats two rows; keep a margin so the popup never touches the
+    // window edges.
+    let max_height = area.height.saturating_sub(4).max(5);
+    let height = (content + 2).min(max_height);
+
+    // The popup shows fewer rows than it has when the list is longer than the
+    // window, so it scrolls. The offset is clamped here and remembered, so a
+    // key that walks past the end stops at the end rather than drifting away.
+    let view = height.saturating_sub(2);
+    let max_scroll = content.saturating_sub(view);
+    let scroll = app.help_scroll.min(max_scroll);
+    app.help_scroll = scroll;
+    app.help_max_scroll = max_scroll;
+
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    // The title says how to scroll only when there is something to scroll to.
+    let title = if max_scroll > 0 {
+        format!(" {} mode · j/k scroll ", app.mode_label())
+    } else {
+        format!(" {} mode ", app.mode_label())
+    };
+
+    // Clear so the popup does not show the room list through its own background,
+    // and give the paragraph the surface itself so every row of text sits on an
+    // opaque fill even where the border alone would not carry one.
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(styles.surface)
+            .scroll((scroll, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(styles.focus_border)
+                    .title(Span::styled(title, styles.accent))
+                    .style(styles.surface),
+            ),
+        popup,
+    );
+}
+
+pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let mode = app.mode;
+
+    // The hints, most useful first. They are offered in order rather than all at
+    // once, so that a narrow window loses the ones nobody needed anyway.
+    let mut hints: Vec<(&str, &str)> = if app.command_line.is_some() {
+        // While the `:` line is open every ordinary key is text: the bar
+        // advertises the keys that still act instead of ones that would just
+        // type themselves into the line.
+        vec![
+            ("enter", "run"),
+            ("tab", "complete"),
+            ("up/down", "pick"),
+            ("esc", "cancel"),
+            // Ctrl-c is intercepted before the keymap, so it keeps quitting
+            // even here.
+            ("Ctrl-c", "quit"),
+        ]
+    } else {
+        vec![
+            ("i", "compose"),
+            ("/", "search"),
+            (":", "command"),
+            ("j/k", "rooms"),
+            ("?", "help"),
+            // Both are real, for different reasons. `q` is the keymap binding
+            // in Normal mode; Ctrl-c is handled before the keymap so it quits
+            // in every mode. The earlier bar showed only Ctrl-c, which reads
+            // as "the only way out is a control chord" -- and the preview
+            // banner already said `q`.
+            ("q/Ctrl-c", "quit"),
+        ]
+    };
+
+    // `n` only means "next match" while a search is active to walk; on a
+    // closed timeline the key does nothing and the hint would be a lie. An
+    // open prompt of either kind eats the keystroke as text, so the hint
+    // disappears with them. It is the last hint offered, so it is also the
+    // first one a narrow window gives back.
+    if app.search.is_none() && app.command_line.is_none() && !app.search_engine.query().is_empty() {
+        hints.push(("n", "next match"));
+    }
+
+    let label = format!(" {} ", mode.label());
+    let mut spans = vec![Span::styled(label.clone(), styles.mode(mode))];
+    // The bar survives a one-cell terminal, so nothing here may underflow: the
+    // mode label alone is already wider than a window can be.
+    let room = area.width as usize - label.width().min(area.width as usize);
+    let mut left = room;
+
+    // The message goes on the line before the hints: it is the only part of the
+    // bar that says what just happened, or what the reader still owes. Trimmed
+    // here rather than left to the terminal, which cut wherever the edge fell
+    // and left "…n'est envoyé — q pour qui" hanging off the end.
+    let message = app.status_line.as_deref().unwrap_or_default();
+    let message = if message.is_empty() {
+        String::new()
+    } else {
+        fit_words(message, room)
+    };
+    if !message.is_empty() {
+        left = room.saturating_sub(message.width() + 2);
+    }
+
+    for (key, text) in &hints {
+        // Exactly what is pushed below: the key, then " text  ", or two spaces
+        // of air for a hint with no text at all.
+        let width = key.width() + if text.is_empty() { 2 } else { text.width() + 3 };
+        if width > left {
+            // Giving up the rest of the bar rather than cutting one in half: a
+            // binding chopped by the right edge -- "q/Ctrl-c quit" arriving as
+            // "q/" -- reads as a key that does something, which is worse than a
+            // hint that is missing.
+            break;
+        }
+        spans.push(Span::styled(key.to_string(), styles.help_key));
+        if text.is_empty() {
+            spans.push(Span::styled("  ", styles.help_text));
+        } else {
+            spans.push(Span::styled(format!(" {text}  "), styles.help_text));
+        }
+        left -= width;
+    }
+
+    if !message.is_empty() {
+        spans.push(Span::raw("  "));
+        // A confirmation is grey, a complaint red, a question held in accent.
+        // Every line used to be red, which made "theme: burnt-orange" look
+        // like a failure and made the bar the wrong place to glance at.
+        let tone_style = match app.status_tone {
+            Tone::Info => styles.muted,
+            Tone::Error => styles.danger,
+            Tone::Ask => styles.accent,
+        };
+        spans.push(Span::styled(message, tone_style));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(styles.background),
+        area,
+    );
+}
+
+/// Cuts a message to the last whole word that fits in `budget`, and marks the
+/// cut.
+///
+/// The bottom bar is one line wide, and a message that stops mid-word reads as
+/// a rendering fault rather than as something that ran out of room -- the reader
+/// has no way to know there was more. An ellipsis on a word boundary says so.
+fn fit_words(line: &str, budget: usize) -> String {
+    if line.width() <= budget {
+        return line.to_string();
+    }
+    if budget <= 1 {
+        return match budget {
+            0 => String::new(),
+            _ => "…".to_string(),
+        };
+    }
+    let usable = budget - 1;
+    let mut kept = String::new();
+    for word in line.split_inclusive(' ') {
+        let candidate = format!("{kept}{word}");
+        if candidate.width() > usable {
+            break;
+        }
+        kept = candidate;
+    }
+    format!("{}…", kept.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_words;
+    use crate::ui::test_util::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn draws_the_help_popup_over_the_content() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+
+        // The popup is titled and over the content.
+        assert!(rendered.contains("normal mode"));
+        // A section header over its rows: the single-column layout kept the
+        // grouping, not flattened it.
+        assert!(
+            rendered.contains("Navigation"),
+            "expected a section header: {rendered}"
+        );
+        // Whatever fits in the window must be a real binding/description pair,
+        // not a truncated fragment.
+        assert!(
+            rendered.contains("scroll down") || rendered.contains("scroll up"),
+            "expected at least one binding description in the popup"
+        );
+    }
+
+    #[test]
+    fn help_popup_is_grouped_by_category() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+
+        // Every category that has at least one binding must appear as a
+        // header, in display order, so the popup is browsable rather than one
+        // long alphabetical list.
+        for category in crate::keymap::Category::all() {
+            assert!(
+                rendered.contains(category.label()),
+                "help should show the {} group",
+                category.label()
+            );
+        }
+    }
+
+    #[test]
+    fn help_popup_offers_to_scroll_when_the_list_overflows() {
+        // Every normal-mode binding is listed; a short terminal must clip
+        // rather than panic, and the title must say the list scrolls.
+        let mut app = app_with(vec![]);
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("j/k scroll"),
+            "title hints the scroll: {rendered}"
+        );
+        assert!(app.help_max_scroll > 0, "the list is taller than the popup");
+    }
+
+    /// The bottom bar used to run off the edge of the window and get cut by the
+    /// terminal wherever it landed: the preview banner ended in "— q pour qui",
+    /// half a word. Anything that does not fit is now trimmed at a word
+    /// boundary, with the cut marked, so the reader knows there was more.
+    #[test]
+    fn a_long_bottom_line_is_trimmed_at_a_word_boundary() {
+        // It fits: unchanged.
+        assert_eq!(fit_words("copied", 20), "copied");
+        // The last whole word goes, not the last letters of it.
+        assert_eq!(fit_words("aperçu : rien n'est envoyé", 20), "aperçu : rien…");
+        // A budget of one column buys the ellipsis and nothing else, and a
+        // budget of none buys nothing at all rather than an overflow.
+        assert_eq!(fit_words("copied", 1), "…");
+        assert_eq!(fit_words("copied", 0), "");
+    }
+
+    /// The hints are given back from the end rather than cut, because a binding
+    /// arriving in pieces -- "q/Ctrl-c quit" as "q/" -- reads as a key that does
+    /// something, which is worse than a hint that is missing.
+    #[test]
+    fn a_narrow_bottom_bar_gives_hints_back_whole() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.ask("aperçu : rien n'est envoyé");
+
+        for width in [140u16, 120, 90, 62, 40] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            terminal
+                .draw(|frame| super::draw_hint_bar(frame, &app, frame.area()))
+                .unwrap();
+            let line = buffer_text(&terminal).trim_end().to_string();
+
+            assert!(
+                !line.ends_with("q/") && !line.ends_with("qu"),
+                "width {width} ended in half a binding: {line:?}"
+            );
+            assert!(
+                !line.contains("Ctrl-c qu") || line.contains("Ctrl-c quit"),
+                "width {width} cut the quit hint: {line:?}"
+            );
+            assert!(
+                line.ends_with('…') || line.contains("aperçu : rien n'est envoyé"),
+                "width {width} cut the message mid-word: {line:?}"
+            );
+        }
+
+        // And at a normal width nothing had to be given up at all.
+        let mut terminal = Terminal::new(TestBackend::new(120, 1)).unwrap();
+        terminal
+            .draw(|frame| super::draw_hint_bar(frame, &app, frame.area()))
+            .unwrap();
+        let line = buffer_text(&terminal);
+        assert!(
+            line.contains("Ctrl-c quit") && line.contains("aperçu : rien n'est envoyé"),
+            "everything fit: {line:?}"
+        );
+    }
+}

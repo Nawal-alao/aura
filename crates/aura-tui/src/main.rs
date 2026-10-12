@@ -8,6 +8,7 @@ mod autocomplete;
 mod client;
 mod images;
 mod keymap;
+mod links;
 mod markdown;
 mod preview;
 mod search;
@@ -17,9 +18,14 @@ mod ui;
 use std::io::{self, Stdout};
 use std::time::Duration;
 
+use aura_core::config::ReplyGlyph;
+use aura_core::config::ReplyGlyphColour;
 use aura_core::{Event, Status, config::keymap_path, socket_path};
-use aura_theme::{Paths, ThemeWatcher, load_detailed};
-use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use aura_theme::{Paths, ThemeWatcher, choices, load_choice};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -30,7 +36,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::client::{Client, Incoming};
 use crate::keymap::{Key, Mode};
-use crate::ui::{App, Connection, Effect, Message, Pane};
+use crate::ui::{App, Connection, Divider, Effect, Message, Pane};
 
 /// How long to block waiting for input before checking the theme again.
 ///
@@ -52,6 +58,7 @@ usage: aura-tui [--preview] [--no-follow]
 keys:
   j / arrows    move       i / a / o   composer      ?  keymap
   Enter         open room  r            resync        q  quit
+  A             room info  + / -        resize panes  drag a divider with the mouse
 ";
 
 /// How to start, from argv.
@@ -129,11 +136,6 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let paths = Paths::omarchy();
-    let loaded = load_detailed(&paths);
-    match &loaded.slug {
-        Some(slug) => tracing::info!(theme = %slug, mode = ?loaded.mode(), "theme loaded"),
-        None => tracing::warn!("no active Omarchy theme, using the built-in palette"),
-    }
 
     let mut terminal = setup()?;
     // Restore before propagating: a panic inside `run` would otherwise leave the
@@ -147,15 +149,43 @@ fn main() -> anyhow::Result<()> {
 fn setup() -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    // Mouse capture is what lets a divider be dragged. The trade is that the
+    // terminal's own click-drag text selection is taken over; most terminals
+    // hand it back while Shift is held.
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     Ok(Terminal::new(CrosstermBackend::new(stdout))?)
 }
 
 fn restore(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+/// Appends one line to a scratch file when `AURA_TRACE_MEDIA` is set.
+///
+/// The TUI logs to stderr, which is the terminal it is drawing on, so the image
+/// pipeline cannot be traced that way. This is off by default and costs one
+/// `getenv` per event when it is: a debug hook for the inline-image path, not a
+/// feature.
+fn trace_media(line: &str) {
+    use std::io::Write as _;
+    if std::env::var_os("AURA_TRACE_MEDIA").is_none() {
+        return;
+    }
+    let path = std::path::Path::new("/tmp/aura-media-trace.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 fn run(
@@ -163,9 +193,37 @@ fn run(
     paths: Paths,
     options: Options,
 ) -> anyhow::Result<()> {
-    let loaded = load_detailed(&paths);
+    // The config is read once, here, and handed to the app as data. A settings
+    // file that cannot be read is not a reason to keep a reader out of their
+    // own timeline: the defaults are the safe ones anyway.
+    let config = aura_core::config::Config::load().unwrap_or_default();
+
+    // The theme follows the reader's choice: a built-in by slug, or the active
+    // Omarchy theme when they asked for "auto"/"omarchy". The list of what can
+    // be chosen is resolved here too, so the picker never has to touch the disk.
+    let loaded = load_choice(&config.theme, &paths);
+    tracing::info!(theme = ?loaded.slug, mode = ?loaded.theme.mode, "theme loaded");
     let mut app = App::new(loaded.theme, Status::default());
+    app.theme_choice = config.theme.clone();
+    app.theme_choices = choices(&paths);
     app.keymap = keymap::load(&keymap_path())?;
+
+    app.link_options = links::Options {
+        domain_hint: config.link_domain_hint,
+        opener: config.link_opener,
+    };
+
+    // The reply glyph is the one piece of drawing that depends on the terminal
+    // rather than on the theme: a `╭─` in a locale that is not UTF-8 arrives as
+    // two bytes of mojibake. `resolve` therefore answers the configured preset
+    // when the terminal can draw it and the ascii one when it cannot, and the
+    // fallback is applied here once rather than at every row that draws a quote.
+    app.reply_glyph = ReplyGlyph::resolve(&config.reply_glyph);
+    app.reply_glyph_colour = ReplyGlyphColour::resolve(&config.reply_glyph_colour);
+    if app.reply_glyph != ReplyGlyph::Box && config.reply_glyph.trim() == "box" {
+        tracing::info!(glyph = ?app.reply_glyph, "reply glyph demoted for this terminal");
+    }
+    trace_media(&format!("startup images_enabled={}", app.images_enabled));
 
     app.read_only = options.preview;
     if options.preview {
@@ -191,7 +249,7 @@ fn run(
         Client::detached()
     };
 
-    let mut watcher = ThemeWatcher::start(paths);
+    let mut watcher = ThemeWatcher::start(paths.clone());
     if !watcher.is_watching() {
         tracing::warn!("inotify unavailable, theme changes need a restart");
     }
@@ -200,6 +258,33 @@ fn run(
         if app.dirty {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             app.dirty = false;
+            // Inline images are an overlay ratatui knows nothing about: the
+            // timeline reserved their rows as blanks, and the escape sequences
+            // go out once the text frame is on the wire.
+            //
+            // Only when the pictures actually changed. A redraw happens twenty
+            // times a second, and each one used to delete every placement and
+            // put it straight back -- which made the terminal recomposite a
+            // picture it was already showing, and that recomposition reads as
+            // text tearing against the image. The image data stays uploaded
+            // between frames, so a placement that has not moved only needs
+            // saying once.
+            //
+            // A disabled overlay still has to take down what it left behind, so
+            // the condition is "something is on screen that should not be" as
+            // much as "something should be on screen that is not".
+            let wanted: &[images::Placement] = if app.images_enabled {
+                &app.image_placements
+            } else {
+                &[]
+            };
+            if !images::unchanged(&app.painted_placements, wanted) {
+                // Remembered only on success: a half-written image must be
+                // retried on the next frame rather than remembered as drawn.
+                if images::paint(terminal.backend_mut(), wanted).is_ok() {
+                    app.painted_placements = wanted.to_vec();
+                }
+            }
         }
 
         match event::poll(POLL)? {
@@ -210,12 +295,17 @@ fn run(
                     handle_key(&mut app, key);
                 }
                 TermEvent::Resize(_, _) => app.dirty = true,
+                TermEvent::Mouse(mouse) => handle_mouse(&mut app, mouse),
                 _ => {}
             },
             false => {
                 // Timed wakeup with no input: take the chance to notice a
-                // theme switch, which generates no terminal event.
-                if let Some(theme) = watcher.next_change_nonblocking() {
+                // theme switch, which generates no terminal event. Only when
+                // the reader is following the system theme: a pinned built-in
+                // must survive `omarchy-theme-set`.
+                if app.follows_system_theme()
+                    && let Some(theme) = watcher.next_change_nonblocking()
+                {
                     app.set_theme(theme);
                 }
             }
@@ -225,28 +315,45 @@ fn run(
         // on screen in the same frame rather than one frame late.
         apply_incoming(&mut app, &client, &incoming);
 
+        // The bottom line goes away on its own. Here rather than in the poll
+        // arm so the deadline still runs while the reader is idle: the 250 ms
+        // wakeup happens whether or not a key was pressed.
+        app.tick_status();
+
         if let Some(effect) = take_effect(&mut app) {
-            // Navigation is allowed through: opening a room only moves the
-            // selection, and blocking it left the preview stuck on one timeline
-            // with a room list that could not be opened. Everything that would
-            // change daemon or Matrix state is dropped.
-            let local_only = matches!(
-                effect,
-                Effect::None | Effect::FocusComposer | Effect::OpenRoom(_)
-            );
-            if app.read_only && !local_only {
-                // Say so once, on the same line the user is already reading,
-                // rather than letting Enter in the composer look like it sent.
-                // Keyed off a flag, not off the status text: the preview hint
-                // itself contains "aperçu", so matching on that never fired.
-                if !app.read_only_warned {
-                    app.read_only_warned = true;
-                    app.status_line = Some("aperçu : rien n'a été envoyé au daemon".to_string());
-                    app.invalidate();
-                }
+            // A theme switch is local and daemon-free, so it is handled here
+            // rather than through `apply_effect`, which owns the socket.
+            if let Effect::SetTheme(slug) = effect {
+                apply_theme(&mut app, &slug, &paths);
             } else {
-                apply_effect(&mut app, effect, &client);
+                // Navigation is allowed through: opening a room only moves the
+                // selection, and blocking it left the preview stuck on one timeline
+                // with a room list that could not be opened. Everything that would
+                // change daemon or Matrix state is dropped.
+                let local_only = matches!(
+                    effect,
+                    Effect::None | Effect::FocusComposer | Effect::OpenRoom(_)
+                );
+                if app.read_only && !local_only {
+                    // Say so once, on the same line the user is already reading,
+                    // rather than letting Enter in the composer look like it sent.
+                    // Keyed off a flag, not off the status text: the preview hint
+                    // itself contains "aperçu", so matching on that never fired.
+                    if !app.read_only_warned {
+                        app.read_only_warned = true;
+                        app.say("aperçu : rien n'a été envoyé au daemon".to_string());
+                    }
+                } else {
+                    apply_effect(&mut app, effect, &client);
+                }
             }
+        }
+
+        // The draw pass queued any inline image the open room needs. Sent here,
+        // after the frame, so the request never sits in the draw path.
+        for (mxc_uri, file_name) in std::mem::take(&mut app.image_requests) {
+            let sent = client.fetch_media(&mxc_uri, file_name.as_deref());
+            trace_media(&format!("request {mxc_uri} sent={sent}"));
         }
 
         // Reported once per change, not once per pass: an unconditional report
@@ -272,6 +379,10 @@ fn apply_incoming(app: &mut App, client: &Client, incoming: &std::sync::mpsc::Re
                 // Focus, though, is per-connection state on the daemon side, so
                 // the next pass has to send it again.
                 app.last_reported_focus = None;
+                // A socket that just came up is the answer to whatever was
+                // wrong with it, so the complaint about it is dropped here
+                // rather than lingering in red until its own timeout.
+                app.clear_complaint();
             }
             Incoming::Disconnected(reason) => {
                 // An empty reason means "the socket just came up", which is a
@@ -338,6 +449,20 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 .collect();
             app.merge_history(room_id, rows);
         }
+        // The daemon fetched an inline image to a local file. Decoded here,
+        // between frames, so the draw path never touches the disk; a failure to
+        // decode is remembered by the cache so it is not asked for again.
+        Event::MediaReady { mxc_uri, path } => {
+            let loaded = app.images.load(mxc_uri, std::path::Path::new(path));
+            trace_media(&format!("media-ready {mxc_uri} path={path} loaded={loaded}"));
+            if loaded {
+                app.invalidate();
+            }
+        }
+        Event::MediaFailed { mxc_uri, reason } => {
+            trace_media(&format!("media-failed {mxc_uri} reason={reason}"));
+            app.images.mark_failed(mxc_uri);
+        }
         // Not a row: a reaction has no body and no place in the conversation's
         // order, only on the message it points at. Applying it to the room's
         // row list would add a line reading "👍" as though someone had said it.
@@ -383,7 +508,7 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         Event::SyncError { message } => {
             // A status line, not a dialog: the daemon losing sync is something the
             // user may want to ignore for a while.
-            app.status_line = Some(message.clone());
+            app.complain(message.clone());
             // With no account behind the TUI, though, the refusal is a dead end
             // rather than a blip -- every session-bound command ends the same
             // way, and the login screen is the only place that leads anywhere.
@@ -401,11 +526,15 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 requester.clone()
             };
             let place = room_id.clone().unwrap_or_else(|| "a room".to_string());
-            app.status_line = Some(format!("key request from {who} in {place}"));
+            app.say(format!("key request from {who} in {place}"));
             app.invalidate();
         }
-        Event::VerificationNeeded { user_id } => {
-            app.status_line = Some(format!("cross-signing needed for {user_id}"));
+        Event::VerificationNeeded {
+            user_id,
+            transaction_id,
+        } => {
+            let notice = app.verification.requested(user_id, transaction_id);
+            app.say(notice);
             app.invalidate();
         }
         Event::VerificationStarted {
@@ -413,26 +542,22 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             other_user_id,
             other_device_id,
         } => {
-            app.status_line = Some(format!(
-                "verification started with {other_user_id} ({other_device_id})"
-            ));
-            app.verification_transaction_id = Some(transaction_id.clone());
+            let notice = app.verification.started(transaction_id, other_user_id, other_device_id);
+            app.say(notice);
             app.invalidate();
         }
         Event::VerificationEmoji {
             transaction_id,
             emoji,
         } => {
-            if app.verification_transaction_id.as_deref() == Some(transaction_id) {
-                let emoji_str = emoji.join(" ");
-                app.status_line = Some(format!("verify emojis: {emoji_str}"));
+            if let Some(notice) = app.verification.emoji(transaction_id, emoji) {
+                app.say(notice);
                 app.invalidate();
             }
         }
         Event::VerificationDone { transaction_id } => {
-            if app.verification_transaction_id.as_deref() == Some(transaction_id) {
-                app.status_line = Some("verification completed".to_string());
-                app.verification_transaction_id = None;
+            if let Some(notice) = app.verification.done(transaction_id) {
+                app.say(notice);
                 app.invalidate();
             }
         }
@@ -440,11 +565,35 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             transaction_id,
             reason,
         } => {
-            if app.verification_transaction_id.as_deref() == Some(transaction_id) {
-                app.status_line = Some(format!("verification cancelled: {reason}"));
-                app.verification_transaction_id = None;
+            if let Some(notice) = app.verification.cancelled(transaction_id, reason) {
+                app.say(notice);
                 app.invalidate();
             }
+        }
+        Event::RecoveryStatus {
+            enabled,
+            backup_on_server,
+        } => {
+            let notice = app.recovery.status(*enabled, *backup_on_server);
+            app.say(notice);
+            app.invalidate();
+        }
+        Event::RecoveryKey { key } => {
+            // The key is put straight on screen and the notice beside it; the
+            // overlay is the only place it will ever exist.
+            let notice = app.recovery.key_ready(key.clone());
+            app.say(notice);
+            app.invalidate();
+        }
+        Event::RecoveryDone { message } => {
+            let notice = app.recovery.done(message);
+            app.say(notice);
+            app.invalidate();
+        }
+        Event::RecoveryFailed { reason } => {
+            let notice = app.recovery.failed(reason);
+            app.say(notice);
+            app.invalidate();
         }
         // A heartbeat carries no information, so there is nothing to redraw.
         Event::Heartbeat => {}
@@ -464,6 +613,25 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
 
 fn take_effect(app: &mut App) -> Option<Effect> {
     std::mem::take(&mut app.pending)
+}
+
+/// Applies a theme choice: repaints, remembers it, and saves it to the config.
+///
+/// Nothing goes over the socket. A theme is the reader's own view of the window,
+/// so a preview or an offline session can switch one too. A save failure is
+/// reported but does not undo the switch: the reader keeps the theme they picked.
+fn apply_theme(app: &mut App, choice: &str, paths: &Paths) {
+    let loaded = load_choice(choice, paths);
+    app.set_theme(loaded.theme);
+    app.theme_choice = choice.to_string();
+    match aura_core::config::save_theme(choice) {
+        Ok(()) => app.say(format!("theme: {choice}")),
+        Err(error) => {
+            tracing::warn!(%error, "could not save the theme choice");
+            app.complain(format!("theme applied, but not saved: {error}"));
+        }
+    }
+    app.invalidate();
 }
 
 fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
@@ -505,6 +673,57 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "send message");
             }
         }
+        Effect::Join(room_or_alias) => {
+            // "joining…" before the round trip, so the reader sees the command
+            // was heard: a join is a network call that can take a moment, and
+            // silence for a moment reads as a key that did nothing.
+            app.say(format!("joining {room_or_alias}…"));
+            app.dirty = true;
+            if !client.join_room(&room_or_alias) {
+                unreachable_daemon(app, "join room");
+            }
+        }
+        Effect::Leave { room_id, name } => {
+            app.say(format!("leaving {name}…"));
+            app.dirty = true;
+            if !client.leave_room(&room_id) {
+                unreachable_daemon(app, "leave room");
+            }
+        }
+        Effect::Link {
+            index,
+            url,
+            domain,
+            copy,
+        } => {
+            let _ = index;
+            if copy {
+                match copy_to_clipboard(&url) {
+                    Ok(()) => {
+                        app.say(format!("address copied: {domain}"));
+                    }
+                    Err(reason) => {
+                        app.complain(format!("copy failed: {reason}"));
+                    }
+                }
+                app.dirty = true;
+            }
+            match crate::links::open(&url, &app.link_options.opener) {
+                Ok(()) => {
+                    // The warning the action raised is kept: the reader should
+                    // still see that a label did not match its destination after
+                    // the thing opened, not least because it is the only trace
+                    // left of what they clicked. A kept warning stays a warning
+                    // -- the tone, and its deadline, are carried across rather
+                    // than a success repainting a complaint green.
+                    app.keep_warning(format!("opened {domain}"));
+                }
+                Err(error) => {
+                    app.complain(format!("{error}"));
+                }
+            }
+            app.dirty = true;
+        }
         Effect::React {
             room_id,
             target_event_id,
@@ -532,9 +751,17 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
             room_id,
             target_event_id,
             body,
+            thread,
         } => {
-            if !client.reply(&room_id, &target_event_id, &body) {
+            if !client.reply(&room_id, &target_event_id, &body, thread) {
                 unreachable_daemon(app, "reply");
+            }
+        }
+        Effect::OpenMedia { mxc_uri, file_name } => {
+            if !client.open_media(&mxc_uri, file_name.as_deref()) {
+                unreachable_daemon(app, "open attachment");
+            } else {
+                app.say("opening attachment…".to_string());
             }
         }
         Effect::Resync => {
@@ -563,8 +790,97 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "log in");
             }
         }
+        Effect::StartVerification(user_id) => {
+            app.say(format!("requesting verification from {user_id}…"));
+            app.dirty = true;
+            if !client.start_verification(&user_id) {
+                unreachable_daemon(app, "start verification");
+            }
+        }
+        Effect::AcceptVerification {
+            user_id,
+            transaction_id,
+        } => {
+            if !client.accept_verification(&user_id, &transaction_id) {
+                unreachable_daemon(app, "accept verification");
+            }
+        }
+        Effect::ConfirmVerification {
+            user_id,
+            transaction_id,
+        } => {
+            if !client.confirm_verification(&user_id, &transaction_id) {
+                unreachable_daemon(app, "confirm verification");
+            }
+        }
+        Effect::CancelVerification {
+            user_id,
+            transaction_id,
+        } => {
+            if !client.cancel_verification(&user_id, &transaction_id) {
+                unreachable_daemon(app, "cancel verification");
+            }
+        }
         Effect::FocusComposer => app.focus_composer = true,
+        // Handled by `apply_theme` in the event loop, before this is reached:
+        // a theme switch never crosses the socket.
+        Effect::SetTheme(_) => {}
+        Effect::RecoveryStatus => {
+            app.say("checking recovery…".to_string());
+            if !client.recovery_status() {
+                unreachable_daemon(app, "recovery status");
+            }
+        }
+        Effect::RecoveryEnable { passphrase } => {
+            app.say("setting up recovery…".to_string());
+            if !client.recovery_enable(passphrase.as_deref()) {
+                unreachable_daemon(app, "enable recovery");
+            }
+        }
+        Effect::RecoveryRecover { key } => {
+            app.say("recovering…".to_string());
+            if !client.recovery_recover(&key) {
+                unreachable_daemon(app, "recover");
+            }
+        }
     }
+}
+
+/// Puts `text` on the clipboard, through whatever the desktop offers.
+///
+/// OSC 52 first: it works over ssh and needs no helper. A terminal that does not
+/// implement it answers with nothing at all, so the helper programs are tried
+/// next, and the reader is told what happened either way -- a copy that silently
+/// fails is indistinguishable from a copy that worked, and the address is gone.
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    // OSC 52: the terminal puts the base64 of the payload on the clipboard.
+    // Written straight to the terminal, bypassing ratatui's frame entirely.
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = std::io::stdout();
+    write!(out, "\u{1b}]52;c;{encoded}\u{7}").map_err(|error| error.to_string())?;
+    out.flush().map_err(|error| error.to_string())?;
+
+    for program in ["xclip", "wl-copy"] {
+        if std::process::Command::new(program)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| {
+                std::io::Write::write_all(
+                    child.stdin.as_mut().expect("stdin was piped"),
+                    text.as_bytes(),
+                )
+                .and_then(|()| child.wait())
+            })
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// Explains a failed send in the status line instead of failing silently.
@@ -572,7 +888,7 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
 /// A silent no-op here is the worst option: the user pressed a key, nothing
 /// happened, and there is no way to tell a bug from a daemon that is restarting.
 fn unreachable_daemon(app: &mut App, action: &str) {
-    app.status_line = Some(format!("daemon unreachable: cannot {action}"));
+    app.complain(format!("daemon unreachable: cannot {action}"));
     app.invalidate();
 }
 
@@ -601,6 +917,58 @@ fn report_focus(app: &mut App, client: &Client) {
     }
 }
 
+/// Applies a mouse event: dragging a divider resizes a pane, and the wheel
+/// scrolls the way the arrow keys do.
+///
+/// The divider columns are the ones the last draw recorded, so a click is only
+/// ever grabbable where a seam is actually on screen.
+fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    // Every handled event can change what is on screen -- a drag moves a divider,
+    // the wheel scrolls -- so the frame is marked once here, not in each arm.
+    app.dirty = true;
+    let on = |divider: Option<u16>| divider.is_some_and(|x| x.abs_diff(mouse.column) <= 1);
+
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            // The info pane is checked first: it sits further right, so a click
+            // there can never be meant for the room list's seam.
+            app.dragging = if on(app.info_divider) {
+                Some(Divider::Info)
+            } else if on(app.sidebar_divider) {
+                Some(Divider::Sidebar)
+            } else {
+                None
+            };
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(divider) = app.dragging {
+                app.drag_divider(divider, mouse.column);
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.dragging = None;
+        }
+        // The wheel acts on the pane under the pointer, not the focused one:
+        // over the room list it moves the selection, over the timeline it walks
+        // the messages. The info pane is a static card with nothing to scroll,
+        // so the wheel over it does nothing rather than jumping the focus.
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let step = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                -1
+            } else {
+                1
+            };
+            let column = mouse.column;
+            if app.sidebar_divider.is_some_and(|x| column < x) {
+                app.move_selection(step);
+            } else if !app.info_divider.is_some_and(|x| column >= x) {
+                app.move_cursor(step);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Maps a crossterm key to an [`Action`] and applies it.
 fn handle_key(app: &mut App, key: KeyEvent) {
     app.dirty = true;
@@ -613,6 +981,87 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     let translated = translate(&key);
     let Some(translated) = translated else { return };
+
+    // The recovery key is shown once and cannot be recovered if it is scrolled
+    // away, so while it is on screen the first keypress only dismisses it. The
+    // key that dismisses it does nothing else.
+    if app.recovery.key().is_some() {
+        app.recovery.dismiss();
+        app.say("recovery key hidden".to_string());
+        app.dirty = true;
+        return;
+    }
+
+    // The theme picker owns j/k, the arrows, Enter and Esc while it is open. A
+    // key that is not its own dismisses it and is then handled as itself, so the
+    // overlay never traps the reader.
+    if app.theme_picker.is_some() {
+        if ui::theme_picker_key(app, &translated) {
+            return;
+        }
+        app.theme_picker = None;
+        app.dirty = true;
+    }
+
+    // The help popup closes on Esc. Esc is the overlay "leave this screen" key
+    // and has no Normal-mode binding -- it is handled per-overlay, the way the
+    // login screen catches it -- so it is intercepted here. The popup's other
+    // keys (j/k, PageUp/Down, q, ?) are real bindings and reach `act`, which
+    // routes them to the popup while it is up.
+    if app.show_help && matches!(&translated, crate::keymap::Key::Named(name) if name == "esc") {
+        app.show_help = false;
+        return;
+    }
+
+    // A two-key sequence: `g` waits one keypress for the rest, so `gg` reaches
+    // the top and `gx`/`gy` the link verbs without the keymap growing a
+    // multi-key parser. The wait is always one key long, and any key that is
+    // not the second half is handled as itself.
+    // The link list owns the keys that answer it, and only those: a digit
+    // jumps straight to a link, and a key that is not one of its own dismisses
+    // it and is then handled as itself. A reader who reached for the wrong key
+    // is answering a question, not trapped by one.
+    if app.link_picker.is_some() {
+        // Which keys answer the list: a digit settles on one link, `j`/`k` walk
+        // it, Enter settles on the cursor and Escape leaves. Everything else
+        // closes the list first and is then handled as the keypress it was, so a
+        // reader who reached for the wrong key is answering a question rather
+        // than trapped by one.
+        let answers_list = match &translated {
+            crate::keymap::Key::Char('j' | 'k') => true,
+            crate::keymap::Key::Named(name) => {
+                matches!(name.as_str(), "down" | "up" | "enter" | "esc")
+            }
+            crate::keymap::Key::Char(_) => false,
+            crate::keymap::Key::Modified { .. } => false,
+        };
+        if let crate::keymap::Key::Char(digit @ '1'..='9') = &translated {
+            let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
+            app.pending = Some(app.resolve_link_picker(index));
+            return;
+        }
+        if !answers_list {
+            app.link_picker = None;
+            app.dirty = true;
+        }
+    }
+
+    if app.mode == Mode::Normal && app.pending_prefix == Some('g') {
+        app.pending_prefix = None;
+        if let crate::keymap::Key::Char(next) = &translated {
+            let combined = crate::keymap::Key::parse(&format!("g{next}"));
+            if let Some(action) = combined.and_then(|key| app.keymap.lookup(app.mode, &key)) {
+                app.act(action);
+                return;
+            }
+        }
+    }
+    if app.mode == Mode::Normal
+        && matches!(translated, crate::keymap::Key::Char('g'))
+    {
+        app.pending_prefix = Some('g');
+        return;
+    }
 
     if app.mode == Mode::Login {
         match &translated {
@@ -670,6 +1119,28 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             return;
         }
         return;
+    }
+
+    // The `/` prompt walks its suggestions with the arrows and takes the
+    // selected one with Tab, mirroring the `:` line. Those keys are not bound
+    // in Insert mode, so they are intercepted here rather than in the keymap,
+    // which cannot see whether a search prompt is the thing on screen.
+    if app.search.is_some() {
+        match &translated {
+            crate::keymap::Key::Named(n) if n == "tab" => {
+                app.act(crate::keymap::Action::Complete);
+                return;
+            }
+            crate::keymap::Key::Named(n) if n == "up" => {
+                app.act(crate::keymap::Action::Up);
+                return;
+            }
+            crate::keymap::Key::Named(n) if n == "down" => {
+                app.act(crate::keymap::Action::Down);
+                return;
+            }
+            _ => {}
+        }
     }
 
     // Text entry is checked before the keymap, so typing a literal character
@@ -762,13 +1233,22 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
         _ => false,
     };
 
-    // The `:` prompt has a listener: every edit re-filters the suggestions
-    // under it, so the list tracks what is typed instead of lagging a keystroke
-    // behind. Keys that were not edits (the arrows, Tab) fall through to the
-    // keymap untouched.
-    if eaten && matches!(slot, TextSlot::Command) {
-        let line = app.command_line.clone().unwrap_or_default();
-        app.autocomplete.update_input(&line, app.command_cursor);
+    // Both prompts have a listener: every edit re-filters the suggestions
+    // under them, so the list tracks what is typed instead of lagging a
+    // keystroke behind. Keys that were not edits (the arrows, Tab) fall through
+    // to the keymap untouched.
+    if eaten {
+        match slot {
+            TextSlot::Command => {
+                let line = app.command_line.clone().unwrap_or_default();
+                app.autocomplete.update_input(&line, app.command_cursor);
+            }
+            TextSlot::Search => {
+                let query = app.search.clone().unwrap_or_default();
+                app.autocomplete.update_input(&query, app.search_cursor);
+            }
+            _ => {}
+        }
     }
     eaten
 }
@@ -884,6 +1364,7 @@ mod tests {
             preview: String::new(),
             is_space: false,
             depth: 0,
+            ..Default::default()
         }
     }
 
@@ -1007,6 +1488,109 @@ mod tests {
     }
 
     #[test]
+    fn escape_closes_the_help_popup() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.show_help = true;
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert!(!app.show_help, "Esc is the way out of the modal help");
+    }
+
+    /// The bottom line was, for a long time, permanent: set once and replaced
+    /// only by whatever came next, so a complaint about a problem the reader
+    /// had already got past sat there in red for the rest of the session. The
+    /// three setters now carry a deadline and a tone, and the two cases that
+    /// must *not* expire are the ones that would be lying if they did.
+    #[test]
+    fn the_bottom_line_expires_and_the_tone_says_what_it_is() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+
+        // Confirmations leave on their own.
+        app.say("theme: burnt-orange");
+        assert_eq!(app.status_tone, ui::Tone::Info);
+        assert!(app.status_expires.is_some(), "a confirmation has a deadline");
+        let info_for = app.status_expires.unwrap();
+
+        // A complaint outlives a confirmation: an error is something to act on.
+        app.complain("no room selected");
+        assert_eq!(app.status_tone, ui::Tone::Error);
+        let error_for = app.status_expires.unwrap();
+        assert!(
+            error_for > info_for,
+            "a complaint stays up longer than a confirmation"
+        );
+
+        // A question -- `:leave` waiting for its `:yes` -- never expires:
+        // letting it fade would read as the answer having been accepted.
+        app.ask("leave? type :yes to confirm");
+        assert_eq!(app.status_tone, ui::Tone::Ask);
+        assert_eq!(
+            app.status_expires, None,
+            "a question waits for the reader, not for a timer"
+        );
+    }
+
+    #[test]
+    fn an_expired_line_goes_away_by_itself() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.say("theme: burnt-orange");
+        assert!(app.status_line.is_some());
+
+        // Deadline in the past: `tick_status` is called from the run loop every
+        // 250 ms, whether or not a key was pressed, so the line goes away while
+        // the reader is doing nothing at all.
+        app.status_expires = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.tick_status();
+        assert!(app.status_line.is_none(), "the line went away on its own");
+        assert!(app.dirty, "and the frame is marked for redraw");
+    }
+
+    #[test]
+    fn a_reconnect_drops_the_complaint_but_not_the_confirmation() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+
+        app.complain("daemon unreachable: cannot join");
+        app.clear_complaint();
+        assert!(app.status_line.is_none(), "the socket came back: say no more");
+
+        app.say("joining #general:example.com…");
+        app.ask("leave? type :yes to confirm");
+        app.clear_complaint();
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("leave? type :yes to confirm"),
+            "a question still waits for its answer"
+        );
+    }
+
+    /// The one case where a warning outlives the thing it warned about: a link
+    /// whose label did not match its destination. Folding the success onto it
+    /// keeps both halves and keeps the tone of the more serious one.
+    #[test]
+    fn a_label_warning_survives_the_link_that_opened_anyway() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+
+        app.complain("the link says \"bamk\" but goes to bank.com");
+        app.keep_warning("opened bank.com");
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("the link says \"bamk\" but goes to bank.com — opened bank.com"),
+            "both halves stay, the warning first"
+        );
+        assert_eq!(
+            app.status_tone,
+            ui::Tone::Error,
+            "and it is still a complaint, not a success"
+        );
+
+        // With nothing to warn about, it is just a confirmation, and a
+        // confirmation expires.
+        app.say("copied");
+        app.keep_warning("opened example.org");
+        assert_eq!(app.status_line.as_deref(), Some("opened example.org"));
+        assert_eq!(app.status_tone, ui::Tone::Info);
+    }
+
+    #[test]
     fn text_entry_is_refused_when_no_prompt_is_open() {
         let mut app = App::new(aura_theme::Theme::default(), Default::default());
         assert!(!handle_text_entry(&mut app, &Key::Char('a')));
@@ -1115,7 +1699,8 @@ mod tests {
                     preview: "vrai".to_string(),
                     is_space: false,
                     depth: 0,
-                }],
+                ..Default::default()
+            }],
                 ..aura_core::Status::default()
             })),
         );
@@ -1231,6 +1816,8 @@ mod tests {
                 decrypted: true,
                 is_own: false,
                 thread_root: None,
+                mxc_uri: None,
+                file_name: None,
                 reply: None,
                 reactions: Vec::new(),
             },

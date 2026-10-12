@@ -1,0 +1,1195 @@
+//! The conversation pane: the messages of the open room and how they read.
+//!
+//! One message is a row of columns -- clock, sender, body -- with day separators
+//! opening a block and a run from one person sharing a header. The renderer is
+//! width-aware (it wraps and reserves room for inline images) but can also run
+//! plain, the shape the tests pin. Links are collected as they are drawn so a
+//! click can be resolved back to its target.
+
+use std::collections::VecDeque;
+
+use aura_core::config::ReplyGlyph;
+use aura_core::config::ReplyGlyphColour;
+use aura_theme::Theme;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::images::{Geometry, ImageCache};
+use crate::markdown::{LinkDisplay, markdown_to_lines_with_links, plain_first_line};
+use crate::style::Styles;
+use crate::ui::{App, Message, Pane, Reaction, selected_messages};
+
+pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
+    // Ask for the open room's images before borrowing the rest of the app; a
+    // room switch is exactly when the new room's photos should start loading.
+    app.request_visible_images();
+    let styles = &app.styles;
+    let focused = app.pane == Pane::Timeline;
+
+    let border = if focused {
+        styles.focus_border
+    } else {
+        styles.normal_border
+    };
+    let title = match app.selected() {
+        Some(room) => format!(" {} ", room.name),
+        None => " timeline ".to_string(),
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(border)
+        .title(Span::styled(title, styles.muted))
+        .style(styles.background);
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Real messages when the daemon has sent any, and the room's preview
+    // otherwise. The fallback matters for a TUI that attaches mid-sync: showing
+    // "no messages yet" for a room with forty unread would read as data loss,
+    // and the preview is already in the status the daemon published.
+    let available = inner.height as usize;
+    let text_width = inner.width as usize;
+
+    let mut links = LinkCollection::new(LinkDisplay {
+        domain_hint: app.link_options.domain_hint,
+    });
+    let (body, cursor_line, slots) = match selected_messages(app) {
+        Some(messages) if !messages.is_empty() => render_timeline(
+            messages,
+            styles,
+            &app.theme,
+            available,
+            RenderOptions {
+                width: text_width,
+                date_separators: true,
+                group_senders: true,
+                reserve_images: app.images_enabled,
+                reply_glyph: app.reply_glyph,
+                reply_glyph_colour: app.reply_glyph_colour,
+            },
+            if app.images_enabled {
+                Some(&app.images)
+            } else {
+                None
+            },
+            app.cursor.as_deref(),
+            app.search_engine.query(),
+            &mut links,
+        ),
+        _ => {
+            (
+                match app.selected() {
+                    // Aligned to the same gutter as a real message row, so the text starts
+                    // where the timeline would have started. The label used to be the bare
+                    // word "preview", which read as a sender name and collided with the
+                    // "preview" connection indicator in the header.
+                    Some(room) if !room.preview.is_empty() => {
+                        let blank = Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint);
+                        let label = Span::styled(
+                            format!("{:<SENDER_COLUMNS$}  ", "last message"),
+                            styles.muted,
+                        );
+                        let text = Span::styled(room.preview.clone(), styles.foreground);
+                        vec![Line::from(vec![blank, label, text])]
+                    }
+                    Some(_) => vec![Line::from(Span::styled(
+                        "no messages yet — scroll up once the daemon catches up",
+                        styles.faint,
+                    ))],
+                    None => vec![Line::from(Span::styled(
+                        "select a room on the left",
+                        styles.faint,
+                    ))],
+                },
+                None,
+                Vec::new(),
+            )
+        }
+    };
+
+    // While scrolled back, skip the newest lines off the top. Scrollback counts
+    // backwards from the bottom, so the window walks toward older messages.
+    // A pane shorter than its own content still has to draw something, so the
+    // window start is clamped rather than allowed to underflow.
+    let window = body.len().min(available);
+    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let start = body.len() - window - skipped;
+
+    // A motion can leave the cursor outside the window: a page hop, a jump to
+    // oldest or newest, or a `j`/`k` that runs while the selection sits at an
+    // edge. The window height only exists here, in the render pass, so this is
+    // the one place the view re-anchors on the cursor -- and it is gated by a
+    // flag latched by the motion itself, so a plain scroll or an arriving
+    // message never yanks the view around on its own.
+    if app.view_follows_cursor && window > 0 {
+        if let Some(line) = cursor_line {
+            if line < start {
+                // Cursor above the window: pull the view up to it, cursor on
+                // the top line.
+                app.scrollback = (body.len() - window - line) as u16;
+            } else if line >= start + window {
+                // Cursor below the window: push the view down to it, cursor on
+                // the bottom line. `start + window` is the row after the last
+                // visible one, so a cursor at the very bottom edge already sits
+                // inside the window and needs no fix.
+                let anchored = line
+                    .saturating_add(1)
+                    .saturating_sub(window)
+                    .min(body.len().saturating_sub(window));
+                app.scrollback = (body.len() - window - anchored) as u16;
+            }
+        }
+        // Consumed here, whether or not the cursor needed moving: the motion
+        // that latched it has already been answered.
+        app.view_follows_cursor = false;
+    }
+    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let start = body.len() - window - skipped;
+
+    // The cursor's line, patched into the visible window so a selection that
+    // scrolled out of view simply stops being highlighted rather than dragging
+    // the view around. Only the selected message's own line is styled; the rows
+    // around it keep their normal foreground so the conversation stays readable.
+    let mut visible: Vec<Line> = body.into_iter().skip(start).take(window).collect();
+    if let Some(line) = cursor_line
+        .and_then(|index| index.checked_sub(start))
+        .filter(|&i| i < visible.len())
+    {
+        let style = if focused {
+            styles.selection_focused
+        } else {
+            styles.selection
+        };
+        for span in &mut visible[line].spans {
+            span.style = span.style.patch(style);
+        }
+    }
+    // Rebuild the image overlay for this frame. A reserved row only exists in
+    // the window when it is on screen; the pane's origin converts the row into
+    // an absolute cell, which is what the Kitty escape positions by.
+    app.image_placements.clear();
+    for slot in &slots {
+        let Some((top_row, rows_here)) = visible_slice(slot.line, slot.rows, start, window) else {
+            continue;
+        };
+        let y = inner.y + (slot.line + top_row as usize).saturating_sub(start) as u16;
+        let x = inner.x + PREFIX_COLUMNS as u16;
+        if let Some(placement) = app.images.placement(
+            &slot.mxc_uri,
+            Geometry {
+                x,
+                y,
+                cols: slot.cols,
+                rows: slot.rows,
+                top_row,
+                rows_here,
+            },
+        ) {
+            app.image_placements.push(placement);
+        }
+    }
+
+    frame.render_widget(Paragraph::new(visible).style(styles.background), inner);
+
+    // The links the render found become the app's, so a keypress later does not
+    // have to parse the message again to learn where its links were.
+    app.links = links.take();
+}
+
+/// The pick list a reader chooses one of several links from.
+///
+/// Drawn over the timeline, because it is a question about a line that is
+/// already on screen and a reader should not have to remember what they were
+/// looking at to answer it.
+pub(crate) fn draw_link_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let Some(picker) = &app.link_picker else {
+        return;
+    };
+
+    let rows = picker.links.len().min(8) as u16 + 2;
+    let height = rows.min(area.height);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(styles.focus_border)
+        .title(Span::styled(" open which link? ", styles.muted))
+        .style(styles.surface);
+    let area = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(height),
+        width: area.width,
+        height,
+    };
+    let inner = block.inner(area);
+    // Cleared before the block: the picker spans the full width over both
+    // panes, and a block only restyles the cells under it -- the pane borders
+    // and the tree rails would otherwise stay drawn straight through the popup.
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let items: Vec<ListItem> = picker
+        .links
+        .iter()
+        .take(8)
+        .enumerate()
+        .map(|(index, link)| {
+            let marker = if index == picker.cursor { "->" } else { "  " };
+            let domain = link.domain();
+            ListItem::new(Line::from(vec![
+                Span::styled(marker, styles.accent),
+                Span::raw(" "),
+                Span::styled(format!("{} ", index + 1), styles.faint),
+                Span::styled(
+                    crate::links::sanitize(&link.label)
+                        .chars()
+                        .take(inner.width as usize / 2)
+                        .collect::<String>(),
+                    if index == picker.cursor {
+                        styles.link
+                    } else {
+                        styles.foreground
+                    },
+                ),
+                Span::styled(format!(" ({domain})"), styles.link_domain),
+            ]))
+        })
+        .collect();
+    frame.render_widget(List::new(items), inner);
+}
+
+/// The slice of an image that falls inside the visible window, as
+/// `(rows_above_the_slice, rows_in_the_slice)`.
+///
+/// The window covers body rows `[start, start + window)`, the image covers
+/// `[line, line + rows)`. What is left after cutting away the rows the pane has
+/// already scrolled past is what gets drawn, and only that: an image mostly off
+/// screen is still a full-scale image with a slice missing, never the whole
+/// picture squeezed into the rows that happen to remain. `None` means none of
+/// the image is in the window -- either it has scrolled out above, or it has not
+/// arrived at the bottom yet.
+pub(crate) fn visible_slice(
+    line: usize,
+    rows: u16,
+    start: usize,
+    window: usize,
+) -> Option<(u16, u16)> {
+    if window == 0 || rows == 0 {
+        return None;
+    }
+    let first = line.max(start);
+    let last = (line + rows as usize).min(start + window);
+    if first >= last {
+        return None;
+    }
+    Some(((first - line) as u16, (last - first) as u16))
+}
+
+/// How many attachments a single draw may ask the daemon to fetch. A backfilled
+/// room can hold hundreds of photos, and the IPC channel they share also carries
+/// the conversation.
+pub(crate) const IMAGE_REQUESTS_PER_DRAW: usize = 24;
+
+/// Width of the sender column, so message bodies all start at the same column.
+pub(crate) const SENDER_COLUMNS: usize = 12;
+/// Width of the clock column: "HH:MM" plus the gap after it.
+pub(crate) const CLOCK_COLUMNS: usize = 5;
+
+/// Pads or truncates to `width` display columns.
+pub(crate) fn pad_to(text: &str, width: usize) -> String {
+    if text.chars().count() >= width {
+        return text
+            .chars()
+            .take(width.saturating_sub(1))
+            .collect::<String>()
+            + "…";
+    }
+    format!("{text}{}", " ".repeat(width - text.chars().count()))
+}
+
+/// Wall-clock time of a message, as `HH:MM` in the user's local time.
+///
+/// Local, not UTC: a chat client showing UTC is off by hours for most of the
+/// world and reads as a bug immediately. `localtime_r` because `SystemTime`
+/// knows nothing about zones and a date library is more than this needs.
+///
+/// The date is deliberately omitted. A session is read in one sitting, and being
+/// able to place a message in the conversation matters more than "yesterday at
+/// 23:40"; the room list carries the relative age when it is needed.
+///
+/// A timestamp of 0 means "unknown" from the daemon, so it renders as dashes
+/// rather than as 1970.
+pub(crate) fn clock_label(timestamp: u64) -> String {
+    if timestamp == 0 {
+        return "--:--".to_string();
+    }
+
+    #[cfg(unix)]
+    {
+        let seconds = timestamp as libc::time_t;
+        let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+        // Null is deliberately not checked: localtime_r only returns null for
+        // out-of-range values, and a bad clock must not crash the renderer.
+        if unsafe { libc::localtime_r(&seconds, &mut parts) }.is_null() {
+            return utc_label(timestamp);
+        }
+        format!("{:02}:{:02}", parts.tm_hour, parts.tm_min)
+    }
+
+    #[cfg(not(unix))]
+    {
+        utc_label(timestamp)
+    }
+}
+
+pub(crate) fn utc_label(timestamp: u64) -> String {
+    format!(
+        "{:02}:{:02}",
+        (timestamp / 3600) % 24,
+        (timestamp / 60) % 60
+    )
+}
+
+/// Reactions grouped by key, in first-seen order, with a count.
+///
+/// Grouped rather than listed: three people reacting 👍 is one glyph with a
+/// number, not three identical emoji in a row. Order is first-seen rather than
+/// alphabetical so the line does not reorder itself when a new key arrives.
+pub(crate) fn reaction_summary(reactions: &[Reaction]) -> Vec<(&str, usize)> {
+    let mut grouped: Vec<(&str, usize)> = Vec::new();
+
+    for reaction in reactions {
+        match grouped
+            .iter_mut()
+            .find(|(key, _)| *key == reaction.key.as_str())
+        {
+            Some((_, count)) => *count += 1,
+            None => grouped.push((&reaction.key, 1)),
+        }
+    }
+
+    grouped
+}
+
+/// The line a reply opens with: `author: "first line of the quoted message"`.
+///
+/// A reply's reference line, resolved into the two things it is drawn from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplyQuote {
+    /// Who wrote the quoted message. Never cut: a reader scanning the quote for
+    /// "is this aimed at me" reads the name first.
+    pub(crate) author: String,
+    /// What they said, already stripped of markdown and cut to its first line.
+    pub(crate) body: String,
+}
+
+/// Resolved against the rows on screen first: a reply sent by this client
+/// carries no fallback text, and the message it answers is almost always the
+/// row just above it. The daemon-parsed fallback covers the other case -- a
+/// reply whose target was never backfilled, or fell out of history.
+///
+/// A target that failed to decrypt is not quoted: its body is a placeholder,
+/// and the fallback the *sending* client wrote (which decrypts as part of this
+/// reply) is the only readable text left.
+pub(crate) fn reply_quote(message: &Message, messages: &VecDeque<Message>) -> Option<ReplyQuote> {
+    let context = message.reply.as_ref()?;
+
+    let target = messages
+        .iter()
+        .find(|row| row.event_id == context.in_reply_to)
+        .filter(|row| row.decrypted);
+
+    let (author, body) = match target {
+        Some(target) => (
+            if target.is_own {
+                "you".to_string()
+            } else {
+                target.sender.clone()
+            },
+            target.body.clone(),
+        ),
+        None => (
+            context.author.clone().unwrap_or_default(),
+            context.body.clone().unwrap_or_default(),
+        ),
+    };
+
+    let quoted = plain_first_line(&body);
+    let quote = ReplyQuote {
+        author,
+        body: quoted,
+    };
+    if quote.author.is_empty() && quote.body.is_empty() {
+        return None;
+    }
+    Some(quote)
+}
+
+/// How many rows a reply's reference line may occupy.
+///
+/// Two is what a quote needs to be recognisable as a quote and still leave the
+/// answer most of the pane. Past that it is a message of its own, and quoting it
+/// in full buries the reply.
+pub(crate) const QUOTE_LINES: usize = 2;
+
+/// The rows a reply's reference line is drawn on: at most [`QUOTE_LINES`].
+///
+/// The author's name is never cut. Only the quoted text is rationed, and the
+/// closing quote mark is part of the layout rather than of the text, so a quote
+/// that does not fit ends on an ellipsis at the end of the last row instead of
+/// being chopped flat at the pane's edge. Every measurement is in display
+/// cells, so a wide glyph or an emoji is never halved.
+///
+/// The glyph that opens the quote and the rail that carries a continuation are
+/// drawn by the caller's choice ([`ReplyGlyph`]), so the two rows are laid out
+/// from *those* widths rather than from a hardcoded column: a `╭─` is two cells
+/// wide and a `>` is one, and a continuation that ignored the difference would
+/// start its text a column away from the text it is continuing.
+pub(crate) fn quote_rows(
+    quote: &ReplyQuote,
+    author_style: Style,
+    glyph_style: Style,
+    glyph: &ReplyGlyph,
+    styles: &Styles,
+    body_width: usize,
+) -> Vec<Line<'static>> {
+    let gutter = " ".repeat(PREFIX_COLUMNS);
+    let opener = glyph.glyph();
+    let rail = glyph.rail();
+
+    // The text starts after the glyph and one space, on both rows: that is what
+    // lines up a continuation under the line it continues. The rail is drawn
+    // under the *start* of the glyph -- the `╭` of `╭─` -- so the words below
+    // line up with the words above, and the air between the rail and the text is
+    // whatever is left over from the glyph's own width.
+    let text_column = UnicodeWidthStr::width(opener) + 1;
+    let continuation_lead = text_column.saturating_sub(UnicodeWidthStr::width(rail));
+
+    let available = if body_width > 0 {
+        body_width.saturating_sub(text_column)
+    } else {
+        usize::MAX
+    };
+
+    // The author is reserved whole; the closing mark is always drawn, and the
+    // ellipsis is only drawn when there is more to say.
+    let author_span = if quote.author.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            Span::styled(quote.author.clone(), author_style),
+            Span::styled(": ", styles.quote),
+        ]
+    };
+    let lead_width: usize = author_span
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+
+    let opening = Span::styled("\"", styles.quote);
+    let closing = Span::styled("\"", styles.quote);
+    let ellipsis = Span::styled("\u{2026}", styles.quote);
+
+    let first_room = available.saturating_sub(lead_width + 1);
+    let (first, rest) = take_display_chars(&quote.body, first_room);
+    let mut rows: Vec<Line<'static>> = Vec::with_capacity(QUOTE_LINES);
+
+    let mut first_line = Vec::with_capacity(4);
+    first_line.push(Span::raw(gutter.clone()));
+    first_line.push(Span::styled(opener.to_string(), glyph_style));
+    first_line.push(Span::raw(" "));
+    first_line.extend(author_span);
+    first_line.push(opening);
+    if rest.is_empty() {
+        // It fits: one row, closing mark and all.
+        first_line.push(Span::styled(first, styles.quote));
+        first_line.push(closing);
+        rows.push(Line::from(first_line));
+        return rows;
+    }
+    first_line.push(Span::styled(first, styles.quote));
+    rows.push(Line::from(first_line));
+
+    // The second row: the rail keeps the block together, and the ellipsis says
+    // the quote went on rather than the pane having cut it off mid-sentence.
+    //
+    // A split that lands on a space leaves that space at the head of the
+    // continuation. Dropping it keeps the words lined up under the first row's
+    // text -- a leading space would push every one of them a column right and
+    // read as a ragged block -- and the character it frees is one the second
+    // row has room for anyway, since it reserves two.
+    let second_room = available.saturating_sub(2);
+    let (second, still_rest) = take_display_chars(rest.trim_start(), second_room);
+    let mut second_line = vec![
+        Span::raw(format!("{gutter}{rail}{}", " ".repeat(continuation_lead))),
+        Span::styled(second, styles.quote),
+    ];
+    if !still_rest.is_empty() {
+        second_line.push(ellipsis);
+    }
+    second_line.push(closing);
+    rows.push(Line::from(second_line));
+    rows
+}
+
+/// The most leading characters of `text` that fit in `width` display cells, and
+/// whatever follows them.
+///
+/// Splits on character boundaries and measures cells, so a wide glyph or an
+/// emoji is never cut in half -- which is what a byte slice would do, and what
+/// turns a quoted message into mojibake.
+pub(crate) fn take_display_chars(text: &str, width: usize) -> (String, String) {
+    if width == 0 {
+        return (String::new(), text.to_string());
+    }
+    let mut used = 0usize;
+    for (index, ch) in text.char_indices() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + char_width > width {
+            return (text[..index].to_string(), text[index..].to_string());
+        }
+        used += char_width;
+    }
+    (text.to_string(), String::new())
+}
+
+/// The list a reader picks one of several links from.
+///
+/// A message can carry more than one, and opening the wrong one is worse than
+/// being asked. The list is numbered so a digit jumps straight to it, and the
+/// cursor is an index for `j`/`k`.
+#[derive(Debug, Clone)]
+pub(crate) struct LinkPicker {
+    pub links: Vec<crate::links::Link>,
+    pub cursor: usize,
+    /// Whether the chosen link will be opened or copied.
+    pub copy: bool,
+}
+
+/// Where the links a render pass finds are put.
+///
+/// Owned rather than borrowed so the test entry points can pass a scratch
+/// buffer with one token and ignore it, and so the real render pass can read
+/// what it found without a copy. A render that only draws a label has thrown
+/// away the address, and a keypress later then has nothing to act on.
+#[derive(Debug, Default)]
+pub(crate) struct LinkCollection {
+    pub(crate) urls: Vec<crate::links::Link>,
+    /// How the domain beside a link is drawn. Absent means the default.
+    pub(crate) display: Option<crate::markdown::LinkDisplay>,
+}
+
+impl LinkCollection {
+    /// A collection the caller reads afterwards.
+    pub fn new(display: crate::markdown::LinkDisplay) -> Self {
+        Self {
+            urls: Vec::new(),
+            display: Some(display),
+        }
+    }
+
+    /// The links found, in the order they appear.
+    pub fn take(&mut self) -> Vec<crate::links::Link> {
+        std::mem::take(&mut self.urls)
+    }
+
+    /// How the domain beside a link is drawn.
+    fn display(&self) -> crate::markdown::LinkDisplay {
+        self.display.unwrap_or_default()
+    }
+}
+
+/// Renders one message body, with its links.
+///
+/// The narrow seam the link tests need: a body in, lines and links out, with no
+/// timeline, no header and no clipping got in the way.
+#[cfg(test)]
+pub fn render_body_with_links(markdown: &str) -> (Vec<Line<'static>>, Vec<crate::links::Link>) {
+    let theme = aura_theme::Theme::default();
+    let styles = crate::style::Styles::new(&theme);
+    let mut links = LinkCollection::new(LinkDisplay { domain_hint: true });
+    let lines = markdown_to_lines_with_links(markdown, &theme, &links.display(), &mut links.urls);
+    (lines, links.take())
+}
+
+/// Fixed prefix: clock (5) + sender (12) plus the gaps between the columns.
+pub(crate) const PREFIX_COLUMNS: usize = CLOCK_COLUMNS + SENDER_COLUMNS + 3;
+
+/// How close two messages must be to share one header. Five minutes keeps a
+/// back-and-forth as one block while a fresh topic starts fresh.
+pub(crate) const GROUP_WINDOW: u64 = 5 * 60;
+
+/// A place in the rendered lines that an inline image fills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageSlot {
+    /// Index into the returned lines where the image begins.
+    pub(crate) line: usize,
+    pub(crate) mxc_uri: String,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+}
+
+/// Knobs that turn the plain renderer into the one a real pane uses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RenderOptions {
+    /// Text columns available to the timeline, border excluded. Zero means "no
+    /// wrap" -- the mode the unit tests and fixtures use, where no terminal
+    /// width exists.
+    pub(crate) width: usize,
+    pub(crate) date_separators: bool,
+    pub(crate) group_senders: bool,
+    pub(crate) reserve_images: bool,
+    /// Which glyph opens a quoted message and carries its continuation.
+    pub(crate) reply_glyph: ReplyGlyph,
+    /// What colour the reply glyphs are drawn in.
+    pub(crate) reply_glyph_colour: ReplyGlyphColour,
+}
+
+impl RenderOptions {
+    /// No width, no decoration: the shape the unit tests use.
+    #[cfg(test)]
+    const PLAIN: Self = Self {
+        width: 0,
+        date_separators: false,
+        group_senders: false,
+        reserve_images: false,
+        reply_glyph: ReplyGlyph::Box,
+        reply_glyph_colour: ReplyGlyphColour::Sender,
+    };
+}
+
+/// Renders messages without the width-dependent adornments.
+///
+/// Kept as the plain entry point so the render tests stay about the text and
+/// not about a terminal's width; the timeline itself calls [`render_timeline`].
+#[cfg(test)]
+pub(crate) fn render_messages(
+    messages: &VecDeque<Message>,
+    styles: &Styles,
+    theme: &Theme,
+    height: usize,
+    cursor: Option<&str>,
+    search_query: &str,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let mut discarded = LinkCollection::default();
+    let (lines, cursor_line, _slots) = render_timeline(
+        messages,
+        styles,
+        theme,
+        height,
+        RenderOptions::PLAIN,
+        None,
+        cursor,
+        search_query,
+        &mut discarded,
+    );
+    (lines, cursor_line)
+}
+
+/// Formats messages into styled lines, newest last, plus the inline images they
+/// reserve room for.
+///
+/// A body is one line per source line by default; when a width is supplied it is
+/// word-wrapped, with the continuation lines indented to the body column so they
+/// read as one message rather than several. Day separators open a new block of
+/// the conversation and a run of messages from one person shares a header, so a
+/// busy room is scannable without every row repeating a name and a clock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_timeline(
+    messages: &VecDeque<Message>,
+    styles: &Styles,
+    theme: &Theme,
+    height: usize,
+    options: RenderOptions,
+    images: Option<&ImageCache>,
+    cursor: Option<&str>,
+    search_query: &str,
+    links: &mut LinkCollection,
+) -> (Vec<Line<'static>>, Option<usize>, Vec<ImageSlot>) {
+    let mut lines = Vec::new();
+    let mut cursor_line = None;
+    let mut slots: Vec<ImageSlot> = Vec::new();
+
+    // Blank gutter matching "HH:MM " plus the padded sender field and its gap.
+    let indent = " ".repeat(PREFIX_COLUMNS);
+    let indent_span = Span::styled(indent.clone(), styles.muted);
+    let body_width = options.width.saturating_sub(PREFIX_COLUMNS);
+
+    let mut prev_sender: Option<&str> = None;
+    let mut prev_timestamp: u64 = 0;
+    let mut prev_day: Option<(i32, u32, u32)> = None;
+
+    for message in messages {
+        let label = if message.is_own {
+            "you"
+        } else {
+            &message.sender
+        };
+
+        let selected = cursor == Some(message.event_id.as_str());
+
+        // A separator opens the day and ends the previous sender's run: the
+        // first message under it always shows its own header.
+        // No separator before the first row: a lone rule at the top of every
+        // timeline is noise, and the day it names is the one being read now.
+        if options.date_separators
+            && let Some(day) = local_date(message.timestamp)
+        {
+            if let Some(previous) = prev_day
+                && previous != day
+            {
+                lines.push(date_separator(options.width, &date_label(day), styles));
+                prev_sender = None;
+            }
+            prev_day = Some(day);
+        }
+
+        // A run of messages from one person, close in time, shares one header.
+        // A reply never joins a run: its quote line carries the header itself.
+        let grouped = options.group_senders
+            && message.reply.is_none()
+            && prev_sender == Some(message.sender.as_str())
+            && message.timestamp >= prev_timestamp
+            && message.timestamp - prev_timestamp <= GROUP_WINDOW;
+        prev_sender = Some(message.sender.as_str());
+        prev_timestamp = message.timestamp;
+
+        let (clock_span, sender_span) = if grouped {
+            (
+                Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint),
+                Span::styled(" ".repeat(SENDER_COLUMNS + 2), styles.faint),
+            )
+        } else {
+            let clock = clock_label(message.timestamp);
+            let sender_field = pad_to(label, SENDER_COLUMNS);
+            // Own messages keep the theme's own-message colour; everyone else
+            // gets a stable colour from their name, so a busy room reads as a
+            // set of people rather than a wall of one grey.
+            let sender_style = if message.is_own {
+                styles.own
+            } else {
+                styles.sender(label)
+            };
+            (
+                Span::styled(format!("{clock} "), styles.faint),
+                Span::styled(format!("{sender_field}  "), sender_style),
+            )
+        };
+
+        let mut body_lines = if !message.decrypted {
+            vec![Line::from(Span::styled(
+                "message could not be decrypted",
+                styles.danger,
+            ))]
+        } else if message.mxc_uri.is_some() {
+            // An attachment shows its name under the theme's accent rather than
+            // as another line of markdown, so a photo reads as a thing to open
+            // and not as a message whose body happens to be "[image]".
+            let caption = message.attachment_label().unwrap_or_default();
+            vec![Line::from(Span::styled(caption, styles.accent))]
+        } else if bare_mxc(&message.body) {
+            // A lone `mxc://` is an address, not prose: keep it out of the way.
+            vec![Line::from(Span::styled(message.body.clone(), styles.faint))]
+        } else {
+            markdown_to_lines_with_links(&message.body, theme, &links.display(), &mut links.urls)
+        };
+        if options.width > 0 {
+            body_lines = wrap_lines(body_lines, body_width);
+        }
+
+        // A reply opens with its reference line, which has no owner: a blank
+        // gutter the width of the clock and sender field, an arrow, then the
+        // quoted line. Nothing here names a writer, so the quote cannot be
+        // mistaken for the answer itself.
+        //
+        // It is the *answer's* heading, so it is pushed off the message above
+        // by a blank row: glued to the previous message it read as a footnote
+        // to it, and a reply answered the wrong message at a glance.
+        let quote = reply_quote(message, messages);
+        if quote.is_some() && !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        if let Some(quote) = quote {
+            // The name is drawn in the author's own colour -- `you` gets the
+            // theme's own colour, and a quote whose reference the daemon could
+            // not resolve has no name to draw at all.
+            let author_style = if quote.author.is_empty() {
+                styles.muted
+            } else if quote.author == "you" {
+                styles.own
+            } else {
+                styles.sender(&quote.author)
+            };
+            // The glyphs take that same colour, quieted toward the background,
+            // so the name beside them stays the loudest thing on the line.
+            let author_colour = (!quote.author.is_empty()).then(|| author_style.fg).flatten();
+            let glyph_style = styles.reply_glyph(author_colour, options.reply_glyph_colour);
+
+            for row in quote_rows(
+                &quote,
+                author_style,
+                glyph_style,
+                &options.reply_glyph,
+                styles,
+                body_width,
+            ) {
+                lines.push(row);
+            }
+        }
+
+        // The header -- clock and sender -- goes with the answer, on the first
+        // line of the body, never on the quote line above. A normal message
+        // lands the same way, so the two cases share one path.
+        let header_line_idx = lines.len();
+        for (index, md_line) in body_lines.into_iter().enumerate() {
+            let mut spans = if index == 0 {
+                vec![clock_span.clone(), sender_span.clone()]
+            } else {
+                // Continuation lines are indented under the body column.
+                vec![indent_span.clone()]
+            };
+            spans.extend(md_line.spans);
+            lines.push(Line::from(spans));
+        }
+
+        // The cursor highlight covers the header line -- the one that names
+        // whoever wrote the row -- not a reply's quote line above it.
+        if cursor_line.is_none() && selected && lines.len() > header_line_idx {
+            cursor_line = Some(header_line_idx);
+        }
+
+        // Inline image: the caption row was just drawn; the image takes the
+        // blank rows under it. Reserved from the cache's own size, so an image
+        // that has not arrived yet simply shows its caption.
+        if options.reserve_images
+            && let Some(cache) = images
+            && let Some(mxc) = message.mxc_uri.as_deref()
+            && let Some((cols, rows)) = cache.cell_size(mxc, body_width.max(1) as u16)
+        {
+            let top = lines.len();
+            for _ in 0..rows {
+                lines.push(Line::from(""));
+            }
+            slots.push(ImageSlot {
+                line: top,
+                mxc_uri: mxc.to_string(),
+                cols,
+                rows,
+            });
+        }
+
+        // Reactions on their own line, grouped under the row they annotate.
+        if !message.reactions.is_empty() {
+            let mut spans = vec![
+                indent_span.clone(),
+                Span::styled("└── [Reactions: ", styles.muted),
+            ];
+            for (index, (key, count)) in
+                reaction_summary(&message.reactions).into_iter().enumerate()
+            {
+                if index > 0 {
+                    spans.push(Span::styled(", ", styles.muted));
+                }
+                spans.push(Span::styled(format!("{key} {count}"), styles.muted));
+            }
+            spans.push(Span::styled("]", styles.muted));
+            lines.push(Line::from(spans));
+        }
+
+        // Thread marker rides the header line, alongside the name it belongs to.
+        if message.thread_root.is_some()
+            && let Some(header_line) = lines.get_mut(header_line_idx)
+        {
+            header_line.spans.push(Span::styled(" 🧵", styles.muted));
+        }
+    }
+
+    // Trimming from the front keeps the newest visible
+    if height > 0 && lines.len() > height * 2 {
+        let trimmed = lines.len() - height * 2;
+        lines.drain(..trimmed);
+        cursor_line = cursor_line.and_then(|index| index.checked_sub(trimmed));
+        slots = slots
+            .into_iter()
+            .filter_map(|mut slot| {
+                if slot.line < trimmed {
+                    None
+                } else {
+                    slot.line -= trimmed;
+                    Some(slot)
+                }
+            })
+            .collect();
+    }
+
+    // The query glows wherever it appears -- body, quote, reaction line --
+    // because all of them are text the reader sees. Applied after trimming so
+    // only rows that will be drawn pay for the scan.
+    if !search_query.is_empty() {
+        for line in &mut lines {
+            highlight_query(line, search_query, styles.search_match);
+        }
+    }
+
+    (lines, cursor_line, slots)
+}
+
+/// Whether a body is nothing but a bare `mxc://` address, worth muting.
+pub(crate) fn bare_mxc(body: &str) -> bool {
+    let trimmed = body.trim();
+    trimmed.starts_with("mxc://") && trimmed.split_whitespace().count() == 1
+}
+
+/// Word-wraps every line to `width` display columns, preserving each span's
+/// style. `width == 0` means "do not wrap" and is returned untouched.
+pub(crate) fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return lines;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let line_width: usize = line
+            .spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        if line_width <= width {
+            out.push(line);
+            continue;
+        }
+        for row in wrap_chars(&styled_chars(&line), width) {
+            out.push(spans_to_line(row));
+        }
+    }
+    out
+}
+
+/// Flattens a line into styled characters, so wrapping can split mid-span
+/// without losing the style of either half.
+pub(crate) fn styled_chars(line: &Line<'static>) -> Vec<(char, Style)> {
+    let mut chars = Vec::new();
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            chars.push((ch, span.style));
+        }
+    }
+    chars
+}
+
+/// Greedy word wrap over styled characters: breaks at the last space that fits,
+/// and falls back to a hard break inside a word too long for one row. Whitespace
+/// at a break is dropped rather than carried to the next row.
+pub(crate) fn wrap_chars(chars: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>> {
+    let mut rows: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut row: Vec<(char, Style)> = Vec::new();
+    let mut row_width = 0usize;
+    let mut last_space: Option<usize> = None;
+
+    for &(ch, style) in chars {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if row_width + char_width > width && !row.is_empty() {
+            if let Some(at) = last_space {
+                // Carry the partial word after the space onto the next row.
+                let tail = row.split_off(at + 1);
+                row.pop();
+                rows.push(std::mem::take(&mut row));
+                row_width = tail
+                    .iter()
+                    .map(|(c, _)| UnicodeWidthChar::width(*c).unwrap_or(0))
+                    .sum();
+                row = tail;
+            } else {
+                rows.push(std::mem::take(&mut row));
+                row_width = 0;
+            }
+            last_space = None;
+        }
+        row_width += char_width;
+        row.push((ch, style));
+        if ch == ' ' {
+            last_space = Some(row.len() - 1);
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+    rows
+}
+
+/// Rebuilds a line from styled characters, merging neighbours that share a
+/// style so wrapping does not shatter a run of text into one span per character.
+pub(crate) fn spans_to_line(chars: Vec<(char, Style)>) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (ch, style) in chars {
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(ch),
+            _ => spans.push(Span::styled(ch.to_string(), style)),
+        }
+    }
+    Line::from(spans)
+}
+
+/// The calendar day a timestamp falls on, in the user's local time.
+///
+/// `None` for the epoch sentinel, which the daemon uses for "no timestamp" and
+/// which must not open a "1 Jan 1970" separator. The tuple is `(year, month,
+/// day)` in `tm`'s own encoding -- the shape [`date_label`] expects.
+pub(crate) fn local_date(timestamp: u64) -> Option<(i32, u32, u32)> {
+    if timestamp == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let seconds = timestamp as libc::time_t;
+        let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&seconds, &mut parts) }.is_null() {
+            return Some((i32::MIN, 0, (timestamp / 86_400) as u32));
+        }
+        Some((parts.tm_year, parts.tm_mon as u32, parts.tm_mday as u32))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((i32::MIN, 0, (timestamp / 86_400) as u32))
+    }
+}
+
+/// A short label for a day separator, e.g. `4 Oct 2026`.
+pub(crate) fn date_label((year, month, day): (i32, u32, u32)) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // The non-unix path cannot reach a real calendar and sends this sentinel.
+    if year == i32::MIN {
+        return format!("day {day}");
+    }
+    match MONTHS.get(month as usize) {
+        Some(month) => format!("{day} {month} {}", year + 1900),
+        None => format!("day {day}"),
+    }
+}
+
+/// The total width a day separator may occupy, rules included. A full-width
+/// rule would run into both pane borders; a short centred one reads as a mark
+/// rather than as another panel edge.
+pub(crate) const DATE_RULE_WIDTH: usize = 40;
+
+/// A centred `── 4 Oct 2026 ──` rule, kept short of the timeline's borders.
+///
+/// The whole mark is centred in the pane, not pinned to the left edge: a rule
+/// that starts in the clock column reads as another message row, where a mark
+/// floating in the middle reads as a break. The padding is plain spaces, so
+/// only the rules and the label are painted.
+pub(crate) fn date_separator(width: usize, label: &str, styles: &Styles) -> Line<'static> {
+    let text = format!(" {label} ");
+    let text_width = UnicodeWidthStr::width(text.as_str());
+    let total = width.min(DATE_RULE_WIDTH).max(text_width + 2);
+    let remaining = total - text_width;
+    let left = remaining / 2;
+    let right = remaining - left;
+    let pad = width.saturating_sub(total) / 2;
+    let mut spans = Vec::new();
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    spans.push(Span::styled("─".repeat(left), styles.divider));
+    spans.push(Span::styled(text, styles.muted));
+    spans.push(Span::styled("─".repeat(right), styles.divider));
+    Line::from(spans)
+}
+
+/// Byte ranges where `query` occurs in `text`, ignoring ASCII case.
+///
+/// Case folding that changed byte lengths would shift every later offset, so
+/// text whose lowercase form differs in length is left unhighlighted rather
+/// than highlighted in the wrong place. An empty query would match at every
+/// position forever, so it is refused outright.
+pub(crate) fn query_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let lowered_text = text.to_lowercase();
+    let lowered_query = query.to_lowercase();
+    if lowered_text.len() != text.len() || lowered_query.len() != query.len() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lowered_text[from..].find(&lowered_query) {
+        let start = from + found;
+        let end = start + lowered_query.len();
+        ranges.push((start, end));
+        from = end;
+    }
+    // Length-preserving folding should keep every boundary in place; where it
+    // does not, dropping the range beats slicing a character in half.
+    ranges.retain(|(start, end)| text.is_char_boundary(*start) && text.is_char_boundary(*end));
+    ranges
+}
+
+/// Paints every occurrence of the search query inside one rendered line.
+///
+/// Ranges are found in the line's concatenated text, so a query spanning two
+/// adjacent spans still lights up, and each span is then split at the edges
+/// of what matched.
+pub(crate) fn highlight_query(line: &mut Line, query: &str, style: Style) {
+    let plain: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let ranges = query_ranges(&plain, query);
+    if ranges.is_empty() {
+        return;
+    }
+
+    let mut out = Vec::with_capacity(line.spans.len() + ranges.len());
+    let mut offset = 0;
+    for span in &line.spans {
+        let text: &str = span.content.as_ref();
+        let span_start = offset;
+        let span_end = offset + text.len();
+        offset = span_end;
+        // `cursor` walks this span in the line's own coordinates.
+        let mut cursor = span_start;
+        for &(start, end) in &ranges {
+            if end <= cursor {
+                continue;
+            }
+            if start >= span_end {
+                break;
+            }
+            if start > cursor {
+                out.push(Span::styled(
+                    text[cursor - span_start..start - span_start].to_string(),
+                    span.style,
+                ));
+            }
+            let from = start.max(cursor);
+            let to = end.min(span_end);
+            if from < to {
+                out.push(Span::styled(
+                    text[from - span_start..to - span_start].to_string(),
+                    span.style.patch(style),
+                ));
+            }
+            cursor = to;
+        }
+        if cursor < span_end {
+            out.push(Span::styled(
+                text[cursor - span_start..].to_string(),
+                span.style,
+            ));
+        }
+    }
+    line.spans = out;
+}
