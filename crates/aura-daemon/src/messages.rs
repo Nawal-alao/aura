@@ -177,6 +177,9 @@ impl Message {
             timestamp: self.timestamp,
             is_own: self.is_own,
             reply: self.reply.clone(),
+            mxc_uri: self.mxc_uri.clone(),
+            file_name: self.file_name.clone(),
+            thread_root: self.thread_root.clone(),
         }
     }
 }
@@ -195,6 +198,84 @@ pub enum Rendered {
     Edit(Edit),
     /// An annotation to fold into an existing line.
     Reaction(Reaction),
+}
+
+/// The row for a message the client has just sent itself.
+///
+/// The SDK answers a send by slotting a local echo into its own timeline and then
+/// matching the homeserver's copy against it, so the sync *diff* never carries a
+/// client's own message back -- `render_event` above has nothing to look at and
+/// `forward` has nothing to send. Without this row, a message the user has just
+/// typed only becomes visible after the TUI restarts and `backfill` reads it out
+/// of the store.
+///
+/// Everything the writer can attach to an outgoing message (an attachment, a
+/// thread, a reply) is absent here: this is the fallback for a plain text send,
+/// and a reply goes through `RenderableBody` to have its quote rebuilt.
+pub fn outgoing_row(
+    room_id: &str,
+    event_id: &str,
+    sender: &str,
+    body: &str,
+    timestamp: u64,
+) -> Message {
+    Message {
+        room_id: room_id.to_string(),
+        event_id: event_id.to_string(),
+        sender: sender.to_string(),
+        body: body.to_string(),
+        decrypted: true,
+        timestamp,
+        is_own: true,
+        mxc_uri: None,
+        image_width: None,
+        image_height: None,
+        file_size: None,
+        file_name: None,
+        thread_root: None,
+        reply: None,
+    }
+}
+
+/// The row replacing the body of one of the client's own messages.
+pub fn outgoing_edit(
+    room_id: &str,
+    event_id: &str,
+    target_event_id: &str,
+    sender: &str,
+    body: &str,
+    timestamp: u64,
+) -> Edit {
+    Edit {
+        room_id: room_id.to_string(),
+        target_event_id: target_event_id.to_string(),
+        event_id: event_id.to_string(),
+        sender: sender.to_string(),
+        body: body.to_string(),
+        decrypted: true,
+        timestamp,
+        is_own: true,
+    }
+}
+
+/// The annotation for a reaction the client has just added.
+pub fn outgoing_reaction(
+    room_id: &str,
+    event_id: &str,
+    target_event_id: &str,
+    sender: &str,
+    key: &str,
+    timestamp: u64,
+) -> Reaction {
+    Reaction {
+        room_id: room_id.to_string(),
+        event_id: event_id.to_string(),
+        target_event_id: target_event_id.to_string(),
+        sender: sender.to_string(),
+        key: key.to_string(),
+        timestamp,
+        is_own: true,
+    }
 }
 
 /// Decodes a timeline event into the one thing it can mean to a reader.
@@ -358,18 +439,21 @@ fn undecryptable(room_id: &str, event: &TimelineEvent, utd_info: &UnableToDecryp
 
 /// Flattens a message type into one line of display text.
 ///
-/// Non-text attachments become a label rather than a bare filename: "📎 photo"
-/// is understandable in a room list, `IMG_0042.jpg` is not.
+/// Non-text attachments become a bracketed marker rather than a bare filename:
+/// `[image]` is understandable in a room list, `IMG_0042.jpg` is not. Markers
+/// are plain ASCII rather than emoji on purpose -- a terminal whose font lacks
+/// an emoji glyph draws a filled or empty box instead, which is exactly the
+/// "▇image" the reader sees.
 pub fn renderable_body(msgtype: &MessageType) -> String {
     match msgtype {
         MessageType::Text(text) => text.body.clone(),
         MessageType::Emote(emote) => format!("* {}", emote.body),
         MessageType::Notice(notice) => notice.body.clone(),
-        MessageType::Audio(_) => "🎵 audio".to_string(),
-        MessageType::Image(_) => "🖼 image".to_string(),
-        MessageType::Video(_) => "🎬 video".to_string(),
-        MessageType::File(_) => "📎 file".to_string(),
-        MessageType::Location(_) => "📍 location".to_string(),
+        MessageType::Audio(_) => "[audio]".to_string(),
+        MessageType::Image(_) => "[image]".to_string(),
+        MessageType::Video(_) => "[video]".to_string(),
+        MessageType::File(_) => "[file]".to_string(),
+        MessageType::Location(_) => "[location]".to_string(),
         other => format!("{other:?}"),
     }
 }
@@ -619,8 +703,8 @@ fn seconds(timestamp: Option<MilliSecondsSinceUnixEpoch>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Edit, Message, REACTION_KEY_LIMIT, Reaction, Rendered, decrypt_reason, render_event,
-        renderable_body, seconds,
+        Edit, Message, REACTION_KEY_LIMIT, Reaction, Rendered, decrypt_reason, outgoing_edit,
+        outgoing_reaction, outgoing_row, render_event, renderable_body, seconds,
     };
     use aura_core::Event;
     use matrix_sdk::deserialized_responses::{TimelineEvent, UnableToDecryptReason};
@@ -822,7 +906,7 @@ mod tests {
         })));
 
         let body = renderable_body(&content.msgtype);
-        assert_eq!(body, "🖼 image");
+        assert_eq!(body, "[image]");
         assert!(
             !body.contains("IMG_0042"),
             "a bare filename is not actionable in a one-line preview"
@@ -1017,6 +1101,82 @@ mod tests {
         assert_eq!(reply.in_reply_to, "$target:matrix.org");
         assert_eq!(row.thread_root.as_deref(), Some("$root:matrix.org"));
         assert_eq!(row.body, "bonsoir");
+    }
+
+    /// The SDK answers a send by matching the homeserver's copy against its own
+    /// local echo, so the sync diff never carries a client's own message back.
+    /// These rows are what reach the TUI instead, and they must read exactly
+    /// like any other row or the writer's own messages would look foreign in
+    /// their own conversation.
+    #[test]
+    fn an_outgoing_row_reads_like_any_other_row() {
+        let row = outgoing_row(
+            "!a:matrix.org",
+            "$sent:matrix.org",
+            "@ana:matrix.org",
+            "bonjour à tous",
+            1_700_000_100,
+        );
+        assert!(row.is_own, "the writer's own row");
+        assert!(row.decrypted, "plain text never needs decrypting");
+        assert_eq!(row.body, "bonjour à tous");
+        assert_eq!(row.sender, "@ana:matrix.org");
+        assert_eq!(row.event_id, "$sent:matrix.org");
+        // Nothing was attached to this send, so nothing may look attached.
+        assert!(row.mxc_uri.is_none());
+        assert!(row.reply.is_none());
+        assert!(row.thread_root.is_none());
+
+        let Event::Message { room_id, .. } = row.to_event() else {
+            panic!("a row becomes a message event")
+        };
+        assert_eq!(room_id, "!a:matrix.org");
+    }
+
+    /// A reaction the client just added has the same shape as one the sync
+    /// stream reports, because it is the row it lands on that differs.
+    #[test]
+    fn an_outgoing_reaction_carries_its_target() {
+        let reaction = outgoing_reaction(
+            "!a:matrix.org",
+            "$react:matrix.org",
+            "$m1:matrix.org",
+            "@ana:matrix.org",
+            "👍",
+            1_700_000_100,
+        );
+        assert!(reaction.is_own);
+        assert_eq!(reaction.target_event_id, "$m1:matrix.org");
+        assert_eq!(reaction.event_id, "$react:matrix.org", "idempotent folding");
+        assert_eq!(reaction.key, "👍");
+
+        let Event::Reaction { key, .. } = reaction.to_event() else {
+            panic!("an annotation becomes a reaction event")
+        };
+        assert_eq!(key, "👍");
+    }
+
+    #[test]
+    fn an_outgoing_edit_names_the_row_it_rewrites() {
+        let edit = outgoing_edit(
+            "!a:matrix.org",
+            "$edit:matrix.org",
+            "$m1:matrix.org",
+            "@ana:matrix.org",
+            "texte corrigé",
+            1_700_000_100,
+        );
+        assert!(edit.is_own);
+        assert_eq!(edit.body, "texte corrigé");
+        assert_eq!(
+            edit.target_event_id, "$m1:matrix.org",
+            "the event id is the edit, the target is the row being rewritten"
+        );
+
+        let Event::Edit { target_event_id, .. } = edit.to_event() else {
+            panic!("an edit becomes an edit event")
+        };
+        assert_eq!(target_event_id, "$m1:matrix.org");
     }
 
     /// The wire shape of the quote is what the TUI parses, so it must

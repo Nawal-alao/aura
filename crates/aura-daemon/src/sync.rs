@@ -43,9 +43,47 @@ use tokio::sync::{Notify, broadcast};
 /// room list snapshot anyway, so dropped messages are recoverable.
 const EVENT_BUFFER: usize = 512;
 
+/// Which room a visible client currently has on screen.
+///
+/// Owned by [`Shared`] rather than the socket server so the sync loop can act on
+/// it: the room a user is looking at is read by definition, and the loop is the
+/// only place that sees a new message arrive while that room stays focused.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Focus {
+    /// The room on screen, if any.
+    pub room_id: Option<String>,
+    /// Whether a client is actually visible. A preview window reports itself
+    /// invisible, because reading a room in one must not mark it read.
+    pub visible: bool,
+}
+
+impl Focus {
+    /// The room to treat as read: only a visible client reads.
+    fn read_target(&self) -> Option<&str> {
+        if self.visible {
+            self.room_id.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
 /// State shared by the sync loop and the status publisher.
 #[derive(Debug, Default)]
 pub struct Shared {
+    /// Which room a visible client has on screen, and whether it is visible.
+    ///
+    /// The publisher zeroes this room's unread counters, so a message the user
+    /// is looking at never counts in the bar badge, and the sync loop sends a
+    /// read receipt so the server and every other client agree.
+    focus: Mutex<Focus>,
+    /// The `(room, event)` of the last read receipt the sync loop sent for the
+    /// focused room.
+    ///
+    /// The SDK reports a room unread until the receipt it just sent comes back
+    /// in a later response, so without this the loop would re-send the receipt
+    /// on every sync response until the count finally dropped.
+    marked_read: Mutex<Option<(String, String)>>,
     /// Activity stamps, so ordering survives a daemon restart.
     activity: Mutex<Activity>,
     /// The last published status, so revisions advance monotonically and an
@@ -150,6 +188,60 @@ impl Shared {
             .store(attached, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// A snapshot of which room a visible client has on screen.
+    ///
+    /// Cloned rather than held: the socket server reads this to fill
+    /// `active_room` and must not keep the publisher's lock while a client
+    /// write stalls.
+    pub fn focus(&self) -> Focus {
+        self.focus
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Records the focused room and whether a client is visible.
+    ///
+    /// Returns whether anything moved, so the caller wakes the publisher only on
+    /// a real change: a TUI re-announcing the focus it already holds would
+    /// otherwise rewrite `status.json` several times a second.
+    pub fn set_focus(&self, room_id: Option<String>, visible: bool) -> bool {
+        let mut focus = self
+            .focus
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = focus.room_id != room_id || focus.visible != visible;
+        focus.room_id = room_id;
+        focus.visible = visible;
+        changed
+    }
+
+    /// The room a visible client is reading, if any.
+    pub fn focus_read_target(&self) -> Option<String> {
+        self.focus().read_target().map(str::to_string)
+    }
+
+    /// Reserves the right to send a read receipt for `event_id` in `room_id`.
+    ///
+    /// Returns true exactly once per `(room, event)`. The focused room keeps
+    /// being reported unread by the SDK until the receipt it just sent is echoed
+    /// back, so this is what stops the sync loop from re-sending that receipt on
+    /// every response in the meantime.
+    pub fn claim_read_receipt(&self, room_id: &str, event_id: &str) -> bool {
+        let mut marked = self
+            .marked_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if marked
+            .as_ref()
+            .is_some_and(|(room, event)| room == room_id && event == event_id)
+        {
+            return false;
+        }
+        *marked = Some((room_id.to_string(), event_id.to_string()));
+        true
+    }
+
     /// Overrides the phase the next publication will carry.
     ///
     /// The phase lives in the last published [`Status`] (one mutex, shared with
@@ -217,6 +309,20 @@ impl Shared {
         for id in ids {
             dirty.insert(id);
         }
+    }
+
+    /// Marks one room's facts stale, so the next publish re-reads it.
+    ///
+    /// Needed when a room appears without a sync response naming it: a room the
+    /// account has just joined is not in any timeline event, so nothing else
+    /// would mark it and the sidebar would keep publishing a list without the
+    /// room the reader just asked for. A join is the case that cannot wait for
+    /// the next incremental pass to notice.
+    pub fn mark_room_dirty(&self, room_id: &str) {
+        self.dirty_rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(room_id.to_string());
     }
 
     /// Takes the rooms pending a refresh, leaving the set empty.
@@ -341,6 +447,14 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.mark_edges_dirty();
+        // The focus names a room of the account that just left, and the read
+        // watermark would let the new account's first unread event in the same
+        // room id slip past the receipt.
+        self.set_focus(None, false);
+        *self
+            .marked_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.set_connected(false);
         let mut status = self.published();
         *status = Status {
@@ -431,7 +545,10 @@ pub async fn run(
         let shared = Arc::clone(&shared);
         let client = client.clone();
         let events = events.clone();
-        async move { publish_forever(client, status_path, shared, events).await }
+        let notifier = crate::notify::Notifier::default();
+        async move {
+            publish_forever(client, status_path, shared, events, notifier).await
+        }
     }));
 
     let callback = |response: SyncResponse| {
@@ -439,7 +556,7 @@ pub async fn run(
         let client = client.clone();
         let events = events.clone();
         async move {
-            absorb(&client, &shared, &events, response);
+            absorb(&client, &shared, &events, response).await;
             LoopCtrl::Continue
         }
     };
@@ -530,7 +647,7 @@ fn is_unknown_token(error: &matrix_sdk::Error) -> bool {
 }
 
 /// Folds one sync response into the shared state and wakes the publisher.
-fn absorb(
+async fn absorb(
     client: &Client,
     shared: &Shared,
     events: &broadcast::Sender<Event>,
@@ -566,6 +683,12 @@ fn absorb(
             events,
         );
     }
+
+    // A verification request is the one to-device event a client has to hear
+    // about: it is the only way the acceptor learns there is something to
+    // accept. Announcing it does not change any room, so it rides alongside
+    // the timeline pass rather than counting as a room change.
+    crate::verification::announce(&response, events);
 
     // Read receipts and notification counts change the badge without adding
     // events, so they count as a change on their own.
@@ -624,6 +747,11 @@ fn absorb(
         shared.set_connected(true);
         shared.set_phase(Phase::Live);
     }
+
+    // Keep the room the user is reading read as new messages land. The receipt
+    // makes the server and the user's other clients agree; the publisher's own
+    // handling of `shared.focus()` is what clears the bar badge immediately.
+    changed |= crate::server::mark_focused_read(client, shared).await;
 
     // Only a real change wakes the publisher now. `last_sync` still moves on a
     // quiet account, but the publisher's own periodic tick carries that, so a
@@ -695,9 +823,10 @@ async fn publish_forever(
     path: PathBuf,
     shared: Arc<Shared>,
     events: broadcast::Sender<Event>,
+    notifier: crate::notify::Notifier,
 ) {
     loop {
-        match publish_once(&client, &path, &shared).await {
+        match publish_once(&client, &path, &shared, &notifier).await {
             Ok(true) => {
                 // No subscribers is normal (daemon running with no TUI open).
                 let _ = events.send(Event::Status(Box::new(shared.published_status())));
@@ -728,7 +857,12 @@ const SLOW_PUBLISH: Duration = Duration::from_millis(1500);
 /// A failed write is logged and retried on the next wake rather than killing the
 /// loop: the path is fixed at startup, so there is nothing a user could act on
 /// from inside the daemon.
-pub async fn publish_once(client: &Client, path: &Path, shared: &Shared) -> anyhow::Result<bool> {
+pub async fn publish_once(
+    client: &Client,
+    path: &Path,
+    shared: &Shared,
+    notifier: &crate::notify::Notifier,
+) -> anyhow::Result<bool> {
     // Cloned rather than held across `await`: a `MutexGuard` is not `Send`, and
     // holding it would serialise every publisher against the store reads below.
     let activity = shared.activity().clone();
@@ -784,6 +918,14 @@ pub async fn publish_once(client: &Client, path: &Path, shared: &Shared) -> anyh
         );
     }
 
+    // Mentions moved since the last publish become desktop toasts whenever no
+    // TUI is attached to read them; the bar badge is the same mention count, so
+    // the two can never disagree about what deserves attention.
+    let notified = notifier.observe(&facts, shared.is_client_attached());
+    if notified > 0 {
+        tracing::info!(notified, "sent desktop notifications");
+    }
+
     let mut previous = shared.published();
     let mut status = rooms::build_status(facts, &previous, now_seconds(), shared.is_connected());
     // Reflect the current TUI attachment state so the bar widget knows
@@ -799,6 +941,14 @@ pub async fn publish_once(client: &Client, path: &Path, shared: &Shared) -> anyh
         },
         None => status,
     };
+
+    // The room a visible client is reading is not unread to that user: its
+    // messages are on screen. Clearing it here (not just via the read receipt)
+    // is what makes the bar badge drop the moment the user looks at the room,
+    // instead of a sync later once the SDK has echoed the receipt.
+    if let Some(room_id) = shared.focus_read_target() {
+        rooms::clear_room_counts(&mut status, &room_id);
+    }
 
     // An unchanged account must not rewrite the file: the QML widget watches it,
     // and a needless write restarts a render for no reason. `revision` is what
@@ -835,7 +985,7 @@ fn status_content_changed(new: &Status, old: &Status) -> bool {
 }
 
 /// Unix seconds, saturating at 0 if the clock is set before the epoch.
-fn now_seconds() -> u64 {
+pub(crate) fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
@@ -856,6 +1006,46 @@ mod tests {
 
     fn stamp(millis: u64) -> MilliSecondsSinceUnixEpoch {
         MilliSecondsSinceUnixEpoch(UInt::try_from(millis).expect("fits"))
+    }
+
+    #[test]
+    fn only_a_visible_focus_is_a_read_target() {
+        let shared = Shared::default();
+        assert_eq!(shared.focus_read_target(), None);
+
+        assert!(shared.set_focus(Some("!a:matrix.org".into()), false));
+        assert_eq!(
+            shared.focus_read_target(),
+            None,
+            "a hidden client reads nothing: a preview window must not mark a room"
+        );
+
+        assert!(shared.set_focus(Some("!a:matrix.org".into()), true));
+        assert_eq!(shared.focus_read_target().as_deref(), Some("!a:matrix.org"));
+
+        assert!(
+            !shared.set_focus(Some("!a:matrix.org".into()), true),
+            "re-announcing the same focus is not a change, so it must not wake the publisher"
+        );
+    }
+
+    #[test]
+    fn a_read_receipt_is_claimed_once_per_event() {
+        let shared = Shared::default();
+
+        assert!(shared.claim_read_receipt("!a:matrix.org", "$1"));
+        assert!(
+            !shared.claim_read_receipt("!a:matrix.org", "$1"),
+            "the same event is claimed once, so the lagging unread count cannot cause a repeat"
+        );
+        assert!(
+            shared.claim_read_receipt("!a:matrix.org", "$2"),
+            "a newer event is newly claimable"
+        );
+        assert!(
+            shared.claim_read_receipt("!b:matrix.org", "$2"),
+            "the same event id in another room is a different claim"
+        );
     }
 
     #[test]
@@ -887,6 +1077,31 @@ mod tests {
         assert!(!shared.observe("!a:matrix.org", 100));
         assert!(!shared.observe("!a:matrix.org", 50), "must not regress");
         assert!(shared.observe("!a:matrix.org", 101));
+    }
+
+    /// A room the account has just joined is in no sync response, so nothing
+    /// else would mark its facts stale: without this, the sidebar keeps
+    /// publishing a list that lacks the room the reader just asked for, which
+    /// looks exactly like a join that failed.
+    #[test]
+    fn a_joined_room_is_marked_for_a_refresh() {
+        let shared = Shared::default();
+
+        shared.mark_room_dirty("!fresh:matrix.org");
+
+        let pending = shared.take_dirty_rooms();
+        assert!(
+            pending.contains("!fresh:matrix.org"),
+            "the newly joined room is queued for a re-read: {pending:?}"
+        );
+        assert!(
+            shared.take_dirty_rooms().is_empty(),
+            "the set is taken, not read: a slow publish must not re-read it"
+        );
+        // Idempotent: a second join of the same room is one entry.
+        shared.mark_room_dirty("!fresh:matrix.org");
+        shared.mark_room_dirty("!fresh:matrix.org");
+        assert_eq!(shared.take_dirty_rooms().len(), 1);
     }
 
     #[test]

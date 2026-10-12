@@ -26,6 +26,7 @@ use matrix_sdk::latest_events::LatestEventValue;
 use matrix_sdk::notification_settings::RoomNotificationMode;
 use matrix_sdk::room::ParentSpace;
 use matrix_sdk::ruma::events::SyncStateEvent;
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use tokio_stream::StreamExt;
 
@@ -39,6 +40,13 @@ pub const MAX_ROOMS: usize = 60;
 /// The bar tooltip renders one line; a full message body would bloat the file
 /// for no gain.
 pub const PREVIEW_CHARS: usize = 120;
+
+/// How many other members a room with no name is named after.
+///
+/// The same shape the SDK's own heroes list produces: one name reads as a
+/// person, two as a pair, more as "one and N others". Bounded so a room with
+/// four hundred members does not produce a sidebar row nobody can read.
+const HERO_LIMIT: usize = 3;
 
 /// Everything the ordering and counting rules need, extracted from one room.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +98,7 @@ impl RoomFacts {
     ///
     /// A room with no name and no heroes is normally a 1:1 with someone who has
     /// left, so falling back to the id beats an empty row the user cannot act on.
-    fn display_name(&self) -> String {
+    pub(crate) fn display_name(&self) -> String {
         if let Some(name) = self.name.as_ref().filter(|name| !name.trim().is_empty()) {
             return name.clone();
         }
@@ -102,7 +110,7 @@ impl RoomFacts {
         }
     }
 
-    fn to_summary(&self, depth: u8) -> RoomSummary {
+    fn to_summary(&self, node: Node) -> RoomSummary {
         RoomSummary {
             room_id: self.room_id.clone(),
             name: self.display_name(),
@@ -120,7 +128,10 @@ impl RoomFacts {
                 .map(|body| truncate(body, PREVIEW_CHARS))
                 .unwrap_or_default(),
             is_space: self.is_space,
-            depth,
+            depth: node.depth,
+            is_last: node.is_last,
+            continuing_rails: node.continuing_rails,
+            opens_block: node.opens_block,
         }
     }
 }
@@ -170,6 +181,23 @@ fn parent_of<'a>(facts: &'a RoomFacts, ids: &HashSet<&'a str>) -> Option<&'a str
         .find(|parent| ids.contains(parent))
 }
 
+/// A row that opens nothing: the neutral shape everything else builds on.
+impl Node {
+    fn root(opens_block: bool) -> Self {
+        Self { depth: 0, is_last: true, continuing_rails: 0, opens_block }
+    }
+}
+
+/// One row of the published tree, with everything the sidebar needs to draw it.
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    depth: u8,
+    is_last: bool,
+    /// Bit `i` set: the ancestor at level `i` still has rows after this one.
+    continuing_rails: u8,
+    opens_block: bool,
+}
+
 /// Reorders the capped list into sidebar tree order and stamps each depth.
 ///
 /// Each room sits directly under its first parent that survived the cap,
@@ -189,41 +217,68 @@ fn nest(kept: &[RoomFacts]) -> Vec<RoomSummary> {
     }
 
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut ordered: Vec<(&RoomFacts, u8)> = Vec::with_capacity(kept.len());
-    for facts in kept {
-        if parent_of(facts, &ids).is_none() {
-            walk(facts, 0, &children, &mut seen, &mut ordered);
-        }
+    let mut ordered: Vec<(&RoomFacts, Node)> = Vec::with_capacity(kept.len());
+    let mut first_room_root = true;
+
+    let roots = |facts: &RoomFacts| parent_of(facts, &ids).is_none();
+    for facts in kept.iter().filter(|facts| roots(facts)) {
+        // A top-level space names its own section; the orphan rooms share one,
+        // so only the first of them opens a block.
+        let opens_block = facts.is_space || std::mem::take(&mut first_room_root);
+        walk(facts, Node::root(opens_block), &children, &mut seen, &mut ordered);
     }
     // Anything left has no root: only possible in a cycle (A claims B claims
     // A). Emitting it flat terminates instead of hanging the status publish,
     // and `seen` guarantees each room is emitted exactly once.
     for facts in kept {
-        walk(facts, 0, &children, &mut seen, &mut ordered);
+        walk(facts, Node::root(false), &children, &mut seen, &mut ordered);
     }
 
     ordered
         .into_iter()
-        .map(|(facts, depth)| facts.to_summary(depth))
+        .map(|(facts, node)| facts.to_summary(node))
         .collect()
 }
 
 /// Depth-first emit of one room and everything nested under it.
+#[allow(clippy::too_many_arguments)]
 fn walk<'a>(
     facts: &'a RoomFacts,
-    depth: u8,
+    node: Node,
     children: &HashMap<&'a str, Vec<&'a RoomFacts>>,
     seen: &mut HashSet<&'a str>,
-    ordered: &mut Vec<(&'a RoomFacts, u8)>,
+    ordered: &mut Vec<(&'a RoomFacts, Node)>,
 ) {
     if !seen.insert(facts.room_id.as_str()) {
         return;
     }
-    ordered.push((facts, depth));
-    if let Some(kids) = children.get(facts.room_id.as_str()) {
-        for kid in kids {
-            walk(kid, depth.saturating_add(1), children, seen, ordered);
-        }
+    ordered.push((facts, node));
+    let Some(kids) = children.get(facts.room_id.as_str()) else {
+        return;
+    };
+    let last_index = kids.len().saturating_sub(1);
+    for (index, kid) in kids.iter().enumerate() {
+        walk(
+            kid,
+            Node {
+                depth: node.depth.saturating_add(1),
+                is_last: index == last_index,
+                // The rail below me stays drawn unless I am the last child: a
+                // deeper row then knows whether its own branch continues.
+                continuing_rails: if index == last_index {
+                    node.continuing_rails
+                } else {
+                    node.continuing_rails | (1 << node.depth.min(7))
+                },
+                // Only a root names a section. `..node` would carry the parent's
+                // flag down, and every room in a space would get its own
+                // heading.
+                opens_block: false,
+            },
+            children,
+            seen,
+            ordered,
+        );
     }
 }
 
@@ -283,6 +338,23 @@ pub fn build_status(facts: Vec<RoomFacts>, previous: &Status, now: u64, connecte
     status
 }
 
+/// Clears the unread counters of one room and recomputes the totals.
+///
+/// The room the user is reading is read by definition: its messages are on
+/// screen. The read receipt the sync loop sends is what makes the server and the
+/// user's other clients agree, but the SDK keeps reporting the room unread until
+/// that receipt comes back in a later response. Zeroing it here is what clears
+/// the bar badge at once, and the next fact refresh carries the true count again
+/// once the user looks elsewhere.
+pub fn clear_room_counts(status: &mut Status, room_id: &str) {
+    let Some(room) = status.rooms.iter_mut().find(|room| room.room_id == room_id) else {
+        return;
+    };
+    room.counts = RoomCounts::default();
+    room.notification_count = 0;
+    status.recompute_totals();
+}
+
 /// Cuts `body` to `limit` characters on a char boundary.
 pub fn truncate(body: &str, limit: usize) -> String {
     let mut out: String = body.chars().take(limit).collect();
@@ -304,6 +376,28 @@ pub fn truncate(body: &str, limit: usize) -> String {
 /// `activity` supplies the last-activity stamp. The SDK does not put one on
 /// [`matrix_sdk::Room`], and paginating every room on every start to find out
 /// would be far more expensive than carrying the value across syncs.
+/// The names an unnamed room is labelled with: its heroes, or its members.
+///
+/// The SDK's heroes are empty before a sync has loaded a room's members, and the
+/// incremental publisher only re-reads a room when something marks it dirty -- so
+/// an empty list read once stays empty for the whole session, and the sidebar
+/// shows a raw `!id:server` nobody can act on. The joined members are always
+/// present, so they are the fallback that makes the row say something.
+///
+/// The reader is excluded: naming a room after yourself is what `m.room.name`
+/// already does for you, and "you and you" says nothing.
+fn label_heroes(heroes: Vec<String>, members: &[OwnedUserId], own: &UserId) -> Vec<String> {
+    if !heroes.is_empty() {
+        return heroes;
+    }
+    members
+        .iter()
+        .filter(|member| *member != own)
+        .take(HERO_LIMIT)
+        .map(|member| member.to_string())
+        .collect()
+}
+
 pub async fn collect_facts(room: &Room, activity: &Activity) -> RoomFacts {
     let room_id = room.room_id().to_string();
 
@@ -323,10 +417,15 @@ pub async fn collect_facts(room: &Room, activity: &Activity) -> RoomFacts {
     // Member count decides `RoomKind::Direct`. Counting only the other members
     // matters: a 1:1 has two members including the user, and `Direct` is the
     // boundary case in [`RoomFacts::kind`].
-    let joined_members = room
-        .joined_user_ids()
-        .await
-        .map_or(0, |ids| ids.len() as u64);
+    let joined = room.joined_user_ids().await.unwrap_or_default();
+    let joined_members = joined.len() as u64;
+
+    // A room with no name and no heroes yet shows its raw id, which is what the
+    // SDK does before a sync has loaded the members -- and the incremental
+    // publisher then never re-reads it, so the id sticks for the whole session.
+    // The joined members are always there: naming a room after the people in it
+    // (minus the reader) is honest and is what every other client does.
+    let heroes = label_heroes(heroes, &joined, room.own_user_id());
 
     let remembered_activity = activity.get(&room_id);
     let latest = room.latest_event();
@@ -535,10 +634,11 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::{
-        Activity, MAX_ROOMS, PREVIEW_CHARS, RoomFacts, apply_child_edges, build_status, nest,
-        summarise, truncate,
+        Activity, MAX_ROOMS, PREVIEW_CHARS, RoomFacts, apply_child_edges, build_status,
+        clear_room_counts, label_heroes, nest, summarise, truncate,
     };
     use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
+    use matrix_sdk::ruma::{OwnedUserId, UserId};
     use std::collections::HashMap;
 
     fn facts(room_id: &str, activity: u64) -> RoomFacts {
@@ -607,6 +707,114 @@ mod tests {
         let ordered = nest(&[as_space("!space:matrix.org")]);
         assert!(ordered[0].is_space, "the sidebar draws a folder from this");
         assert_eq!(ordered[0].depth, 0);
+    }
+
+    /// A tree drawn without knowing which branch is the last has to indent every
+    /// child identically, which reads as a list of bullets rather than as
+    /// branches: `╰─` where the branch ends, `├─` where another one follows.
+    #[test]
+    fn the_tree_says_which_branch_is_the_last_one() {
+        let kept = vec![
+            as_space("!space:matrix.org"),
+            in_space("!first:matrix.org", &["!space:matrix.org"]),
+            in_space("!last:matrix.org", &["!space:matrix.org"]),
+            facts("!orphan:matrix.org", 0),
+        ];
+
+        let ordered = nest(&kept);
+        let last = |id: &str| ordered.iter().find(|room| room.room_id == id).unwrap().is_last;
+        assert!(!last("!first:matrix.org"), "another sibling follows");
+        assert!(last("!last:matrix.org"), "the branch ends here");
+        // A root is the last of nothing, so it always ends its own (empty)
+        // sibling set.
+        assert!(last("!space:matrix.org"));
+    }
+
+    /// The vertical rail of a tree. A nested row has to know whether an uncle
+    /// appeared below its own branch, or it detaches from it the moment one
+    /// does: the rail is what keeps `│` drawn through the level above.
+    #[test]
+    fn the_rail_survives_an_uncle_below_the_branch() {
+        let kept = vec![
+            as_space("!space:matrix.org"),
+            in_space("!kid:matrix.org", &["!space:matrix.org"]),
+            in_space("!grandkid:matrix.org", &["!kid:matrix.org"]),
+            in_space("!uncle:matrix.org", &["!space:matrix.org"]),
+        ];
+
+        let ordered = nest(&kept);
+        let rails = |id: &str| {
+            ordered
+                .iter()
+                .find(|room| room.room_id == id)
+                .unwrap()
+                .continuing_rails
+        };
+        assert_eq!(
+            rails("!grandkid:matrix.org"),
+            1,
+            "its parent has an uncle after it, so the rail keeps going"
+        );
+        assert_eq!(
+            rails("!uncle:matrix.org"),
+            0,
+            "the last child of a set carries no rail either"
+        );
+
+        // Same tree, but the last room is a sibling of `!kid`: now `!grandkid`
+        // sits under a branch that has something after it.
+        let kept = vec![
+            as_space("!space:matrix.org"),
+            in_space("!kid:matrix.org", &["!space:matrix.org"]),
+            in_space("!grandkid:matrix.org", &["!kid:matrix.org"]),
+        ];
+        let ordered = nest(&kept);
+        assert_eq!(
+            ordered[2].continuing_rails, 0,
+            "the only branch is the last one, no rail"
+        );
+
+        let kept = vec![
+            as_space("!space:matrix.org"),
+            in_space("!kid:matrix.org", &["!space:matrix.org"]),
+            in_space("!grandkid:matrix.org", &["!kid:matrix.org"]),
+            in_space("!kid2:matrix.org", &["!space:matrix.org"]),
+        ];
+        let ordered = nest(&kept);
+        assert_eq!(
+            ordered[2].continuing_rails, 1,
+            "its parent has a brother after it, so the rail keeps going"
+        );
+    }
+
+    /// Every top-level space names its own section; the rooms that belong to no
+    /// space share one, so only the first of them opens a block.
+    #[test]
+    fn every_root_opens_its_own_section_except_the_orphans() {
+        let kept = vec![
+            as_space("!one:matrix.org"),
+            in_space("!kid:matrix.org", &["!one:matrix.org"]),
+            as_space("!two:matrix.org"),
+            facts("!orphan:matrix.org", 0),
+            facts("!orphan2:matrix.org", 0),
+        ];
+
+        let ordered = nest(&kept);
+        let opens = |id: &str| {
+            ordered
+                .iter()
+                .find(|room| room.room_id == id)
+                .unwrap()
+                .opens_block
+        };
+        assert!(opens("!one:matrix.org"), "a space is its own heading");
+        assert!(!opens("!kid:matrix.org"), "a child is not a section");
+        assert!(opens("!two:matrix.org"), "the next space, same heading");
+        assert!(opens("!orphan:matrix.org"), "the orphans' shared heading");
+        assert!(
+            !opens("!orphan2:matrix.org"),
+            "only the first orphan opens it"
+        );
     }
 
     #[test]
@@ -867,6 +1075,37 @@ mod tests {
         assert_eq!(rooms[0].notification_count, 2);
     }
 
+    /// An unnamed room with no heroes read as its raw `!id:server` -- the
+    /// sidebar row a reader cannot act on. The joined members are always
+    /// present, so they are the fallback.
+    #[test]
+    fn an_unnamed_room_falls_back_to_its_members() {
+        let me: OwnedUserId = "@me:matrix.org".try_into().expect("a user id");
+        let other: OwnedUserId = "@akiboualao:matrix.org".try_into().expect("a user id");
+        let third: OwnedUserId = "@someone:matrix.org".try_into().expect("a user id");
+
+        // A 1:1: the reader is left out, which is what a DM is named after.
+        assert_eq!(
+            label_heroes(Vec::new(), std::slice::from_ref(&other), &me),
+            vec![other.to_string()],
+        );
+
+        // A room where the only other member is the reader names nothing.
+        let empty: Vec<String> = label_heroes(Vec::new(), std::slice::from_ref(&me), &me);
+        assert!(empty.is_empty(), "naming a room after yourself says nothing");
+
+        // Heroes win: the SDK's list is the more deliberate answer when it has
+        // one, and replacing it would undo the members it already resolved.
+        assert_eq!(
+            label_heroes(vec!["Ana".into()], &[other.clone()], &me),
+            vec!["Ana".to_string()],
+        );
+
+        // Three are kept, the "and N others" shape already exists for heroes.
+        let many = label_heroes(Vec::new(), &[other, third], &me);
+        assert_eq!(many.len(), 2, "a pair is named in full");
+    }
+
     #[test]
     fn names_a_room_from_its_name_then_heroes_then_id() {
         let mut named = facts("!a:matrix.org", 1);
@@ -1007,7 +1246,8 @@ mod tests {
                 preview: "the last thing said".into(),
                 is_space: false,
                 depth: 0,
-            }],
+            ..Default::default()
+        }],
             ..Status::default()
         };
 
@@ -1039,6 +1279,40 @@ mod tests {
             .expect("the active room is in the list");
         assert_eq!(fresh.preview, "fresh from sync", "a live fact wins");
         assert_eq!(fresh.last_activity, 42);
+    }
+
+    #[test]
+    fn the_room_on_screen_is_not_counted_unread() {
+        // The user is looking at `!reading`; its messages are on screen, so they
+        // must not count in the bar badge even before the read receipt has been
+        // echoed back by the server.
+        let mut reading = facts("!reading:matrix.org", 10);
+        reading.unread_messages = 4;
+        reading.mentions = 1;
+
+        let mut other = facts("!other:matrix.org", 5);
+        other.unread_messages = 2;
+
+        let mut status = build_status(vec![reading, other], &Status::default(), 100, true);
+        assert_eq!(status.totals.unread, 6);
+        assert_eq!(status.totals.mentions, 1);
+
+        clear_room_counts(&mut status, "!reading:matrix.org");
+
+        let reading = status
+            .rooms
+            .iter()
+            .find(|room| room.room_id == "!reading:matrix.org")
+            .expect("still in the list");
+        assert_eq!(reading.counts.unread, 0, "the room on screen is read");
+        assert_eq!(reading.counts.mentions, 0);
+        assert_eq!(reading.notification_count, 0);
+        assert_eq!(status.totals.unread, 2, "the totals follow the cleared room");
+        assert_eq!(status.totals.mentions, 0);
+
+        // A room id that is not in the list is a no-op, not a panic.
+        clear_room_counts(&mut status, "!absent:matrix.org");
+        assert_eq!(status.totals.unread, 2);
     }
 
     #[test]

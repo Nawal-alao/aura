@@ -18,29 +18,25 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Context;
 use aura_core::{Command, Event, Snapshot};
 use matrix_sdk::Client;
 use matrix_sdk::Room;
-use matrix_sdk::encryption::verification::{SasState, Verification};
-use matrix_sdk::room::MessagesOptions;
-use matrix_sdk::room::Receipts;
-use matrix_sdk::room::edit::EditedContent;
-use matrix_sdk::room::reply::{EnforceThread, Reply};
-use matrix_sdk::ruma::UInt;
-use matrix_sdk::ruma::events::reaction::ReactionEventContent;
-use matrix_sdk::ruma::events::relation::Annotation;
-use matrix_sdk::ruma::events::room::message::{
-    AddMentions, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
-};
-use matrix_sdk::ruma::{EventId, RoomId, UserId};
+use matrix_sdk::ruma::RoomId;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, broadcast, mpsc};
-use tokio_stream::StreamExt;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::messages;
-use crate::sync::Shared;
+use crate::sync::{Shared, now_seconds};
+
+mod history;
+mod media;
+mod messaging;
+mod recovery;
+mod room_ops;
+mod verify;
+
+pub(crate) use room_ops::mark_focused_read;
 
 /// The session every command acts with, or none while logged out.
 ///
@@ -107,9 +103,6 @@ struct Hub {
     session: SessionSlot,
     shared: Arc<Shared>,
     events: broadcast::Sender<Event>,
-    /// The last known focus, so a new client's snapshot is consistent with what
-    /// the bar widget is already rendering.
-    focus: Mutex<FocusState>,
     /// How to reach the supervisor for a session change.
     changes: mpsc::UnboundedSender<SessionChange>,
 }
@@ -146,12 +139,6 @@ impl std::ops::Deref for SessionGuard<'_> {
     }
 }
 
-#[derive(Debug, Default)]
-struct FocusState {
-    room_id: Option<String>,
-    visible: bool,
-}
-
 /// Starts the socket server and serves until the process ends.
 ///
 /// Any existing socket file is removed first: a daemon killed with SIGKILL cannot
@@ -176,7 +163,6 @@ pub async fn serve(
         session,
         shared,
         events,
-        focus: Mutex::new(FocusState::default()),
         changes,
     });
 
@@ -203,9 +189,7 @@ pub async fn serve(
                     // the real TUI's room unsuppressed for notifications.
                     continue;
                 }
-                let mut focus = hub.focus.lock().await;
-                focus.visible = false;
-                focus.room_id = None;
+                hub.shared.set_focus(None, false);
                 // The visible client left: notifications should go to the bar.
                 if state == Disconnected::WasVisible {
                     hub.shared.set_client_attached(false);
@@ -425,18 +409,21 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             })
         }
         Command::Focus(update) => {
-            let mut focus = hub.focus.lock().await;
             // Only a real change wakes the publisher. A client re-announcing the
             // focus it already holds is answered with a status event (focus
             // feeds `client_attached`), and without this guard a TUI reporting
             // on every pass turned that answer into the next report -- a loop
             // rewriting status.json several times a second.
-            let changed = focus.room_id != update.room_id || focus.visible != update.visible;
-            focus.room_id = update.room_id;
-            focus.visible = update.visible;
+            let changed = hub.shared.set_focus(update.room_id, update.visible);
             hub.shared.set_client_attached(update.visible);
             if changed {
                 hub.shared.mark_dirty();
+                // Send the receipt now rather than waiting for the next sync:
+                // the room on screen is read, and a receipt left unsent would
+                // bring the badge back the moment this client disconnects.
+                if let Ok(client) = hub.client().await {
+                    room_ops::mark_focused_read(&client, &hub.shared).await;
+                }
             }
             Ok(Outcome {
                 visibility: Some(update.visible),
@@ -447,24 +434,68 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             // Opening a room from the bar or a toast means the user is reading
             // it, so counting it as read is what they expect.
             let client = hub.client().await?;
-            mark_read(&client, &room_id).await?;
+            room_ops::mark_read(&client, &room_id).await?;
             announce_open(&hub.events, &room_id);
             Ok(Outcome::default())
         }
         Command::MarkRead { room_id } => {
             let client = hub.client().await?;
-            mark_read(&client, &room_id).await?;
+            room_ops::mark_read(&client, &room_id).await?;
             Ok(Outcome::default())
         }
         Command::Send { room_id, body } => {
             let client = hub.client().await?;
-            send_message(&client, &room_id, &body).await?;
+            let Some(event_id) = messaging::send_message(&client, &room_id, &body).await? else {
+                return Ok(Outcome::default());
+            };
+            // The SDK's own echo for a message this client sent is matched
+            // against the homeserver's copy, so the sync diff never carries it
+            // back. Broadcasting it here is the only thing that shows the user
+            // what they just typed; `backfill` would only get it after a
+            // restart.
+            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let row = messages::outgoing_row(&room_id, &event_id, &sender, &body, now_seconds());
+            let _ = hub.events.send(row.to_event());
             Ok(Outcome::default())
         }
         Command::Leave { room_id } => {
             let client = hub.client().await?;
-            leave(&client, &room_id).await?;
+            room_ops::leave(&client, &room_id).await?;
             Ok(Outcome::default())
+        }
+        Command::Join {
+            room_or_alias,
+            via,
+        } => {
+            let client = hub.client().await?;
+            match room_ops::join(&client, &room_or_alias, &via).await {
+                Ok(joined) => {
+                    // The join is invisible to the incremental publisher: it
+                    // came from this command, not from a sync response naming the
+                    // room, so nothing would mark it stale and the sidebar would
+                    // keep publishing a list that lacks the room just joined.
+                    hub.shared.mark_room_dirty(&joined);
+                    // Wake the publisher: it only rebuilds when something says
+                    // so, and a join is a change nothing else will report.
+                    hub.shared.mark_dirty();
+                    // Broadcast, exactly as `Command::Open` does: the join is
+                    // only interesting if every attached client follows the
+                    // reader into the new room, and answering the one client
+                    // that asked would leave a second TUI on the old room.
+                    announce_open(&hub.events, &joined);
+                    Ok(Outcome::default())
+                }
+                Err(error) => {
+                    // To this client alone: a room another TUI joined is not
+                    // this reader's error to see.
+                    Ok(Outcome {
+                        reply: vec![Event::SyncError {
+                            message: error.to_string(),
+                        }],
+                        ..Outcome::default()
+                    })
+                }
+            }
         }
         Command::Relogin => {
             // Re-authentication needs a password, and the daemon has no
@@ -489,7 +520,7 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             match message {
                 Ok(()) => {
                     // Focus names rooms of an account that is no longer here.
-                    hub.focus.lock().await.room_id = None;
+                    hub.shared.set_focus(None, false);
                     let status = hub.shared.published_status();
                     let _ = hub.events.send(Event::Status(Box::new(status)));
                     Ok(Outcome::default())
@@ -546,7 +577,7 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
         Command::History { room_id } => Ok(Outcome {
             reply: {
                 let client = hub.client().await?;
-                backfill(&client, &room_id).await?
+                history::backfill(&client, &room_id).await?
             },
             ..Outcome::default()
         }),
@@ -556,12 +587,25 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             key,
         } => {
             let client = hub.client().await?;
-            send_reaction(&client, &room_id, &target_event_id, &key).await?;
+            let Some(event_id) = messaging::send_reaction(&client, &room_id, &target_event_id, &key).await?
+            else {
+                return Ok(Outcome::default());
+            };
+            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let reaction = messages::outgoing_reaction(
+                &room_id,
+                &event_id,
+                &target_event_id,
+                &sender,
+                &key,
+                now_seconds(),
+            );
+            let _ = hub.events.send(reaction.to_event());
             Ok(Outcome::default())
         }
         Command::Redact { room_id, event_id } => {
             let client = hub.client().await?;
-            redact(&client, &room_id, &event_id).await?;
+            messaging::redact(&client, &room_id, &event_id).await?;
             Ok(Outcome::default())
         }
         Command::Edit {
@@ -570,29 +614,77 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             new_body,
         } => {
             let client = hub.client().await?;
-            send_edit(&client, &room_id, &event_id, &new_body).await?;
+            let Some(edit_id) = messaging::send_edit(&client, &room_id, &event_id, &new_body).await? else {
+                return Ok(Outcome::default());
+            };
+            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let edit = messages::outgoing_edit(
+                &room_id,
+                &edit_id,
+                &event_id,
+                &sender,
+                &new_body,
+                now_seconds(),
+            );
+            let _ = hub.events.send(edit.to_event());
             Ok(Outcome::default())
         }
         Command::Reply {
             room_id,
             target_event_id,
             body,
+            thread,
         } => {
             let client = hub.client().await?;
-            send_reply(&client, &room_id, &target_event_id, &body).await?;
+            let Some(event_id) =
+                messaging::send_reply(&client, &room_id, &target_event_id, &body, thread).await?
+            else {
+                return Ok(Outcome::default());
+            };
+            // A reply is a message first: the quote rides on it, not on the wire.
+            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let row = messages::outgoing_row(&room_id, &event_id, &sender, &body, now_seconds());
+            let _ = hub.events.send(row.to_event());
             Ok(Outcome::default())
+        }
+        Command::OpenMedia { mxc_uri, file_name } => {
+            let client = hub.client().await?;
+            media::open_media(&client, &mxc_uri, file_name.as_deref()).await?;
+            Ok(Outcome::default())
+        }
+        // The inline-image path: fetch to the cache and answer with the path. A
+        // failure comes back as `MediaFailed` rather than an error, so the TUI
+        // can stop waiting on that one image without the whole command reading as
+        // a failure.
+        Command::FetchMedia { mxc_uri, file_name } => {
+            let client = hub.client().await?;
+            match media::fetch_media(&client, &mxc_uri, file_name.as_deref()).await {
+                Ok(path) => Ok(Outcome {
+                    reply: vec![Event::MediaReady {
+                        mxc_uri,
+                        path: path.display().to_string(),
+                    }],
+                    ..Outcome::default()
+                }),
+                Err(error) => Ok(Outcome {
+                    reply: vec![Event::MediaFailed {
+                        mxc_uri,
+                        reason: error.to_string(),
+                    }],
+                    ..Outcome::default()
+                }),
+            }
         }
         Command::StartVerification { user_id } => {
             let client = hub.client().await?;
-            start_verification(&client, &user_id, &hub.events).await?;
+            verify::start_verification(&client, &user_id, &hub.events).await?;
             Ok(Outcome::default())
-        }
-        Command::AcceptVerification {
+        }        Command::AcceptVerification {
             user_id,
             transaction_id,
         } => {
             let client = hub.client().await?;
-            accept_verification(&client, &user_id, &transaction_id, &hub.events).await?;
+            verify::accept_verification(&client, &user_id, &transaction_id, &hub.events).await?;
             Ok(Outcome::default())
         }
         Command::CancelVerification {
@@ -600,7 +692,7 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             transaction_id,
         } => {
             let client = hub.client().await?;
-            cancel_verification(&client, &user_id, &transaction_id, &hub.events).await?;
+            verify::cancel_verification(&client, &user_id, &transaction_id, &hub.events).await?;
             Ok(Outcome::default())
         }
         Command::ConfirmVerification {
@@ -608,197 +700,34 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             transaction_id,
         } => {
             let client = hub.client().await?;
-            confirm_verification(&client, &user_id, &transaction_id, &hub.events).await?;
+            verify::confirm_verification(&client, &user_id, &transaction_id, &hub.events).await?;
             Ok(Outcome::default())
+        }
+        Command::RecoveryStatus => {
+            let client = hub.client().await?;
+            Ok(Outcome {
+                reply: recovery::status(&client).await,
+                ..Outcome::default()
+            })
+        }
+        Command::RecoveryEnable { passphrase } => {
+            let client = hub.client().await?;
+            Ok(Outcome {
+                reply: recovery::enable(&client, passphrase.as_deref()).await,
+                ..Outcome::default()
+            })
+        }
+        Command::RecoveryRecover { key } => {
+            let client = hub.client().await?;
+            Ok(Outcome {
+                reply: recovery::recover(&client, &key).await,
+                ..Outcome::default()
+            })
         }
     }
 }
 
-/// Sends a composed message.
-///
-/// `RoomMessageEventContent::text_plain` rather than a markdown helper on
-/// purpose: the TUI already renders markdown and the user typed exactly these
-/// bytes, so re-encoding would risk a round trip through a formatter that
-/// disagrees with what is on screen. The SDK still encrypts and retries it,
-/// which is the part that actually needs the daemon.
-///
-/// An empty or whitespace-only body is dropped without a round trip. Users hit
-/// this by reflex on Enter in an empty composer, and some homeservers reject an
-/// event with an empty body, so the alternative is a red status line for
-/// something that was not a mistake.
-async fn send_message(client: &Client, room_id: &str, body: &str) -> anyhow::Result<()> {
-    if !worth_sending(body) {
-        tracing::debug!(room_id, "empty composer ignored");
-        return Ok(());
-    }
 
-    let Some(room) = lookup(client, room_id) else {
-        // Unlike mark-read, this is a real failure: the user has text in hand
-        // that will be silently lost if we pretend it went out.
-        anyhow::bail!("cannot send to {room_id}: the room is not joined");
-    };
-
-    room.send(RoomMessageEventContent::text_plain(body)).await?;
-    tracing::info!(room_id, length = body.chars().count(), "sent a message");
-    Ok(())
-}
-
-/// Whether a composed body is worth a homeserver round trip.
-///
-/// Split out from [`send_message`] because it is the only part of the send path
-/// that can be decided without a live `Client`, and it is the part with actual
-/// edge cases.
-fn worth_sending(body: &str) -> bool {
-    !body.trim().is_empty()
-}
-
-/// Sends an annotation on a message.
-///
-/// Not a row and not a `RoomMessageEventContent`: `m.reaction` is its own event
-/// type whose whole payload is the target id and the emoji, and sending it as a
-/// message would put a line reading "👍" in the conversation.
-///
-/// The command is validated here rather than by the server so the failure names
-/// what was wrong. A homeserver that rejects a bad key answers with a bare M_
-/// code the user cannot act on.
-async fn send_reaction(
-    client: &Client,
-    room_id: &str,
-    target_event_id: &str,
-    key: &str,
-) -> anyhow::Result<()> {
-    let relates_to = annotation(target_event_id, key)?;
-
-    let Some(room) = lookup(client, room_id) else {
-        // Unlike mark-read, this is a real failure: the reader is looking at a
-        // row and asked to react to it, and pretending it went out would make
-        // the reaction vanish on the next sync.
-        anyhow::bail!("cannot react in {room_id}: the room is not joined");
-    };
-
-    room.send(ReactionEventContent::new(relates_to)).await?;
-    tracing::info!(room_id, key, "sent a reaction");
-    Ok(())
-}
-
-/// Builds the annotation a reaction event carries.
-///
-/// Pure, so the rules can be tested without a live homeserver -- which is the
-/// only way they have ever been checked.
-fn annotation(target_event_id: &str, key: &str) -> anyhow::Result<Annotation> {
-    // An empty key is never what the user meant: it is Enter pressed in a
-    // prompt that was left blank. The homeserver accepts it, and the row it
-    // lands on then shows a count with no emoji behind it.
-    if key.is_empty() {
-        anyhow::bail!("a reaction needs a key");
-    }
-
-    // Our own renderer drops a key this long (see `REACTION_KEY_LIMIT`), so
-    // sending one would put an annotation on the wire that this client, and
-    // every client applying the same rule, then refuses to show.
-    if key.chars().count() > messages::REACTION_KEY_LIMIT {
-        anyhow::bail!(
-            "a reaction key may be at most {} characters",
-            messages::REACTION_KEY_LIMIT
-        );
-    }
-
-    let target = EventId::parse(target_event_id)
-        .map_err(|error| anyhow::anyhow!("{target_event_id} is not an event id: {error}"))?;
-    Ok(Annotation::new(target, key.to_string()))
-}
-
-/// Removes one event, which is how a reaction is taken back.
-///
-/// The server is the one that decides whether the user may redact this
-/// particular event, so there is no sender check here: asking is both correct
-/// and the only thing that stays right when the room's history changes.
-async fn redact(client: &Client, room_id: &str, event_id: &str) -> anyhow::Result<()> {
-    let target = EventId::parse(event_id)
-        .map_err(|error| anyhow::anyhow!("{event_id} is not an event id: {error}"))?;
-
-    let Some(room) = lookup(client, room_id) else {
-        anyhow::bail!("cannot redact in {room_id}: the room is not joined");
-    };
-
-    // No reason: the TUI has nowhere to put one yet, and a redaction with no
-    // reason still removes the event for everyone.
-    room.redact(&target, None, None).await?;
-    tracing::info!(room_id, event_id, "redacted an event");
-    Ok(())
-}
-
-/// Replaces the body of one of the user's own messages.
-///
-/// The SDK fetches the original event to prove authorship before building the
-/// replacement, so an edit of a message that was never ours fails here with a
-/// name the user can act on instead of a bare M_ rejection from the server.
-async fn send_edit(
-    client: &Client,
-    room_id: &str,
-    event_id: &str,
-    new_body: &str,
-) -> anyhow::Result<()> {
-    if !worth_sending(new_body) {
-        tracing::debug!(room_id, event_id, "empty edit ignored");
-        return Ok(());
-    }
-
-    let target = EventId::parse(event_id)
-        .map_err(|error| anyhow::anyhow!("{event_id} is not an event id: {error}"))?;
-
-    let Some(room) = lookup(client, room_id) else {
-        anyhow::bail!("cannot edit in {room_id}: the room is not joined");
-    };
-
-    let content =
-        EditedContent::RoomMessage(RoomMessageEventContentWithoutRelation::text_plain(new_body));
-    let edit = room.make_edit_event(&target, content).await?;
-    room.send(edit).await?;
-    tracing::info!(room_id, event_id, "edited a message");
-    Ok(())
-}
-
-/// Answers a message below it.
-///
-/// The SDK rebuilds the quoted fallback from the target it holds in its store,
-/// so the TUI never has to carry "what the other person wrote" across the wire
-/// -- it would be stale the moment the target is edited anyway. The reply keeps
-/// whatever thread relation the target already has, which is the least
-/// surprising shape for a flat chat client.
-async fn send_reply(
-    client: &Client,
-    room_id: &str,
-    target_event_id: &str,
-    body: &str,
-) -> anyhow::Result<()> {
-    if !worth_sending(body) {
-        tracing::debug!(room_id, target_event_id, "empty reply ignored");
-        return Ok(());
-    }
-
-    let target = EventId::parse(target_event_id)
-        .map_err(|error| anyhow::anyhow!("{target_event_id} is not an event id: {error}"))?;
-
-    let Some(room) = lookup(client, room_id) else {
-        anyhow::bail!("cannot reply in {room_id}: the room is not joined");
-    };
-
-    let reply = Reply {
-        event_id: target.to_owned(),
-        enforce_thread: EnforceThread::MaybeThreaded,
-        add_mentions: AddMentions::Yes,
-    };
-    let event = room
-        .make_reply_event(
-            RoomMessageEventContentWithoutRelation::text_plain(body),
-            reply,
-        )
-        .await?;
-    room.send(event).await?;
-    tracing::info!(room_id, target_event_id, "sent a reply");
-    Ok(())
-}
 
 /// Tells every attached client which room the user just opened.
 ///
@@ -814,163 +743,7 @@ fn announce_open(events: &broadcast::Sender<Event>, room_id: &str) {
     });
 }
 
-/// Marks a room read, tolerating a room the client no longer knows about.
-async fn mark_read(client: &Client, room_id: &str) -> anyhow::Result<()> {
-    let Some(room) = lookup(client, room_id) else {
-        // The room was left or the id is stale. A no-op is correct: the user's
-        // intent was "I have read this", which is already true.
-        tracing::debug!(room_id, "mark read for an unknown room ignored");
-        return Ok(());
-    };
 
-    // A receipt has to point at a real event, so there is nothing to send for a
-    // room whose latest event the client has never seen.
-    let Some(event_id) = room.latest_event().event_id() else {
-        tracing::debug!(room_id, "no known event to mark read");
-        return Ok(());
-    };
-
-    // All three together, not just the receipt: the fully-read marker drives some
-    // clients' badge and the private receipt stops the homeserver re-notifying
-    // this device. Sending one alone leaves the unread state inconsistent
-    // depending on which client the user happens to open next.
-    room.send_multiple_receipts(
-        Receipts::new()
-            .fully_read_marker(event_id.clone())
-            .public_read_receipt(event_id.clone())
-            .private_read_receipt(event_id),
-    )
-    .await?;
-
-    Ok(())
-}
-
-/// Leaves a room, tolerating one the client no longer knows about.
-async fn leave(client: &Client, room_id: &str) -> anyhow::Result<()> {
-    let Some(room) = lookup(client, room_id) else {
-        tracing::debug!(room_id, "leave for an unknown room ignored");
-        return Ok(());
-    };
-
-    room.leave().await?;
-    Ok(())
-}
-
-/// How many past messages a room switch loads.
-const BACKFILL_LIMIT: u64 = 50;
-
-/// How many `/messages` pages one room switch may consume.
-///
-/// Fifty events is not fifty messages: in a room where joins outnumber chat
-/// (Matrix Community, any busy space) a single page can be fifty
-/// `m.room.member` rows and nothing else, and stopping there shows an empty
-/// timeline in a room that is very much alive. Paging keeps the count in
-/// messages instead of events, capped so a pathological room cannot turn one
-/// switch into an unbounded burst of requests.
-const BACKFILL_PAGES: u32 = 10;
-
-/// The `/messages` query for a room the TUI just opened.
-///
-/// Factored out so the direction and the (absence of a) start token can be
-/// asserted: `from` wants a pagination token, and passing an event id instead is
-/// the kind of mistake that compiles, reads plausibly, and comes back as an empty
-/// timeline rather than as an error. Only the first page has no token; the
-/// backfill loop threads the previous response's `end` into later calls.
-fn history_options() -> MessagesOptions {
-    let mut options = MessagesOptions::backward();
-    // `limit` is a public field, not a builder method, and the struct is
-    // `#[non_exhaustive]`, so it has to be mutated after construction.
-    options.limit = UInt::new(BACKFILL_LIMIT).expect("50 is a safe JS integer");
-    options
-}
-
-/// Loads recent history for a room the TUI just opened.
-///
-/// `/messages` rather than the event cache: the cache only holds what `/sync`
-/// has seen, so a client attaching on Monday morning would see no history at all
-/// for a quiet room -- the preview line from the room list and nothing else.
-/// Backward from the end of the accessible timeline, paging while the rows so
-/// far hold fewer than [`BACKFILL_LIMIT`] messages (see [`BACKFILL_PAGES`]).
-async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Vec<Event>> {
-    let Some(room) = lookup(client, room_id) else {
-        anyhow::bail!("cannot load history for {room_id}: the room is not joined");
-    };
-    let own_user_id = client.user_id().map_or("", |id| id.as_str());
-
-    // Pages arrive newest-first, each older than the last: keeping the rendered
-    // rows in arrival order and reversing once at the end yields oldest-first.
-    let mut rendered_rows: Vec<messages::Rendered> = Vec::new();
-    let mut message_rows = 0usize;
-    let mut from: Option<String> = None;
-
-    for page in 0..BACKFILL_PAGES {
-        let mut options = history_options();
-        options.from = from;
-        let batch = match room.messages(options).await {
-            Ok(batch) => batch,
-            // Without a first page there is no history to show at all, so the
-            // error is the answer. A later page failing only means the room is
-            // shorter than asked for in an unusual way: keep what is already
-            // loaded rather than throwing it away.
-            Err(error) if page == 0 => return Err(error.into()),
-            Err(error) => {
-                tracing::warn!(%error, room_id, "history pagination stopped early");
-                break;
-            }
-        };
-
-        from = batch.end;
-        for event in &batch.chunk {
-            let Some(rendered) = messages::render_event(room_id, event, own_user_id) else {
-                continue;
-            };
-            if let messages::Rendered::Row(message) = &rendered
-                && message.has_body()
-            {
-                message_rows += 1;
-            }
-            rendered_rows.push(rendered);
-        }
-
-        if message_rows as u64 >= BACKFILL_LIMIT || batch.chunk.is_empty() || from.is_none() {
-            break;
-        }
-    }
-
-    rendered_rows.reverse();
-
-    // Rows first, edits after: an edit can only rewrite a row, and handing them
-    // over in the other order would leave the TUI queueing an edit for a line it
-    // is about to receive anyway.
-    let mut events = Vec::new();
-    let mut messages = Vec::new();
-    let mut edits = Vec::new();
-    for rendered in rendered_rows {
-        match rendered {
-            messages::Rendered::Row(message) if message.has_body() => messages.push(message),
-            messages::Rendered::Edit(edit) => edits.push(edit),
-            // A blank row, or a reaction: the reader's own reactions are not
-            // part of history, and a blank row is nothing to prepend.
-            _ => {}
-        }
-    }
-
-    tracing::debug!(
-        room_id,
-        count = messages.len(),
-        edits = edits.len(),
-        "backfilled history"
-    );
-    events.push(Event::History {
-        room_id: room_id.to_string(),
-        messages: messages
-            .iter()
-            .map(messages::Message::to_timeline_message)
-            .collect(),
-    });
-    events.extend(edits.into_iter().map(|edit| edit.to_event()));
-    Ok(events)
-}
 
 /// Resolves a room id from the wire into a room the client still holds.
 fn lookup(client: &Client, room_id: &str) -> Option<Room> {
@@ -988,202 +761,19 @@ fn lookup(client: &Client, room_id: &str) -> Option<Room> {
 
 /// Builds the snapshot handed to a newly attached client.
 async fn snapshot(hub: &Hub) -> Snapshot {
-    let focus = hub.focus.lock().await;
     Snapshot {
         status: hub.shared.published_status(),
-        active_room: focus.room_id.clone(),
+        active_room: hub.shared.focus().room_id,
         revision: hub.shared.published_status().revision,
     }
 }
 
-/// Starts a verification flow with another user.
-async fn start_verification(
-    client: &Client,
-    user_id: &str,
-    events: &broadcast::Sender<Event>,
-) -> anyhow::Result<()> {
-    let encryption = client.encryption();
-    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
-
-    // Get the user's identity to start verification
-    let user_identity = encryption
-        .get_user_identity(&user_id)
-        .await
-        .with_context(|| "getting user identity")?
-        .ok_or_else(|| anyhow::anyhow!("user identity not found"))?;
-
-    let verification_request = user_identity
-        .request_verification()
-        .await
-        .with_context(|| "requesting verification")?;
-
-    // Get the transaction ID (flow_id) before starting SAS
-    let transaction_id = verification_request.flow_id().to_string();
-    let other_user_id = user_id.to_string();
-
-    // Transition to SAS verification
-    let sas_verification = verification_request
-        .start_sas()
-        .await
-        .with_context(|| "starting SAS verification")?
-        .ok_or_else(|| anyhow::anyhow!("SAS verification not available"))?;
-
-    let other_device_id = sas_verification.other_device().device_id().to_string();
-
-    // Listen for emoji changes using the changes stream
-    let events_emoji = events.clone();
-    let tx_id_emoji = transaction_id.clone();
-    let sas_emoji = sas_verification.clone();
-    tokio::spawn(async move {
-        let mut stream = sas_emoji.changes();
-        while let Some(state) = stream.next().await {
-            if let SasState::KeysExchanged { .. } = state
-                && sas_emoji.can_be_presented()
-                && let Some(emoji) = sas_emoji.emoji()
-            {
-                let emoji_strings: Vec<String> =
-                    emoji.iter().map(|e| e.symbol.to_string()).collect();
-                let _ = events_emoji.send(Event::VerificationEmoji {
-                    transaction_id: tx_id_emoji.clone(),
-                    emoji: emoji_strings,
-                });
-                break;
-            }
-        }
-    });
-
-    // Listen for completion using the changes stream
-    let events_done = events.clone();
-    let tx_id_done = transaction_id.clone();
-    let sas_done = sas_verification.clone();
-    tokio::spawn(async move {
-        let mut stream = sas_done.changes();
-        while let Some(state) = stream.next().await {
-            match state {
-                SasState::Done { .. } => {
-                    let _ = events_done.send(Event::VerificationDone {
-                        transaction_id: tx_id_done.clone(),
-                    });
-                    break;
-                }
-                SasState::Cancelled(cancel_info) => {
-                    let reason = cancel_info.reason().to_string();
-                    let _ = events_done.send(Event::VerificationCancelled {
-                        transaction_id: tx_id_done.clone(),
-                        reason,
-                    });
-                    break;
-                }
-                _ => {}
-            }
-        }
-    });
-
-    let _ = events.send(Event::VerificationStarted {
-        transaction_id,
-        other_user_id,
-        other_device_id,
-    });
-
-    Ok(())
-}
-
-/// Accepts an incoming verification request.
-async fn accept_verification(
-    client: &Client,
-    user_id: &str,
-    transaction_id: &str,
-    events: &broadcast::Sender<Event>,
-) -> anyhow::Result<()> {
-    let encryption = client.encryption();
-    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
-
-    let verification_request = encryption
-        .get_verification_request(&user_id, transaction_id)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("verification request not found"))?;
-
-    verification_request
-        .accept()
-        .await
-        .with_context(|| "accepting verification")?;
-
-    let _ = events.send(Event::VerificationDone {
-        transaction_id: transaction_id.to_string(),
-    });
-
-    Ok(())
-}
-
-/// Cancels an ongoing verification.
-async fn cancel_verification(
-    client: &Client,
-    user_id: &str,
-    transaction_id: &str,
-    events: &broadcast::Sender<Event>,
-) -> anyhow::Result<()> {
-    let encryption = client.encryption();
-    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
-
-    // Try to get as verification request first (for pending requests)
-    if let Some(verification_request) = encryption
-        .get_verification_request(&user_id, transaction_id)
-        .await
-    {
-        verification_request
-            .cancel()
-            .await
-            .with_context(|| "cancelling verification request")?;
-    } else if let Some(Verification::SasV1(sas)) =
-        encryption.get_verification(&user_id, transaction_id).await
-    {
-        sas.cancel()
-            .await
-            .with_context(|| "cancelling SAS verification")?;
-    }
-
-    let _ = events.send(Event::VerificationCancelled {
-        transaction_id: transaction_id.to_string(),
-        reason: "cancelled by user".to_string(),
-    });
-
-    Ok(())
-}
-
-/// Confirms the SAS emoji match during verification.
-async fn confirm_verification(
-    client: &Client,
-    user_id: &str,
-    transaction_id: &str,
-    events: &broadcast::Sender<Event>,
-) -> anyhow::Result<()> {
-    let encryption = client.encryption();
-    let user_id = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid user id: {e}"))?;
-
-    let verification = encryption
-        .get_verification(&user_id, transaction_id)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("verification not found"))?;
-
-    let sas_verification = verification
-        .sas()
-        .ok_or_else(|| anyhow::anyhow!("verification is not a SAS flow"))?;
-
-    sas_verification
-        .confirm()
-        .await
-        .with_context(|| "confirming verification")?;
-
-    let _ = events.send(Event::VerificationDone {
-        transaction_id: transaction_id.to_string(),
-    });
-
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::history::{BACKFILL_LIMIT, history_options};
+    use super::messaging::{annotation, worth_sending};
     use aura_core::{Command, FocusUpdate, Status};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
@@ -1456,6 +1046,9 @@ mod tests {
                 timestamp: 1_700_000_000,
                 is_own: false,
                 reply: None,
+                mxc_uri: None,
+                file_name: None,
+                thread_root: None,
             }],
         });
         // One line, however many rows the batch carries: the reader splits on
@@ -1709,6 +1302,40 @@ mod tests {
         );
     }
 
+    /// The `via` list is optional, so it defaults to empty rather than being
+    /// spelled out by every caller: a join with no `via` is the common case, and
+    /// an absent key that failed to parse would make it impossible.
+    #[test]
+    fn a_join_command_parses_with_and_without_via() {
+        let bare = encode(&Command::Join {
+            room_or_alias: "#general:example.com".into(),
+            via: Vec::new(),
+        });
+        let bare: serde_json::Value = serde_json::from_slice(&bare).expect("valid json");
+        assert_eq!(bare.get("cmd").and_then(|cmd| cmd.as_str()), Some("join"));
+        assert_eq!(
+            bare.get("room_or_alias").and_then(|v| v.as_str()),
+            Some("#general:example.com")
+        );
+        assert!(
+            bare.get("via").is_none() || bare.get("via") == Some(&serde_json::json!([])),
+            "an empty via list is not spelled out: {bare}"
+        );
+
+        let routed = encode(&Command::Join {
+            room_or_alias: "#general:example.com".into(),
+            via: vec!["example.com".into()],
+        });
+        let parsed: Command = serde_json::from_slice(&routed).expect("valid command");
+        match parsed {
+            Command::Join { room_or_alias, via } => {
+                assert_eq!(room_or_alias, "#general:example.com");
+                assert_eq!(via, vec!["example.com".to_string()]);
+            }
+            other => panic!("expected a join, got {other:?}"),
+        }
+    }
+
     /// The whole point of the send-side checks: a reaction nobody can see is
     /// worse than no reaction, because the count then shows a number with no
     /// emoji behind it.
@@ -1795,6 +1422,15 @@ mod tests {
                 room_id: "!a:matrix.org".into(),
                 target_event_id: "$m1:matrix.org".into(),
                 body: "tout à fait !".into(),
+                thread: false,
+            },
+            Command::OpenMedia {
+                mxc_uri: "mxc://matrix.org/abc".into(),
+                file_name: Some("cat.png".into()),
+            },
+            Command::FetchMedia {
+                mxc_uri: "mxc://matrix.org/abc".into(),
+                file_name: Some("cat.png".into()),
             },
         ] {
             let encoded = encode(&command);

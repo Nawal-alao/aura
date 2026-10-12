@@ -525,6 +525,7 @@ mod tests {
             preview: "salut".into(),
             is_space: false,
             depth: 0,
+            ..Default::default()
         }
     }
 
@@ -617,7 +618,9 @@ mod tests {
                 preview: "salut".into(),
                 is_space: false,
                 depth: 0,
-            }],
+                ..Default::default()
+            },
+        ],
             ..Status::default()
         };
         status.recompute_totals();

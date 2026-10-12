@@ -14,9 +14,11 @@
 
 pub mod instance;
 pub mod messages;
+pub mod notify;
 pub mod rooms;
 pub mod server;
 pub mod session;
 pub mod sync;
+pub mod verification;
 
 pub use session::{Options, StatePaths};
