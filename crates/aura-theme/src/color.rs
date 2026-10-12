@@ -113,6 +113,36 @@ impl Rgb {
             Self::new(255, 255, 255)
         }
     }
+
+    /// WCAG contrast ratio between two colours: 1.0 for identical, up to 21.0.
+    pub fn contrast_ratio(self, other: Self) -> f32 {
+        let (a, b) = (self.luminance(), other.luminance());
+        let (high, low) = if a >= b { (a, b) } else { (b, a) };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    /// Pushes `self` toward `reference` until it contrasts with `background` by
+    /// at least `minimum`.
+    ///
+    /// Themes routinely pick a "muted" tone that sits almost on top of their own
+    /// background, which renders as invisible secondary text. This keeps the
+    /// theme's hue whenever it already passes and only walks it toward
+    /// `reference` (usually the readable foreground) for the minimum needed, so
+    /// a dim tone stays dim but stops being a blank.
+    pub fn ensure_contrast(self, background: Self, reference: Self, minimum: f32) -> Self {
+        if self.contrast_ratio(background) >= minimum {
+            return self;
+        }
+        for step in 1..=10 {
+            let candidate = self.mix(reference, step as f32 / 10.0);
+            if candidate.contrast_ratio(background) >= minimum {
+                return candidate;
+            }
+        }
+        // `reference` is the readable foreground, so this only lands here for a
+        // foreground that is itself invisible on the background.
+        reference
+    }
 }
 
 fn parse_functional(value: &str) -> Option<Rgb> {
@@ -196,5 +226,35 @@ mod tests {
     fn readable_foreground_flips_with_luminance() {
         assert_eq!(Rgb::new(255, 255, 255).readable_on(), Rgb::BLACK);
         assert_eq!(Rgb::new(0, 0, 0).readable_on(), Rgb::new(255, 255, 255));
+    }
+
+    #[test]
+    fn contrast_ratio_spans_identical_to_black_on_white() {
+        assert!((Rgb::WHITE.contrast_ratio(Rgb::WHITE) - 1.0).abs() < 0.001);
+        // The canonical maximum: black on white is 21:1.
+        assert!((Rgb::BLACK.contrast_ratio(Rgb::WHITE) - 21.0).abs() < 0.1);
+        // Symmetric.
+        assert!(
+            (Rgb::WHITE.contrast_ratio(Rgb::BLACK) - Rgb::BLACK.contrast_ratio(Rgb::WHITE)).abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn ensure_contrast_leaves_a_readable_colour_untouched() {
+        let on_black = Rgb::new(0xdd, 0xf7, 0xff);
+        assert_eq!(on_black.ensure_contrast(Rgb::BLACK, Rgb::WHITE, 3.0), on_black);
+    }
+
+    #[test]
+    fn ensure_contrast_lifts_an_invisible_colour_to_the_floor() {
+        // A dim grey almost on top of the background: invisible before, legible
+        // after, and still dimmer than a full-blown foreground.
+        let background = Rgb::new(0x0b, 0x0c, 0x16);
+        let invisible = Rgb::new(0x14, 0x16, 0x24);
+        let lifted = invisible.ensure_contrast(background, Rgb::new(0xdd, 0xf7, 0xff), 3.0);
+        assert!(lifted.contrast_ratio(background) >= 3.0);
+        assert!(lifted.luminance() > invisible.luminance());
+        assert!(lifted.luminance() < Rgb::new(0xdd, 0xf7, 0xff).luminance());
     }
 }

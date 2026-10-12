@@ -157,6 +157,84 @@ pub fn load_detailed(paths: &Paths) -> LoadedTheme {
     }
 }
 
+/// The config value that means "follow the active Omarchy theme".
+pub const OMARCHY_CHOICE: &str = "omarchy";
+
+/// The config value that means "decide for me": follow Omarchy when it is
+/// present, otherwise use the default built-in.
+pub const AUTO_CHOICE: &str = "auto";
+
+/// One selectable theme, as the picker shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// Value written to the config and passed to [`load_choice`].
+    pub slug: String,
+    /// Name shown in the list.
+    pub name: String,
+    /// One line of detail, drawn beside the name.
+    pub detail: String,
+}
+
+/// Every theme the reader can choose from.
+///
+/// The built-ins always come first; the active Omarchy theme is offered only
+/// when one is present, and it carries the real slug as its detail so the
+/// picker can name the system theme instead of a generic "system".
+pub fn choices(paths: &Paths) -> Vec<Choice> {
+    let mut list: Vec<Choice> = crate::builtin::BUILTINS
+        .iter()
+        .map(|theme| Choice {
+            slug: theme.slug.to_string(),
+            name: theme.name.to_string(),
+            detail: theme.description.to_string(),
+        })
+        .collect();
+
+    if let Some(slug) = active_slug(paths) {
+        list.push(Choice {
+            slug: OMARCHY_CHOICE.to_string(),
+            name: "Omarchy".to_string(),
+            detail: format!("follow the system theme ({slug})"),
+        });
+    }
+
+    list
+}
+
+/// Resolves the theme named by a config value.
+///
+/// `choice` is either a built-in slug, [`OMARCHY_CHOICE`] / [`AUTO_CHOICE`], or
+/// anything else (treated as "follow Omarchy"). Following Omarchy falls back to
+/// the default built-in when no Omarchy theme is installed, so a plain machine
+/// still gets a finished look instead of the bare fallback palette.
+pub fn load_choice(choice: &str, paths: &Paths) -> LoadedTheme {
+    if let Some(theme) = crate::builtin::builtin(choice) {
+        return LoadedTheme {
+            theme: theme.theme(),
+            slug: Some(theme.slug.to_string()),
+            palette: Some(theme.palette()),
+        };
+    }
+
+    let detailed = load_detailed(paths);
+    if detailed.palette.is_some() {
+        return detailed;
+    }
+    fallback_builtin()
+}
+
+/// The default built-in, used whenever neither the config nor the system names
+/// a usable theme.
+fn fallback_builtin() -> LoadedTheme {
+    let theme = crate::builtin::builtin(crate::builtin::DEFAULT_SLUG)
+        .expect("the default slug names a built-in");
+    LoadedTheme {
+        theme: theme.theme(),
+        slug: Some(theme.slug.to_string()),
+        palette: Some(theme.palette()),
+    }
+}
+
 /// Streams theme changes.
 ///
 /// Construction does not fail: if the Omarchy state directory is missing the
@@ -356,10 +434,49 @@ fn file_modified(path: &Path) -> Option<std::time::SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Paths, PollingWatcher, ThemeWatcher, load, load_detailed, resolve_state_dir};
+    use super::{
+        AUTO_CHOICE, Paths, PollingWatcher, ThemeWatcher, choices, load, load_choice,
+        load_detailed, resolve_state_dir,
+    };
     use crate::color::Rgb;
     use std::ffi::OsStr;
     use std::fs;
+
+    #[test]
+    fn choice_resolves_a_builtin_by_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(dir.path());
+        let loaded = load_choice("burnt-orange", &paths);
+        assert_eq!(loaded.slug.as_deref(), Some("burnt-orange"));
+        // A dark built-in, resolved to a real background even with no Omarchy.
+        assert!(loaded.theme.background.luminance() < 0.5);
+        assert!(loaded.palette.is_some());
+    }
+
+    #[test]
+    fn following_omarchy_falls_back_to_the_default_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(dir.path());
+        // No colors.toml at all: "auto" must still yield a finished theme
+        // rather than an empty pane or the bare fallback.
+        let loaded = load_choice(AUTO_CHOICE, &paths);
+        assert_eq!(loaded.slug.as_deref(), Some(crate::builtin::DEFAULT_SLUG));
+        assert!(loaded.palette.is_some());
+    }
+
+    #[test]
+    fn omarchy_is_only_offered_when_a_theme_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(dir.path());
+        let without: Vec<String> = choices(&paths).into_iter().map(|c| c.slug).collect();
+        assert_eq!(without.len(), crate::builtin::BUILTINS.len());
+        assert!(!without.contains(&super::OMARCHY_CHOICE.to_string()));
+
+        let (_dir, paths) = fixture("hackerman", DARK);
+        let with: Vec<String> = choices(&paths).into_iter().map(|c| c.slug).collect();
+        assert_eq!(with.len(), crate::builtin::BUILTINS.len() + 1);
+        assert_eq!(with.last().map(String::as_str), Some(super::OMARCHY_CHOICE));
+    }
 
     #[test]
     fn xdg_state_home_and_home_resolve_to_the_same_directory() {

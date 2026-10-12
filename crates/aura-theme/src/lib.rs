@@ -29,15 +29,17 @@
 //! }
 //! ```
 
+pub mod builtin;
 pub mod color;
 pub mod palette;
 pub mod theme;
 pub mod watcher;
 
+pub use builtin::{BUILTINS, Builtin, DEFAULT_SLUG, builtin, is_builtin};
 pub use color::Rgb;
 pub use palette::{Mode, Palette, PaletteError};
 pub use theme::Theme;
 pub use watcher::{
-    LoadedTheme, Paths, PollingWatcher, ThemeWatcher, active_slug, load, load_detailed,
-    load_with_slug,
+    AUTO_CHOICE, Choice, LoadedTheme, OMARCHY_CHOICE, Paths, PollingWatcher, ThemeWatcher,
+    active_slug, choices, load, load_choice, load_detailed, load_with_slug,
 };

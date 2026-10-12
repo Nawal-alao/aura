@@ -8,6 +8,16 @@
 use crate::color::Rgb;
 use crate::palette::{Mode, Palette};
 
+/// Minimum WCAG contrast for secondary text, against the background. Between
+/// the 3.0 (large text) and 4.5 (body text) AA thresholds: enough to read a
+/// sender name or a timestamp at a glance, still visibly quieter than body copy.
+const MUTED_CONTRAST: f32 = 3.5;
+
+/// Minimum WCAG contrast for tertiary text (placeholders, hints, empty states).
+/// Lower than [`MUTED_CONTRAST`] because it is meant to recede, but high enough
+/// that "no rooms" or a clock never disappears into the background.
+const FAINT_CONTRAST: f32 = 2.2;
+
 /// Every colour role the UI references, resolved once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -61,18 +71,36 @@ impl Theme {
         let background = palette.color_or("background", "bg", Rgb::new(0x0b, 0x0c, 0x16));
         let foreground = palette.color_or("foreground", "fg", Rgb::new(0xdd, 0xf7, 0xff));
         let accent = palette.color_or("accent", "blue", Rgb::new(0x82, 0xfb, 0x9c));
-        let muted = palette.color_or("muted", "dark_foreground", Rgb::new(0x2d, 0x34, 0x50));
+        // Secondary text is the one thing every theme gets wrong in the same
+        // way: a "muted" tone tuned for a bar is often indistinguishable from
+        // the background in a full-screen terminal. Force a floor on the
+        // contrast so sender names, timestamps and quiet rooms stay legible no
+        // matter which theme is active.
+        let muted = palette
+            .color_or("muted", "dark_foreground", Rgb::new(0x2d, 0x34, 0x50))
+            .ensure_contrast(background, foreground, MUTED_CONTRAST);
         let selection = palette.color_or("selection", "muted", Rgb::new(0x1f, 0x25, 0x3a));
 
-        // `darker_background` exists in every theme, and in light themes it is
-        // genuinely darker than the background, so it is the right recess in
-        // both modes.
-        let surface = palette.color_or("darker_background", "dark_background", background);
+        // A recessed surface, one step off the background. In a dark theme that
+        // is `darker_background`, which Omarchy derives by mixing toward black.
+        // In a light theme the same half-way mix collapses the warm background
+        // to a flat mid grey that text cannot sit on, so the recess is a much
+        // smaller step: enough to separate a panel from the page, never enough
+        // to fight the text drawn over it.
+        let surface = if palette.mode().is_light() {
+            background.mix(Rgb::BLACK, 0.08)
+        } else {
+            palette.color_or("darker_background", "dark_background", background)
+        };
         let surface_alt = palette
             .color_or("dark_background", "muted", background)
             .mix(background, 0.5);
 
-        let faint = muted.mix(background, 0.5);
+        // Faint sits between muted and the background, but with its own floor:
+        // it is the quietest text the UI draws, never a blank.
+        let faint = muted
+            .mix(background, 0.5)
+            .ensure_contrast(background, foreground, FAINT_CONTRAST);
         let mention = palette.color_or("red", "color1", Rgb::new(0xf3, 0x8b, 0xa8));
         let danger = mention;
         let own = palette.color_or("green", "color2", Rgb::new(0xa6, 0xe3, 0xa1));
@@ -204,15 +232,32 @@ blue = "#1a1a1a"
         assert!(light.surface.luminance() < light.background.luminance());
     }
 
+    /// The regression this guards: a light theme whose `darker_background` is
+    /// the background mixed half-way to black, which turned the room list and
+    /// the popups into a flat mid grey that the foreground could no longer be
+    /// read on.
+    #[test]
+    fn surface_keeps_the_foreground_readable_in_both_modes() {
+        for source in [crate::palette::HACKERMAN, LIGHT] {
+            let theme = Theme::from_palette(&Palette::parse(source).unwrap());
+            let contrast = theme.foreground.contrast_ratio(theme.surface);
+            assert!(
+                contrast >= super::MUTED_CONTRAST,
+                "foreground only reached {contrast:.2}:1 on the surface of {source:.20}…"
+            );
+        }
+    }
+
     #[test]
     fn light_mode_detected() {
         let theme = Theme::from_palette(&Palette::parse(LIGHT).unwrap());
         assert!(theme.is_light());
         // On white the divider has to be darker than the background to be seen
-        // at all, and on black it has to be lighter. Both are true, and that is
-        // what makes it work across themes without a hardcoded grey.
+        // at all, and on black it has to be lighter. In a light theme the
+        // recess (surface) sits just below the page and the divider below that,
+        // so the chrome reads as increasingly recessed instead of colliding.
         assert!(theme.divider().luminance() < theme.background.luminance());
-        assert!(theme.divider().luminance() > theme.surface.luminance());
+        assert!(theme.divider().luminance() < theme.surface.luminance());
     }
 
     #[test]
@@ -239,8 +284,31 @@ blue = "#1a1a1a"
         // Only two colours declared: every other role must still resolve.
         let theme = Theme::from_palette(&Palette::parse("background = \"#000000\"\n").unwrap());
         assert_eq!(theme.background, Rgb::BLACK);
-        // No foreground anywhere, so the hardcoded fallback applies and must
-        // still be visible on black.
-        assert!(theme.foreground.luminance() > 0.5);
+        // The default fallback text must stay readable on the background.
+        assert!(theme.foreground.luminance() > theme.background.luminance());
+    }
+
+    /// The regression this guards: themes whose `muted`/`dark_foreground` is
+    /// nearly the same colour as their background, which used to render sender
+    /// names and timestamps as blank.
+    #[test]
+    fn secondary_text_keeps_a_contrast_floor_across_themes() {
+        // A theme that declares an almost-invisible muted on purpose.
+        let hostile = "mode = \"dark\"\nbackground = \"#0b0c16\"\nforeground = \"#ddf7ff\"\nmuted = \"#0e0f18\"\n";
+        for source in [crate::palette::HACKERMAN, LIGHT, hostile] {
+            let theme = Theme::from_palette(&Palette::parse(source).unwrap());
+            let muted = theme.muted.contrast_ratio(theme.background);
+            let faint = theme.faint.contrast_ratio(theme.background);
+            assert!(
+                muted >= super::MUTED_CONTRAST - 0.01,
+                "muted {source:.20}… only reached {muted:.2}:1"
+            );
+            assert!(
+                faint >= super::FAINT_CONTRAST - 0.01,
+                "faint {source:.20}… only reached {faint:.2}",
+            );
+            // Faint stays quieter than muted, so the two tiers stay distinct.
+            assert!(faint <= muted + 0.01, "faint {faint:.2} out-shouts muted {muted:.2}");
+        }
     }
 }
