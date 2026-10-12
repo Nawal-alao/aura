@@ -30,7 +30,7 @@ impl RoomCounts {
 
 /// Room ordering and display state, published so the bar can render a summary
 /// without holding a Matrix session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSummary {
     pub room_id: String,
     /// Display name, or the room id when the room has no name.
@@ -64,11 +64,38 @@ pub struct RoomSummary {
     /// instead of failing to parse.
     #[serde(default)]
     pub depth: u8,
+    /// Whether this row is the last of its siblings.
+    ///
+    /// A tree drawn without it has to indent every child the same way, which
+    /// reads as a list of bullets rather than as branches. The last branch
+    /// ends with `╰─` where the others carry `├─`.
+    #[serde(default)]
+    pub is_last: bool,
+    /// Which ancestor levels still have rooms after this one, deepest first.
+    ///
+    /// Bit 0 is the parent, bit 1 the grandparent, and so on. A set bit keeps
+    /// the vertical rail going through that level (`│`), which is what stops a
+    /// nested row from detaching from its branch as soon as an uncle appears
+    /// below it.
+    #[serde(default)]
+    pub continuing_rails: u8,
+    /// Whether the sidebar starts a new labelled section here.
+    ///
+    /// True for every top-level space, and for the first top-level room: the
+    /// TUI has no idea which roots are spaces until it has drawn one, and
+    /// deciding the grouping here keeps the tree's single implementation in
+    /// the daemon.
+    #[serde(default)]
+    pub opens_block: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RoomKind {
+    /// A 1:1 conversation, which is what a room with two members most often
+    /// is. Also the default: a row whose kind nobody has worked out yet is
+    /// read as a conversation rather than as a muted one.
+    #[default]
     Direct,
     Group,
     LowPriority,
@@ -187,6 +214,22 @@ pub enum Command {
     Send { room_id: String, body: String },
     /// Hide rooms from the room list without leaving them.
     Leave { room_id: String },
+    /// Join a room by its alias or id.
+    ///
+    /// `room_or_alias` is what the reader typed: `#general:example.com`,
+    /// `!id:example.com`, or a bare alias whose server is `homeserver`. The
+    /// daemon resolves it through `via`, the servers to ask when the address is
+    /// an alias -- an alias is only meaningful to the server that owns it, and
+    /// a join that guesses gets `M_NOT_FOUND` and nothing to show for it.
+    ///
+    /// Not trusted to be well-formed: a malformed address is reported rather
+    /// than sent, because a room the user cannot join is a room they should be
+    /// told about, not one that silently does nothing.
+    Join {
+        room_or_alias: String,
+        #[serde(default)]
+        via: Vec<String>,
+    },
     /// Trigger a login / re-authentication flow.
     Relogin,
     /// Forget the saved session and stop syncing.
@@ -241,10 +284,40 @@ pub enum Command {
     /// A reply in Matrix is a normal message quoting its target; the daemon
     /// builds the fallback from the target it fetches, so the TUI only has to
     /// pass the message it is answering and what the user typed.
+    ///
+    /// `thread` asks for the answer to be forced into a thread rooted at the
+    /// target (starting one if the target is not already in a thread). Without
+    /// it a reply keeps whatever thread relation the target already has, which
+    /// is the least surprising shape for a flat chat client. Defaulting to
+    /// `false` keeps an old TUI's plain reply working over the wire.
     Reply {
         room_id: String,
         target_event_id: String,
         body: String,
+        #[serde(default)]
+        thread: bool,
+    },
+    /// Open an image or file attachment with the system viewer.
+    ///
+    /// The TUI cannot fetch media on its own -- the access token lives in the
+    /// daemon -- so it names the content and the daemon downloads it (decrypting
+    /// when the media is encrypted) and hands it to xdg-open.
+    OpenMedia {
+        mxc_uri: String,
+        #[serde(default)]
+        file_name: Option<String>,
+    },
+    /// Ask the daemon for an attachment's bytes on disk, for inline display.
+    ///
+    /// The same download as [`Command::OpenMedia`] minus the launch: the answer
+    /// is the path of the downloaded, decrypted file, which the TUI decodes and
+    /// paints. A path rather than the bytes because media routinely exceeds the
+    /// IPC line limit, and because both processes share one machine -- the socket
+    /// is a Unix socket, so the path is meaningful to the receiver.
+    FetchMedia {
+        mxc_uri: String,
+        #[serde(default)]
+        file_name: Option<String>,
     },
     /// Start device verification with another user.
     StartVerification { user_id: String },
@@ -263,6 +336,23 @@ pub enum Command {
         user_id: String,
         transaction_id: String,
     },
+    /// Ask the daemon where key backup and recovery stand.
+    RecoveryStatus,
+    /// Create a recovery key, and the server-side key backup if there is none.
+    ///
+    /// `passphrase` is optional: without it the only way back in is the recovery
+    /// key itself (a long, random string the user has to keep). With it, the
+    /// same secrets can be unlocked by something the user chooses, which is
+    /// easier to remember and easier to lose.
+    RecoveryEnable {
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    /// Unlock the account's secrets with a recovery key or passphrase.
+    ///
+    /// The daemon never stores the key: it is used for this one call and
+    /// dropped, so a stolen store is not a stolen recovery key.
+    RecoveryRecover { key: String },
 }
 
 /// The quoted half of a reply, carried on the row that answers it.
@@ -306,6 +396,18 @@ pub struct TimelineMessage {
     /// Present when this row answers an earlier message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ReplyQuote>,
+    /// Content URI of an image/file attachment, when this row is one. Carried
+    /// through backfill as well as live events so an image scrolled into view
+    /// stays openable rather than losing its media on the way to the TUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mxc_uri: Option<String>,
+    /// Suggested file name for the attachment, used as the label and the
+    /// downloaded file's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    /// Thread root of this row, when it belongs to a thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_root: Option<String>,
 }
 
 /// The TUI's focus report. `visible` is false when the TUI is backgrounded,
@@ -400,7 +502,12 @@ pub enum Event {
         room_id: Option<String>,
     },
     /// Cross-signing verification is required.
-    VerificationNeeded { user_id: String },
+    VerificationNeeded {
+        user_id: String,
+        /// The flow id the request carried, so the acceptor can name it back.
+        #[serde(default)]
+        transaction_id: String,
+    },
     /// Nothing further to send; the client should ask for a snapshot.
     Heartbeat,
     /// Someone annotated an existing message.
@@ -455,6 +562,39 @@ pub enum Event {
         room_id: String,
         messages: Vec<TimelineMessage>,
     },
+    /// An attachment asked for with [`Command::FetchMedia`] is on disk.
+    ///
+    /// The path is on the same machine as the client -- the socket is a Unix
+    /// socket -- so the bytes are handed over as a path rather than inlined,
+    /// keeping a large video out of the IPC line limit and out of memory the
+    /// client does not need.
+    MediaReady {
+        mxc_uri: String,
+        path: String,
+    },
+    /// A media fetch failed and will not be retried automatically.
+    ///
+    /// Sent rather than left to time out so the TUI can stop showing a spinner
+    /// for an attachment that is never going to arrive.
+    MediaFailed { mxc_uri: String, reason: String },
+    /// Where key backup and recovery stand, answering [`Command::RecoveryStatus`].
+    RecoveryStatus {
+        /// Secret storage is set up and this client holds the secrets it needs
+        /// to decrypt its own history.
+        enabled: bool,
+        /// The homeserver holds a key backup this client can see.
+        backup_on_server: bool,
+    },
+    /// A freshly created recovery key, from [`Command::RecoveryEnable`].
+    ///
+    /// Carried to the client that asked, and shown once: the key is the only
+    /// way back into the account's history on a new device, so the user is the
+    /// only safe place to keep it. Neither side writes it to disk or the log.
+    RecoveryKey { key: String },
+    /// A recovery action finished, with a line fit to show the user.
+    RecoveryDone { message: String },
+    /// A recovery action failed, with the reason.
+    RecoveryFailed { reason: String },
 }
 
 /// Key used to suppress self-notifications without leaking ids into the log.
@@ -482,6 +622,7 @@ mod tests {
             preview: String::new(),
             is_space: false,
             depth: 0,
+            ..Default::default()
         }
     }
 
@@ -663,6 +804,46 @@ mod tests {
         .unwrap();
         match event {
             Event::Message { decrypted, .. } => assert!(!decrypted),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recovery_commands_round_trip() {
+        // Bare `:recovery enable` carries no passphrase and must still parse.
+        let bare = serde_json::to_string(&super::Command::RecoveryEnable { passphrase: None })
+            .expect("encode");
+        assert_eq!(bare, r#"{"cmd":"recovery-enable","passphrase":null}"#);
+        let super::Command::RecoveryEnable { passphrase } =
+            serde_json::from_str(&bare).expect("round trip")
+        else {
+            panic!("expected a recovery-enable command")
+        };
+        assert_eq!(passphrase, None);
+
+        let with = serde_json::to_string(&super::Command::RecoveryEnable {
+            passphrase: Some("correct horse".to_string()),
+        })
+        .expect("encode");
+        let super::Command::RecoveryEnable { passphrase } =
+            serde_json::from_str(&with).expect("round trip")
+        else {
+            panic!("expected a recovery-enable command")
+        };
+        assert_eq!(passphrase.as_deref(), Some("correct horse"));
+
+        let event: Event = serde_json::from_str(
+            r##"{"event":"recovery-status","enabled":true,"backup_on_server":false}"##,
+        )
+        .unwrap();
+        match event {
+            Event::RecoveryStatus {
+                enabled,
+                backup_on_server,
+            } => {
+                assert!(enabled);
+                assert!(!backup_on_server);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
