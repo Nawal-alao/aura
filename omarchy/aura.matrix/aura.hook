@@ -1,0 +1,29 @@
+#!/bin/bash
+#
+# aura.hook — re-read the theme after omarchy-theme-set.
+#
+# Omarchy calls every executable in ~/.config/omarchy/hooks/theme-set.d/ with
+# the snake-cased name of the theme it just applied.
+#
+# `omarchy-theme-set` installs a theme with `rm -rf current/theme && mv
+# current/next-theme current/theme`, which destroys any inotify watch inside
+# the theme directory. Aura's watcher sits one level up, on `current/`, and
+# filters for `theme.name`, so it normally survives that. The touch below is a
+# belt-and-braces fallback for the race between the inode swap and the watcher:
+# it guarantees a fresh write event on the file the watcher is actually looking
+# at, so an attached aura-tui recolours even if the first event was lost.
+#
+# A touch on a file that just changed is harmless: the watcher reloads, sees
+# the same palette and renders the same frame.
+
+set -euo pipefail
+
+theme_name="$HOME/.local/state/omarchy/current/theme.name"
+
+# Nothing to poke if the theme was applied somewhere else (or before first
+# login). Exit quietly: a missing state dir is not this hook's problem.
+[[ -e $theme_name ]] || exit 0
+
+# Rewrite the mtime so the watcher gets a fresh change event even if the
+# rm+mv swap raced it.
+touch "$theme_name"

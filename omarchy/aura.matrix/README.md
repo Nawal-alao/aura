@@ -37,6 +37,30 @@ plugin's checks from here instead:
 ./tests/run.sh
 ```
 
+### Desktop notifications
+
+The daemon surfaces unread mentions as Omarchy notifications through
+`/usr/bin/omarchy-notification-send` (D-Bus `org.freedesktop.Notifications`)
+when no TUI is attached. Clicking a toast runs `aura open <room_id>` and
+opens the room in any attached `aura-tui` — the same command the bar uses.
+
+Nothing extra is needed for this; it lives in the daemon, not in the widget.
+
+### Theme hook
+
+`aura-tui` recolours itself when the theme changes, but `omarchy-theme-set`
+replaces `current/theme` with `rm -rf` + `mv`, which races an inotify watch.
+Install the fallback hook so the watcher always gets a write event, even when
+a theme is set while no `aura-tui` is running:
+
+```sh
+mkdir -p ~/.config/omarchy/hooks/theme-set.d
+ln -s "$PWD/aura.hook" ~/.config/omarchy/hooks/theme-set.d/aura.hook
+```
+
+The hook is idempotent: it touches `current/theme.name` (the stable file the
+watcher filters on), so running it against an unchanged theme is a no-op.
+
 ## Settings
 
 Set in `~/.config/omarchy/shell.json` under the widget's entry:

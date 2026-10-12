@@ -135,7 +135,50 @@ ShellRoot {
       probe.check(false, "openRoom ignores an empty room id", String(e))
     }
 
+    Qt.callLater(runBadge)
+  }
+
+  // The count used to be pinned to the glyph's corner with negative margins, so
+  // it hung past the widget on both axes: above the bar and into the next slot.
+  // This asserts it is laid out inside the widget.
+  function runBadge() {
+    var w = probe.widget
+    var button = probe.findByName(w, "auraBarButton")
+    var badge = probe.findByName(w, "auraBarBadge")
+
+    probe.check(!!badge, "the badge is reachable by objectName")
+    if (!badge) return Qt.callLater(runPanel)
+
+    // The status is injected and read back in the same turn: the file watcher is
+    // asynchronous and would reset `status` to null between frames, and QML
+    // bindings (including anchors) settle synchronously anyway.
+    w.statusFile.watchChanges = false
+    w.status = probe.statusWithBadge(42)
+
+    probe.check(badge.visible === true, "the badge shows when there are unreads",
+                "value=" + badge.value)
+    probe.check(button.x === 0, "the glyph stays pinned to the widget's left edge",
+                "x=" + button.x)
+    // One pixel of slack absorbs sub-pixel rounding in the layout.
+    probe.check(badge.x >= -1, "the badge does not spill past the widget's left",
+                "x=" + badge.x)
+    probe.check(badge.x + badge.width <= w.width + 1,
+                "the badge does not spill past the widget's right",
+                "right=" + (badge.x + badge.width) + " w=" + w.width)
+    probe.check(badge.y >= -1, "the badge does not rise above the bar",
+                "y=" + badge.y)
+    probe.check(badge.y + badge.height <= w.height + 1,
+                "the badge does not fall below the bar",
+                "bottom=" + (badge.y + badge.height) + " h=" + w.height)
+
+    w.status = null
     Qt.callLater(runPanel)
+  }
+
+  function statusWithBadge(count) {
+    var s = probe.status()
+    s.totals = { unread: count, mentions: 0 }
+    return s
   }
 
   function runPanel() {

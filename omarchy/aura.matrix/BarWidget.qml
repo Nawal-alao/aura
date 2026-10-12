@@ -159,7 +159,18 @@ BarWidget {
     }
   }
 
-  implicitWidth: button.implicitWidth
+  // The widget's width is the icon's slot plus, when a count is showing, the
+  // room the count needs beyond the slot. The bar lays widgets edge to edge, so
+  // without this slack a count wider than the glyph's slot would spill into
+  // whatever Omarchy placed next. Deriving the slack from the label's own width
+  // (never from `badge.width`) keeps it from feeding back into the layout.
+  readonly property real badgeSlack: badge.visible
+    ? Math.max(0, badge.implicitWidth - Style.space(12))
+    : 0
+  // The glyph stays in its slot on the left; the slack is reserved to its right
+  // so the badge never moves the icon.
+  readonly property real glyphSlot: button.implicitWidth
+  implicitWidth: glyphSlot + badgeSlack
   implicitHeight: button.implicitHeight
 
   onBarChanged: injectPanel()
@@ -176,14 +187,23 @@ BarWidget {
     }
   }
 
+  // The button owns only the glyph's slot, pinned to the widget's left edge so
+  // reserving `badgeSlack` on the right cannot drag the glyph off its optical
+  // centre. `width` is set explicitly because the default `anchors.fill` would
+  // stretch it across the whole widget.
   BarIconButton {
     id: button
     // Named so tests/runtime-probe.qml can find the real button instead of
     // guessing at `children[0]`, which is a FileView here.
     objectName: "auraBarButton"
-    anchors.fill: parent
     bar: root.bar
     slotSize: Style.bar.statusSlot
+    anchors.left: parent.left
+    anchors.leftMargin: 0
+    anchors.verticalCenter: parent.verticalCenter
+    width: root.glyphSlot
+    height: root.glyphSlot
+
     // Always a glyph, never an empty string: WidgetButton sets
     // `hasVisualContent: text !== ""` and hides itself with `opacity: 0`
     // otherwise. An empty-text version of this button would be invisible -- and
@@ -198,19 +218,22 @@ BarWidget {
     }
   }
 
-  // Counts render next to the glyph rather than inside the icon canvas: the
-  // canvas is optically centred for a single glyph, and a number inside it
-  // would shift the glyph off that axis.
+  // The count sits over the glyph's top-right corner, inside the widget's
+  // reserved slack: anchored to the button's own top edge (never above it, or
+  // the badge would poke out of the bar) and to the widget's right edge (never
+  // past it, or it would overlap the next widget). The number is drawn rather
+  // than put inside the icon canvas, which is optically centred for a single
+  // glyph and would shift if a number were added to it.
   Rectangle {
     id: badge
+    // Named so tests/runtime-probe.qml can assert the count stays inside the
+    // widget's bounds instead of guessing at child order.
+    objectName: "auraBarBadge"
     visible: root.status && Model.badge(root.status) > 0
-    // Over the icon's corner, not beside it. The widget's implicitWidth is the
-    // button's slot only, so a badge hanging off `button.right` would overlap
-    // whatever Omarchy laid out next.
     anchors.top: button.top
-    anchors.right: button.right
-    anchors.topMargin: -Style.space(4)
-    anchors.rightMargin: -Style.space(4)
+    anchors.topMargin: -Style.space(2)
+    anchors.right: parent.right
+    anchors.rightMargin: 0
     z: 10
 
     readonly property int value: root.status ? Model.badge(root.status) : 0
