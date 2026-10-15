@@ -3,10 +3,17 @@
 //! The writes that change a room's membership or its unread state, as opposed
 //! to what is said in it.
 
+use std::collections::{HashMap, HashSet};
+
 use matrix_sdk::Client;
 use matrix_sdk::room::Receipts;
+use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::ruma::RoomOrAliasId;
 use matrix_sdk::ruma::OwnedServerName;
+use matrix_sdk::ruma::api::client::space::get_hierarchy;
+use matrix_sdk::ruma::room::{JoinRuleSummary, RoomType};
+
+use aura_core::state::{RoomPreview, SpaceRoom};
 
 use crate::sync::Shared;
 
@@ -140,4 +147,272 @@ pub(super) async fn join(
     let joined = room.room_id().to_string();
     tracing::info!(room_id = %joined, alias = room_or_alias, "joined a room");
     Ok(joined)
+}
+
+/// How many pages of a space hierarchy to follow before giving up.
+///
+/// The endpoint paginates, and a space can nest deep enough to answer with a
+/// new token forever. Ten pages is far more than any space a reader opens by
+/// hand and keeps a broken tree from hanging the fetch.
+const MAX_HIERARCHY_PAGES: usize = 10;
+
+/// Walks a space's hierarchy and returns the rooms the browser should show.
+///
+/// The endpoint answers in pages, so they are all followed here and the caller
+/// gets one list: the browser draws a spinner until it arrives, and streaming
+/// half a tree into a list a keypress may be walking is more machinery than the
+/// wait justifies. The list is ordered depth-first, so a child sits directly
+/// under its parent, and carries each room's resolved depth.
+///
+/// Rooms the reader is neither in nor able to join are dropped: the browser
+/// exists to get somewhere, and a room reachable by neither is not a place.
+/// Subspaces are kept regardless, because dropping one would detach the branch
+/// below it. The requested space itself is left out; the browser names it in its
+/// header, and its children are the top of the tree.
+pub(super) async fn space_hierarchy(client: &Client, room_id: &str) -> anyhow::Result<Vec<SpaceRoom>> {
+    let space_id = OwnedRoomId::try_from(room_id)
+        .map_err(|error| anyhow::anyhow!("{room_id} is not a room id: {error}"))?;
+    let root = space_id.to_string();
+
+    let mut chunks = Vec::new();
+    let mut from = None;
+    for _ in 0..MAX_HIERARCHY_PAGES {
+        let mut request = get_hierarchy::v1::Request::new(space_id.clone());
+        request.from = from;
+        let response = client.send(request).await?;
+        chunks.extend(response.rooms);
+        match response.next_batch {
+            Some(token) => from = Some(token),
+            None => break,
+        }
+    }
+
+    // A chunk names its children in `children_state`, so a room's parent is
+    // whichever chunk listed it. Built over every chunk, before filtering, so a
+    // parent the reader cannot see does not orphan a child that is visible; the
+    // child then reads as a root, which is honest -- reachable, but not through
+    // anything on screen.
+    let mut parent: HashMap<String, String> = HashMap::new();
+    for chunk in &chunks {
+        for child in &chunk.children_state {
+            if let Ok(event) = child.deserialize() {
+                parent
+                    .entry(event.state_key.to_string())
+                    .or_insert_with(|| chunk.summary.room_id.to_string());
+            }
+        }
+    }
+
+    let mut rooms = Vec::new();
+    for chunk in &chunks {
+        let summary = &chunk.summary;
+        let id = summary.room_id.to_string();
+        if id == *root {
+            continue;
+        }
+        let joined = client.get_room(&summary.room_id).is_some();
+        let joinable = matches!(
+            summary.join_rule,
+            JoinRuleSummary::Public
+                | JoinRuleSummary::Restricted(_)
+                | JoinRuleSummary::KnockRestricted(_)
+        );
+        let is_space = matches!(summary.room_type, Some(RoomType::Space));
+        if !joined && !joinable && !is_space {
+            continue;
+        }
+        rooms.push(SpaceRoom {
+            name: summary
+                .name
+                .clone()
+                .or_else(|| summary.canonical_alias.as_ref().map(ToString::to_string))
+                .unwrap_or_else(|| id.clone()),
+            topic: summary.topic.clone(),
+            canonical_alias: summary.canonical_alias.as_ref().map(ToString::to_string),
+            num_joined_members: i64::from(summary.num_joined_members).max(0) as u64,
+            parent: parent.get(&id).cloned(),
+            room_id: id,
+            depth: 0,
+            joined,
+            is_space,
+            join_rule: join_rule_name(&summary.join_rule).to_string(),
+            world_readable: summary.world_readable,
+        });
+    }
+
+    Ok(arrange_tree(rooms))
+}
+
+/// Describes a room the reader has not joined, for the space browser.
+///
+/// The endpoint is asked by id rather than alias: the browser already holds one
+/// for every row, and an id needs no `via` servers to resolve. Message history is
+/// deliberately not fetched -- the SDK offers none for a room the client has not
+/// joined, and a preview that guessed at it would be worse than a metadata panel
+/// that says what it is.
+pub(super) async fn room_preview(client: &Client, room_id: &str) -> anyhow::Result<RoomPreview> {
+    let id = <&RoomOrAliasId>::try_from(room_id)
+        .map_err(|error| anyhow::anyhow!("{room_id} is not a room id: {error}"))?;
+    let preview = client.get_room_preview(id, Vec::new()).await?;
+
+    let canonical_alias = preview.canonical_alias.as_ref().map(ToString::to_string);
+    let room_id = preview.room_id.to_string();
+    Ok(RoomPreview {
+        name: preview
+            .name
+            .clone()
+            .or_else(|| canonical_alias.clone())
+            .unwrap_or_else(|| room_id.clone()),
+        topic: preview.topic.clone(),
+        canonical_alias,
+        num_joined_members: preview.num_joined_members,
+        join_rule: preview
+            .join_rule
+            .as_ref()
+            .map_or("unknown", join_rule_name)
+            .to_string(),
+        is_space: matches!(preview.room_type, Some(RoomType::Space)),
+        world_readable: preview.is_world_readable.unwrap_or(false),
+        room_id,
+    })
+}
+
+/// The wire name for a join rule, as the browser prints it.
+fn join_rule_name(rule: &JoinRuleSummary) -> &'static str {
+    match rule {
+        JoinRuleSummary::Public => "public",
+        JoinRuleSummary::Invite => "invite",
+        JoinRuleSummary::Knock => "knock",
+        JoinRuleSummary::Restricted(_) => "restricted",
+        JoinRuleSummary::KnockRestricted(_) => "knock restricted",
+        JoinRuleSummary::Private => "private",
+        // The enum is `non_exhaustive`: a rule this build does not know is
+        // shown verbatim rather than treated as public.
+        _ => "unknown",
+    }
+}
+
+/// Orders a flat room list depth-first and writes each room's depth.
+///
+/// Sibling rooms sort by name so a subtree's order is stable between fetches;
+/// a room whose parent is missing -- filtered out, or a cycle -- is treated as a
+/// root, which keeps every room in the list exactly once.
+fn arrange_tree(rooms: Vec<SpaceRoom>) -> Vec<SpaceRoom> {
+    let present: HashSet<&str> = rooms.iter().map(|room| room.room_id.as_str()).collect();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    for room in &rooms {
+        match room.parent.as_deref() {
+            Some(parent) if present.contains(parent) => {
+                children
+                    .entry(parent.to_string())
+                    .or_default()
+                    .push(room.room_id.clone());
+            }
+            _ => roots.push(room.room_id.clone()),
+        }
+    }
+
+    let name_of = |id: &str| {
+        rooms
+            .iter()
+            .find(|room| room.room_id == id)
+            .map(|room| room.name.to_lowercase())
+            .unwrap_or_default()
+    };
+    for siblings in children.values_mut() {
+        siblings.sort_by_key(|id| name_of(id));
+    }
+    roots.sort_by_key(|id| name_of(id));
+
+    let mut remaining: HashMap<String, SpaceRoom> =
+        rooms.into_iter().map(|room| (room.room_id.clone(), room)).collect();
+
+    // A stack, not recursion: space trees are shallow in practice but there is
+    // no depth the input cannot in principle reach, and a room list is the last
+    // place to risk the stack.
+    let mut ordered = Vec::with_capacity(remaining.len());
+    let mut stack: Vec<(String, u8)> = roots.into_iter().rev().map(|id| (id, 0)).collect();
+    while let Some((id, depth)) = stack.pop() {
+        let Some(mut room) = remaining.remove(&id) else {
+            continue;
+        };
+        room.depth = depth;
+        // Reversed so the first sibling is popped, and drawn, first.
+        for child in children.remove(&id).unwrap_or_default().into_iter().rev() {
+            stack.push((child, depth.saturating_add(1)));
+        }
+        ordered.push(room);
+    }
+
+    // Anything left hung off a cycle and was never reached from a root. It has
+    // to appear; showing it flat is better than dropping a room on a technicality.
+    let mut orphaned: Vec<SpaceRoom> = remaining.into_values().collect();
+    orphaned.sort_by_key(|room| room.name.to_lowercase());
+    ordered.extend(orphaned);
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room(id: &str, name: &str, parent: Option<&str>) -> SpaceRoom {
+        SpaceRoom {
+            room_id: id.to_string(),
+            name: name.to_string(),
+            parent: parent.map(str::to_string),
+            ..SpaceRoom::default()
+        }
+    }
+
+    /// The walk is depth-first and sits each child directly under its parent,
+    /// while siblings come out in name order so two fetches of the same space
+    /// draw the same list.
+    #[test]
+    fn a_branch_is_ordered_depth_first_with_sorted_siblings() {
+        let ordered = arrange_tree(vec![
+            room("!b", "Bravo", None),
+            room("!a", "Alpha", None),
+            room("!a2", "Zulu", Some("!a")),
+            room("!a1", "Mike", Some("!a")),
+        ]);
+        let ids: Vec<_> = ordered.iter().map(|room| room.room_id.as_str()).collect();
+        assert_eq!(ids, ["!a", "!a1", "!a2", "!b"]);
+        let depths: Vec<_> = ordered.iter().map(|room| room.depth).collect();
+        assert_eq!(depths, [0, 1, 1, 0]);
+    }
+
+    /// A child whose parent was filtered out is not lost with it: it becomes a
+    /// root of its own rather than vanishing from the browser.
+    #[test]
+    fn a_room_with_a_missing_parent_keeps_its_place_as_a_root() {
+        let ordered = arrange_tree(vec![room("!a", "Alpha", Some("!gone"))]);
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].room_id, "!a");
+        assert_eq!(ordered[0].depth, 0);
+    }
+
+    /// A parent cycle has no root to start from, so both rooms would be skipped
+    /// by the walk. They are kept, one each, rather than dropped.
+    #[test]
+    fn a_cycle_still_yields_every_room_once() {
+        let ordered = arrange_tree(vec![
+            room("!a", "Alpha", Some("!b")),
+            room("!b", "Bravo", Some("!a")),
+        ]);
+        let mut ids: Vec<_> = ordered.iter().map(|room| room.room_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["!a", "!b"]);
+    }
+
+    /// The wire names the browser prints: joining rules this build understands
+    /// are spelled out, and an unknown one is not mistaken for public.
+    #[test]
+    fn join_rules_are_named_for_the_reader() {
+        assert_eq!(join_rule_name(&JoinRuleSummary::Public), "public");
+        assert_eq!(join_rule_name(&JoinRuleSummary::Invite), "invite");
+        assert_eq!(join_rule_name(&JoinRuleSummary::Knock), "knock");
+        assert_eq!(join_rule_name(&JoinRuleSummary::Private), "private");
+    }
 }

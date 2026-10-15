@@ -8,12 +8,15 @@
 //! keep working when no terminal is open.
 
 use anyhow::Context;
-use aura_core::{Config, Phase, Status};
+use aura_core::{Config, Phase, Status, SyncStep};
 use aura_theme::{Paths, load_detailed};
+use crate::sync::Shared;
 use matrix_sdk::Client;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::RequestConfig;
+use matrix_sdk::ruma::api::client::uiaa;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// `Clone` so a login against `--homeserver` can run on a scoped copy instead
@@ -36,11 +39,25 @@ pub struct StatePaths {
 impl Options {
     pub fn from_env() -> anyhow::Result<Self> {
         let config = Config::load()?;
-        anyhow::ensure!(
-            aura_core::state_dir().exists()
-                || std::fs::create_dir_all(aura_core::state_dir()).is_ok(),
-            "could not create the Aura state directory"
-        );
+        // Owner-only, and recursive: the state holds device keys and history.
+        aura_core::ensure_state_dir().context("creating the Aura state directory")?;
+        let socket = aura_core::socket_path();
+        // The socket's parent is `$XDG_RUNTIME_DIR` when one is set, or the
+        // private `run/` directory beside the state. Creating it here means the
+        // lock and the listener never land in a directory we do not own; only
+        // the fallback is narrowed, since the runtime directory is already the
+        // user's own and may be shared with other session services.
+        if let Some(parent) = socket.parent() {
+            if parent.starts_with(aura_core::state_dir()) {
+                aura_core::ensure_private_dir(parent).with_context(|| {
+                    format!("creating the socket directory {}", parent.display())
+                })?;
+            } else {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("creating the socket directory {}", parent.display())
+                })?;
+            }
+        }
         Ok(Self {
             config,
             state: StatePaths {
@@ -48,7 +65,7 @@ impl Options {
                 status: aura_core::status_path(),
                 session: aura_core::session_path(),
             },
-            socket: aura_core::socket_path(),
+            socket,
         })
     }
 }
@@ -64,7 +81,10 @@ impl Options {
 /// it, room timelines are dropped on the floor, nothing is ever persisted for
 /// history, and `Room::latest_event` stays empty forever, which shows up as a
 /// room list where every preview is blank.
-pub async fn build_client(options: &Options) -> anyhow::Result<Client> {
+pub async fn build_client(
+    options: &Options,
+    reporter: Option<Arc<Shared>>,
+) -> anyhow::Result<Client> {
     let homeserver = url::Url::parse(&options.config.homeserver)?;
     let client = Client::builder()
         .homeserver_url(homeserver)
@@ -84,11 +104,18 @@ pub async fn build_client(options: &Options) -> anyhow::Result<Client> {
         )
         .build()
         .await?;
+    harden_store(&options.state.store);
     client
         .event_cache()
         .subscribe()
         .context("subscribing the event cache to sync responses")?;
 
+    // The SDK initializes the Olm machine here: the account's own device
+    // keys are loaded and the crypto store is set up. This is the
+    // "préparation du chiffrement" step.
+    if let Some(ref shared) = reporter {
+        shared.set_step(SyncStep::PreparingEncryption);
+    }
     client
         .encryption()
         .wait_for_e2ee_initialization_tasks()
@@ -97,11 +124,34 @@ pub async fn build_client(options: &Options) -> anyhow::Result<Client> {
     Ok(client)
 }
 
+/// Tightens the sqlite store to owner-only, as defense in depth.
+///
+/// The store holds device keys, per-room Olm sessions and message history, but
+/// `sqlite_store` creates it with the process umask, so on a permissive umask
+/// it would be group- or world-readable. The `0700` state directory already
+/// keeps other users out; narrowing the store too means a reader who somehow
+/// gets past the directory (a copied tree, a backup) still cannot open it. Best
+/// effort: a failure is logged, not fatal.
+fn harden_store(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+            tracing::warn!(%error, path = %path.display(), "could not tighten store permissions");
+        }
+    }
+}
+
 /// Restores a previously saved session, if there is one.
 ///
 /// Returns whether the client is logged in afterwards. A missing file is the
 /// normal first-run case, not an error.
-pub async fn restore(client: &Client, path: &Path) -> anyhow::Result<bool> {
+pub async fn restore(
+    client: &Client,
+    path: &Path,
+    reporter: Option<Arc<Shared>>,
+) -> anyhow::Result<bool> {
     let Some(saved) = load_session(path)? else {
         return Ok(false);
     };
@@ -122,7 +172,7 @@ pub async fn restore(client: &Client, path: &Path) -> anyhow::Result<bool> {
     // Cross-signing is an identity upgrade, not the session itself: a homeserver
     // demanding interactive auth (keys already exist, recovery in the way) must
     // not take the daemon down with it, or every restart becomes a coin flip.
-    if let Err(error) = bootstrap_cross_signing(client).await {
+    if let Err(error) = bootstrap_cross_signing(client, None, reporter).await {
         tracing::warn!(%error, "cross-signing not bootstrapped, continuing without it");
     }
     Ok(true)
@@ -139,6 +189,7 @@ pub async fn login(
     config: &Config,
     username: &str,
     password: &str,
+    reporter: Option<Arc<Shared>>,
 ) -> anyhow::Result<()> {
     let mut login = client
         .matrix_auth()
@@ -155,16 +206,38 @@ pub async fn login(
 
     // The session is saved; refusing the login over an optional identity step
     // would throw away a working token for something the next attempt can redo.
-    if let Err(error) = bootstrap_cross_signing(client).await {
+    if let Err(error) = bootstrap_cross_signing(client, None, reporter).await {
         tracing::warn!(%error, "cross-signing not bootstrapped, continuing without it");
     }
     Ok(())
 }
 
-async fn bootstrap_cross_signing(client: &Client) -> anyhow::Result<()> {
+/// Bootstraps cross-signing, answering the homeserver's interactive-auth
+/// challenge when a password is provided.
+///
+/// The first attempt is always unauthenticated: a server with no conflicting
+/// keys accepts it, and one that has cross-signing keys on record answers with
+/// a [`UiaaResponse`], the session id of which is what a retry must carry.
+/// `password` is used for that retry and dropped -- the daemon never stores or
+/// logs it, exactly like the recovery key.
+pub(crate) async fn bootstrap_cross_signing(
+    client: &Client,
+    password: Option<&str>,
+    reporter: Option<Arc<Shared>>,
+) -> anyhow::Result<()> {
+    // The "chargement des clés" step: cross-signing keys are loaded or
+    // created here. Report it before the potentially slow bootstrap.
+    if let Some(ref shared) = reporter {
+        shared.set_step(SyncStep::LoadingKeys);
+    }
     let encryption = client.encryption();
+    // Only the unattended path (daemon startup) makes use of the local check:
+    // a store with private keys but an empty server must not be reported as
+    // "already set up". An explicit `:bootstrap <password>` always attempts the
+    // upload and lets the homeserver's interactive auth decide.
     let status = encryption.cross_signing_status().await;
-    if let Some(status) = status
+    if password.is_none()
+        && let Some(status) = status
         && status.is_complete()
     {
         tracing::info!("cross-signing already set up");
@@ -172,10 +245,35 @@ async fn bootstrap_cross_signing(client: &Client) -> anyhow::Result<()> {
     }
 
     tracing::info!("bootstrapping cross-signing");
-    encryption
-        .bootstrap_cross_signing(None)
-        .await
-        .context("bootstrapping cross-signing")?;
+    match encryption.bootstrap_cross_signing(None).await {
+        Ok(()) => (),
+        Err(error) => {
+            // A non-UIA failure is real: report it without a second attempt.
+            let Some(response) = error.as_uiaa_response() else {
+                return Err(error).context("bootstrapping cross-signing");
+            };
+            // The homeserver wants proof it is really us (keys already on
+            // record). Without a password there is nothing more to try.
+            let Some(password) = password else {
+                return Err(anyhow::anyhow!(
+                    "the homeserver wants interactive auth (your account password); \
+                     run `:bootstrap <password>`"
+                ));
+            };
+            let user = client.user_id().ok_or_else(|| {
+                anyhow::anyhow!("no user id while answering the interactive-auth challenge")
+            })?;
+            let mut password = uiaa::Password::new(
+                uiaa::MatrixUserIdentifier::from(user.to_owned()).into(),
+                password.to_string(),
+            );
+            password.session = response.session.clone();
+            encryption
+                .bootstrap_cross_signing(Some(uiaa::AuthData::Password(password)))
+                .await
+                .context("bootstrapping cross-signing")?;
+        }
+    }
     tracing::info!("cross-signing bootstrapped");
     Ok(())
 }
@@ -281,16 +379,18 @@ pub async fn login_fresh(
     options: &Options,
     username: &str,
     password: &str,
+    reporter: Option<Arc<Shared>>,
 ) -> anyhow::Result<Client> {
     stash_store(&options.state.store)?;
     let attempt = async {
-        let client = build_client(options).await?;
+        let client = build_client(options, reporter.clone()).await?;
         login(
             &client,
             &options.state.session,
             &options.config,
             username,
             password,
+            reporter,
         )
         .await?;
         anyhow::Ok(client)
@@ -364,11 +464,12 @@ fn load_saved(raw: &str) -> anyhow::Result<SavedSession> {
 /// Writes the session with owner-only permissions.
 ///
 /// The access token is a bearer credential: anyone who reads the file is
-/// logged in as the user. `write` then `set_permissions` rather than an
-/// `OpenOptions::mode` so the mode also applies when the file already exists.
+/// logged in as the user. The file is created mode `0600` from the start (see
+/// below), and re-narrowed after the write for the case where an existing file
+/// carried looser permissions from an older build.
 pub fn save_session(path: &Path, session: &MatrixSession, homeserver: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -381,7 +482,15 @@ pub fn save_session(path: &Path, session: &MatrixSession, homeserver: &str) -> a
         .context("a session serialises to a JSON object")?;
     fields.insert("homeserver".into(), homeserver.into());
 
-    let mut file = std::fs::File::create(path)?;
+    // `mode` applies only when the file is created, so a brand-new token is
+    // never briefly world-readable; the explicit `set_permissions` afterwards
+    // covers an existing file whose mode an older build left loose.
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
     file.write_all(&serde_json::to_vec_pretty(&value)?)?;
     file.sync_all()?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -430,9 +539,11 @@ pub fn publish_disconnected(options: &Options, reason: &str) {
         warnings: vec![reason.to_string()],
         user_id: previous.user_id.clone(),
         phase: Phase::Error,
+        step: SyncStep::Connecting,
+        cached: false,
     };
 
-    if let Err(error) = write_status(&options.state.status, &status) {
+    if let Err(error) = publish(options, &status) {
         tracing::warn!(%error, "could not publish the disconnected status");
     } else {
         tracing::info!(reason, "published a disconnected status");
@@ -470,8 +581,21 @@ pub fn publish_initial(options: &Options) -> anyhow::Result<Status> {
         ..Status::default()
     };
 
-    write_status(&options.state.status, &status)?;
+    publish(options, &status)?;
     Ok(status)
+}
+
+/// Writes the status file, unless the reader turned publishing off.
+///
+/// `status.json` exists for the Omarchy bar widget, so a machine without one can
+/// keep the file out of the state directory with `publish_status = false`. Only
+/// the file write is skipped: the in-memory status the socket serves is
+/// unaffected, so the TUI and `aura status` still see the account.
+pub fn publish(options: &Options, status: &Status) -> anyhow::Result<()> {
+    if !options.config.publish_status {
+        return Ok(());
+    }
+    write_status(&options.state.status, status)
 }
 
 /// Writes `status.json` for the bar widget.
@@ -491,8 +615,8 @@ pub fn write_status(path: &std::path::Path, status: &Status) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::{
-        Options, StatePaths, build_client, drop_stash, publish_disconnected, stash_store,
-        unstash_store, write_status,
+        MatrixSession, Options, StatePaths, build_client, drop_stash, publish,
+        publish_disconnected, save_session, stash_store, unstash_store, write_status,
     };
     use aura_core::{Config, RoomCounts, RoomKind, RoomSummary, Status};
 
@@ -527,6 +651,37 @@ mod tests {
             depth: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_saved_session_is_never_readable_by_another_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A brand-new file must be born 0600, not created 0644 and narrowed a
+        // moment later: whoever reads it while it is loose is logged in as the
+        // user whose token it holds.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let raw = r#"{"user_id":"@u:example.org","device_id":"DEVICE","access_token":"tok"}"#;
+        let session: MatrixSession = serde_json::from_str(raw).unwrap();
+
+        save_session(&path, &session, "https://example.org").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "a fresh session file is owner-only"
+        );
+
+        // A file an older build left loose is narrowed on the next write.
+        let loose = dir.path().join("loose.json");
+        std::fs::write(&loose, b"{}").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_session(&loose, &session, "https://example.org").unwrap();
+        assert_eq!(
+            std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "an existing file is narrowed"
+        );
     }
 
     #[test]
@@ -594,6 +749,28 @@ mod tests {
         assert!(!parsed.connected);
         assert_eq!(parsed.revision, 1);
         assert!(parsed.rooms.is_empty());
+    }
+
+    /// With `publish_status = false` the daemon still keeps a status in memory
+    /// for the socket, but must not leave a `status.json` behind for the bar.
+    #[test]
+    fn publishing_off_keeps_the_status_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = options_in(dir.path());
+        options.config.publish_status = false;
+
+        publish(&options, &Status::default()).unwrap();
+        publish_disconnected(&options, "no session");
+
+        assert!(
+            !options.state.status.exists(),
+            "the file must not be written when publishing is off"
+        );
+
+        // Turning it back on writes again, so the switch is not sticky.
+        options.config.publish_status = true;
+        publish(&options, &Status::default()).unwrap();
+        assert!(options.state.status.exists());
     }
 
     #[test]
@@ -757,7 +934,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let options = options_in(dir.path());
 
-        let client = build_client(&options).await.expect("builds offline");
+        let client = build_client(&options, None).await.expect("builds offline");
 
         assert!(
             client.event_cache().has_subscribed(),

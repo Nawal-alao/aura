@@ -18,7 +18,9 @@
 
 use aura_core::Event;
 use matrix_sdk::Client;
+use matrix_sdk::encryption::CrossSigningResetAuthType;
 use matrix_sdk::encryption::recovery::RecoveryState;
+use matrix_sdk::ruma::api::client::uiaa;
 
 /// Reports where key backup and recovery stand.
 pub(super) async fn status(client: &Client) -> Vec<Event> {
@@ -93,5 +95,69 @@ fn enable_failure(error: &matrix_sdk::encryption::recovery::RecoveryError) -> St
             "a key backup already exists on the server; use :recovery recover <key>".to_string()
         }
         other => format!("could not enable recovery: {other}"),
+    }
+}
+
+/// Regenerates the cross-signing identity, proving it with `password`.
+///
+/// [`Recovery::reset_identity`] starts by deleting the server-side key backup
+/// and marking secret storage disabled -- the keys on record are gone either
+/// way -- then uploads a fresh set of cross-signing keys. That upload is what
+/// needs the password: the homeserver answers with an interactive-auth
+/// challenge naming a flow the reader has to complete. The fresh identity's
+/// private keys land back in the account's secret store, under the recovery
+/// key that already exists, and a new backup is created. Other sessions of the
+/// account must be verified again, which is the price of repairing an identity
+/// the server no longer holds.
+pub(super) async fn reset_identity(client: &Client, password: &str) -> Vec<Event> {
+    let recovery = client.encryption().recovery();
+    let handle = match recovery.reset_identity().await {
+        Ok(handle) => handle,
+        Err(error) => {
+            return vec![Event::CrossSigningFailed {
+                reason: format!("could not reset identity: {error}"),
+            }];
+        }
+    };
+
+    // No interactive auth demanded -- nothing left to do, the reset and the
+    // backup re-enable are already done.
+    let Some(handle) = handle else {
+        return vec![Event::CrossSigningDone {
+            message: "identity reset, cross-signing uploaded".to_string(),
+        }];
+    };
+
+    let auth = match handle.auth_type() {
+        CrossSigningResetAuthType::Uiaa(response) => {
+            let Some(user) = client.user_id() else {
+                return vec![Event::CrossSigningFailed {
+                    reason: "no user id while answering the interactive-auth challenge".to_string(),
+                }];
+            };
+            let mut password = uiaa::Password::new(
+                uiaa::MatrixUserIdentifier::from(user.to_owned()).into(),
+                password.to_string(),
+            );
+            password.session = response.session.clone();
+            uiaa::AuthData::Password(password)
+        }
+        // An OAuth-issued appointment would need a browser the TUI does not have.
+        CrossSigningResetAuthType::OAuth(_) => {
+            return vec![Event::CrossSigningFailed {
+                reason: "the homeserver wants OAuth approval; reset the identity from a
+                        client that can open a browser"
+                    .to_string(),
+            }];
+        }
+    };
+
+    match handle.reset(Some(auth)).await {
+        Ok(()) => vec![Event::CrossSigningDone {
+            message: "identity reset, cross-signing uploaded".to_string(),
+        }],
+        Err(error) => vec![Event::CrossSigningFailed {
+            reason: format!("could not finish the identity reset: {error}"),
+        }],
     }
 }

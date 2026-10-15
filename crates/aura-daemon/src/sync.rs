@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::messages;
 use crate::rooms::{self, Activity, RoomFacts};
 use crate::session::write_status;
-use aura_core::{Event, Phase, Status};
+use aura_core::{Event, Phase, Status, SyncStep};
 use matrix_sdk::Client;
 use matrix_sdk::LoopCtrl;
 use matrix_sdk::config::SyncSettings;
@@ -127,6 +127,9 @@ pub struct Shared {
     /// cadence forever is pointless, so the loop backs off hard and tells the
     /// TUI once that the session has to be re-established.
     token_dead: AtomicBool,
+    /// Set when the first sync response has been processed, so the step
+    /// advances from FetchingRooms to Done.
+    first_sync_done: AtomicBool,
 }
 
 impl Shared {
@@ -186,6 +189,37 @@ impl Shared {
     pub fn set_client_attached(&self, attached: bool) {
         self.client_attached
             .store(attached, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets the fine-grained first-sync step and broadcasts the update.
+    ///
+    /// Only called by the daemon when it reaches a real milestone in the
+    /// startup sequence. Each step corresponds to a moment the daemon
+    /// genuinely passes through; nothing is invented to fill gaps.
+    pub fn set_step(&self, step: SyncStep) {
+        let mut status = self.published();
+        status.step = step;
+        // Also update the phase to match: while stepping through the first
+        // sync we are in Phase::Syncing; once Done we become Live.
+        status.phase = match step {
+            SyncStep::Connecting => Phase::Connecting,
+            SyncStep::PreparingEncryption | SyncStep::LoadingKeys | SyncStep::FetchingRooms => Phase::Syncing,
+            SyncStep::Done => Phase::Live,
+        };
+        // Mark dirty so the publisher wakes and broadcasts the new status.
+        self.mark_dirty();
+    }
+
+    /// Sets whether the local store had rooms at startup (a cache).
+    ///
+    /// This is called once at the start of the sync loop, based on whether
+    /// `client.rooms()` is already populated. A cached launch shows the rooms
+    /// immediately with a small indicator; a first sync without cache shows
+    /// the dedicated welcome screen.
+    pub fn set_cached(&self, cached: bool) {
+        let mut status = self.published();
+        status.cached = cached;
+        self.mark_dirty();
     }
 
     /// A snapshot of which room a visible client has on screen.
@@ -461,6 +495,18 @@ impl Shared {
             revision: status.revision + 1,
             ..Status::default()
         };
+        // A new session means a new first sync.
+        self.first_sync_done.store(false, Ordering::Relaxed);
+    }
+
+    /// Marks the first sync response as processed, advancing the step to Done.
+    ///
+    /// Called once from `absorb` when the first sync response arrives. Uses
+    /// an atomic to ensure it only happens once per session.
+    fn mark_first_sync_done(&self) {
+        if !self.first_sync_done.swap(true, Ordering::Relaxed) {
+            self.set_step(SyncStep::Done);
+        }
     }
 
     /// The status a logout leaves behind: no account, so no rooms, no user id
@@ -527,15 +573,15 @@ impl Drop for Publisher {
 /// client is outlasting a flaky network. The SDK already retries transient
 /// errors internally and only surfaces the errors it could not absorb, so when
 /// this call fails we wait and start the loop again rather than exiting.
-/// The first sync asks for `full_state` (there is no token yet, so it is the
-/// only time it can help); reconnects reuse the stored token and do not repeat
-/// that cost. Backoff is capped so a long outage reads as one warning a minute
-/// instead of a busy loop.
+/// A single `full_state` sync (one `sync_once`) rebuilds the room list, then
+/// the long-poll loop runs incrementally. Backoff is capped so a long outage
+/// reads as one warning a minute instead of a busy loop.
 pub async fn run(
     shared: Arc<Shared>,
     client: Client,
     status_path: PathBuf,
     events: broadcast::Sender<Event>,
+    config: aura_core::Config,
 ) -> anyhow::Result<()> {
     // The publisher must not outlive this loop: it keeps rewriting status.json
     // (including the honest "offline" during a backoff) for as long as the
@@ -547,7 +593,7 @@ pub async fn run(
         let events = events.clone();
         let notifier = crate::notify::Notifier::default();
         async move {
-            publish_forever(client, status_path, shared, events, notifier).await
+            publish_forever(client, status_path, shared, events, notifier, config).await
         }
     }));
 
@@ -561,6 +607,10 @@ pub async fn run(
         }
     };
 
+    // Check if the store already has rooms (a cached launch vs first sync).
+    let has_cache = !client.rooms().is_empty();
+    shared.set_cached(has_cache);
+
     // First connection: raw `/sync` so the daemon reports "connected" as soon
     // as something comes back instead of sitting on a 30 s long-poll.
     let first = SyncSettings::new()
@@ -572,10 +622,31 @@ pub async fn run(
     // not the "connecting" the daemon started with: someone attaching now has to
     // know the earlier publishes were just the daemon warming up.
     shared.set_phase(Phase::Syncing);
+    // The first sync is about to fetch the room list.
+    shared.set_step(SyncStep::FetchingRooms);
     shared.mark_dirty();
 
     let mut delay = BACKOFF_INITIAL;
-    let mut settings = first;
+
+    // Only a session with no cached rooms (a fresh login) needs one full-state
+    // sync to build the room list; a restored session already has it on disk
+    // and can resume incrementally. `full_state` makes the server resend every
+    // state event even when a `since` token is present and -- per the spec --
+    // answer at once instead of honouring the long-poll `timeout`. The SDK
+    // never clears `full_state` inside `sync_with_callback`, so passing it to
+    // the looping call re-downloaded and re-processed the whole account on
+    // every poll with no idle time between them: the daemon-heating bug. A
+    // failure here is treated like any other and the loop retries.
+    if !has_cache {
+        match client.sync_once(first).await {
+            Ok(response) => absorb(&client, &shared, &events, response).await,
+            Err(error) => {
+                tracing::warn!(%error, "initial full-state sync failed, continuing incrementally");
+            }
+        }
+    }
+
+    let mut settings = reconnect.clone();
     loop {
         let result = client.sync_with_callback(settings.clone(), &callback).await;
         let mut token_dead = false;
@@ -748,6 +819,9 @@ async fn absorb(
         shared.set_phase(Phase::Live);
     }
 
+    // The first sync response marks the end of the initial fetch.
+    shared.mark_first_sync_done();
+
     // Keep the room the user is reading read as new messages land. The receipt
     // makes the server and the user's other clients agree; the publisher's own
     // handling of `shared.focus()` is what clears the bar badge immediately.
@@ -824,9 +898,10 @@ async fn publish_forever(
     shared: Arc<Shared>,
     events: broadcast::Sender<Event>,
     notifier: crate::notify::Notifier,
+    config: aura_core::Config,
 ) {
     loop {
-        match publish_once(&client, &path, &shared, &notifier).await {
+        match publish_once(&client, &path, &shared, &notifier, &config).await {
             Ok(true) => {
                 // No subscribers is normal (daemon running with no TUI open).
                 let _ = events.send(Event::Status(Box::new(shared.published_status())));
@@ -862,6 +937,7 @@ pub async fn publish_once(
     path: &Path,
     shared: &Shared,
     notifier: &crate::notify::Notifier,
+    config: &aura_core::Config,
 ) -> anyhow::Result<bool> {
     // Cloned rather than held across `await`: a `MutexGuard` is not `Send`, and
     // holding it would serialise every publisher against the store reads below.
@@ -920,8 +996,18 @@ pub async fn publish_once(
 
     // Mentions moved since the last publish become desktop toasts whenever no
     // TUI is attached to read them; the bar badge is the same mention count, so
-    // the two can never disagree about what deserves attention.
-    let notified = notifier.observe(&facts, shared.is_client_attached());
+    // the two can never disagree about what deserves attention. A focused TUI
+    // only keeps its own room loud when `notify_in_active_room` is set.
+    let focused = shared.focus_read_target();
+    let notified = notifier.observe(
+        &facts,
+        crate::notify::Settings {
+            attached: shared.is_client_attached(),
+            focused: focused.as_deref(),
+            in_active_room: config.notify_in_active_room,
+            timeout_ms: config.notify_timeout_ms,
+        },
+    );
     if notified > 0 {
         tracing::info!(notified, "sent desktop notifications");
     }
@@ -965,7 +1051,12 @@ pub async fn publish_once(
     // One bump per write, so a reader that saw `previous` cannot accept the new
     // file as older.
     status.revision = previous.revision + 1;
-    write_status(path, &status)?;
+    // The in-memory status always advances -- the socket snapshot and the
+    // notification bookkeeping read it -- but the file is only written when the
+    // reader wants `status.json` for the bar widget.
+    if config.publish_status {
+        write_status(path, &status)?;
+    }
     *previous = status;
     Ok(true)
 }
@@ -994,7 +1085,7 @@ pub(crate) fn now_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENT_BUFFER, Phase, Shared, Status, newest_timestamp, now_seconds, state_changed,
+        EVENT_BUFFER, Phase, Shared, Status, SyncStep, newest_timestamp, now_seconds, state_changed,
         status_content_changed,
     };
     use crate::rooms::RoomFacts;
@@ -1322,6 +1413,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_refused_login_does_not_leave_the_encryption_step_behind() {
+        // A login attempt reports "preparing encryption" while it builds its
+        // client, before the credentials are ever sent. When the attempt is
+        // refused and there is no session to fall back on, the status must stop
+        // claiming that step: otherwise the welcome screen keeps drawing
+        // "preparing encryption…" for an account that never logged in.
+        let shared = Shared::default();
+        shared.set_step(SyncStep::PreparingEncryption);
+        assert_eq!(
+            shared.published_status().phase,
+            Phase::Syncing,
+            "the attempt really does report the step"
+        );
+
+        let status = shared.record_logged_out("login failed: M_FORBIDDEN");
+
+        assert_eq!(status.step, SyncStep::Connecting);
+        assert_eq!(status.phase, Phase::Error);
+        assert!(!status.connected);
+    }
+
     /// A bare [`RoomFacts`] with no history, for cache-shape tests.
     fn fact(room_id: &str) -> RoomFacts {
         RoomFacts {
@@ -1336,6 +1449,9 @@ mod tests {
             mentions: 0,
             last_activity: 0,
             preview: None,
+            topic: None,
+            encrypted: false,
+            join_rule: None,
             is_space: false,
             parents: vec![],
         }

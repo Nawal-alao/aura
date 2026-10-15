@@ -41,6 +41,12 @@ pub const MAX_ROOMS: usize = 60;
 /// for no gain.
 pub const PREVIEW_CHARS: usize = 120;
 
+/// Longest room topic kept in the summary, in characters.
+///
+/// The info pane wraps, but the status file is polled by the bar; a topic that
+/// runs to thousands of characters has no business in a per-sync publish.
+pub const TOPIC_CHARS: usize = 280;
+
 /// How many other members a room with no name is named after.
 ///
 /// The same shape the SDK's own heroes list produces: one name reads as a
@@ -67,6 +73,12 @@ pub struct RoomFacts {
     /// Unix seconds of the newest event we have seen.
     pub last_activity: u64,
     pub preview: Option<String>,
+    /// `m.room.topic`, when the room has one.
+    pub topic: Option<String>,
+    /// Whether the room is encrypted, for the info pane.
+    pub encrypted: bool,
+    /// Who may join, already reduced to a short label.
+    pub join_rule: Option<String>,
     /// The room is an `m.space` container: a heading in the sidebar, not a
     /// place people talk.
     pub is_space: bool,
@@ -127,6 +139,14 @@ impl RoomFacts {
                 .as_deref()
                 .map(|body| truncate(body, PREVIEW_CHARS))
                 .unwrap_or_default(),
+            topic: self
+                .topic
+                .as_deref()
+                .map(|body| truncate(body, TOPIC_CHARS))
+                .unwrap_or_default(),
+            members: self.joined_members,
+            encrypted: self.encrypted,
+            join_rule: self.join_rule.clone().unwrap_or_default(),
             is_space: self.is_space,
             depth: node.depth,
             is_last: node.is_last,
@@ -310,6 +330,13 @@ pub fn build_status(facts: Vec<RoomFacts>, previous: &Status, now: u64, connecte
         // bar badge can stay honest; the phase is free to say "syncing" while
         // `connected` is still false.
         phase: previous.phase,
+        // The first-sync step and the cache flag are written straight onto the
+        // published status by `set_step`/`set_cached`. Rebuilding from scratch
+        // would reset both to their defaults: the step would read "connecting"
+        // for a first sync already well past it, and a launch that did restore
+        // rooms from the store would be reported as a cold first sync.
+        step: previous.step,
+        cached: previous.cached,
         ..Status::default()
     };
 
@@ -467,9 +494,33 @@ pub async fn collect_facts(room: &Room, activity: &Activity) -> RoomFacts {
         // the first sync completes.
         last_activity: last_activity.max(remembered_activity),
         preview,
+        topic: room.topic(),
+        encrypted: room.encryption_state().is_encrypted(),
+        join_rule: join_rule_label(room),
         is_space: room.is_space(),
         parents: verified_parents(room).await,
     }
+}
+
+/// A short, human label for a room's join rule.
+///
+/// Resolved once here rather than in the TUI so the contract carries a plain
+/// string: the pane has no access to `ruma`'s `JoinRule`, and re-deriving the
+/// label per frame would duplicate this match in a layer that cannot test it.
+/// `None` when the room publishes no join rule at all, which the pane renders
+/// as an absent row rather than as "unknown".
+fn join_rule_label(room: &Room) -> Option<String> {
+    use matrix_sdk::ruma::events::room::join_rules::JoinRule;
+    let label = match room.join_rule()? {
+        JoinRule::Public => "public",
+        JoinRule::Invite => "invite",
+        JoinRule::Knock => "knock",
+        JoinRule::Restricted(_) => "restricted",
+        JoinRule::KnockRestricted(_) => "knock restricted",
+        JoinRule::Private => "private",
+        _ => "custom",
+    };
+    Some(label.to_string())
 }
 
 /// The spaces this room should sit under, best candidate first.
@@ -637,8 +688,8 @@ mod tests {
         Activity, MAX_ROOMS, PREVIEW_CHARS, RoomFacts, apply_child_edges, build_status,
         clear_room_counts, label_heroes, nest, summarise, truncate,
     };
-    use aura_core::{RoomCounts, RoomKind, RoomSummary, Status};
-    use matrix_sdk::ruma::{OwnedUserId, UserId};
+    use aura_core::{Phase, RoomCounts, RoomKind, RoomSummary, Status, SyncStep};
+    use matrix_sdk::ruma::OwnedUserId;
     use std::collections::HashMap;
 
     fn facts(room_id: &str, activity: u64) -> RoomFacts {
@@ -654,6 +705,9 @@ mod tests {
             mentions: 0,
             last_activity: activity,
             preview: None,
+            topic: None,
+            encrypted: false,
+            join_rule: None,
             is_space: false,
             parents: Vec::new(),
         }
@@ -1097,7 +1151,7 @@ mod tests {
         // Heroes win: the SDK's list is the more deliberate answer when it has
         // one, and replacing it would undo the members it already resolved.
         assert_eq!(
-            label_heroes(vec!["Ana".into()], &[other.clone()], &me),
+            label_heroes(vec!["Ana".into()], std::slice::from_ref(&other), &me),
             vec!["Ana".to_string()],
         );
 
@@ -1227,6 +1281,25 @@ mod tests {
         assert_eq!(status.badge_count(), 4);
         assert_eq!(status.last_sync, 1_700_000_000);
         assert_eq!(status.warnings, previous.warnings);
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_first_sync_step_and_the_cache_flag() {
+        // `set_step` and `set_cached` write straight onto the published status;
+        // rebuilding it from the room facts must not reset them, or the first
+        // sync screen reads "connecting" for its whole life and a launch that
+        // restored rooms is announced as a cold start.
+        let previous = Status {
+            phase: Phase::Syncing,
+            step: SyncStep::FetchingRooms,
+            cached: true,
+            ..Status::default()
+        };
+
+        let status = build_status(vec![facts("!a:matrix.org", 5)], &previous, 100, true);
+        assert_eq!(status.step, SyncStep::FetchingRooms);
+        assert!(status.cached);
+        assert_eq!(status.phase, Phase::Syncing);
     }
 
     #[test]

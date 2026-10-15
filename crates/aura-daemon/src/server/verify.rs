@@ -8,8 +8,9 @@
 //!
 //! Two of the verbs only send a message on the reader's behalf; the flow itself
 //! runs once both sides have agreed. Both [start](start_verification) and
-//! [accept](accept_verification) therefore wait for the SAS to exist before
-//! reporting it, so an emoji set is never announced for a flow that is not there.
+//! [accept](accept_verification) therefore watch for the SAS in the background
+//! and report it only once it exists, so an emoji set is never announced for a
+//! flow that is not there -- and the command never blocks on a slow sync.
 
 use std::time::Duration;
 
@@ -28,10 +29,13 @@ const POLL: Duration = Duration::from_millis(500);
 
 /// How many polls before a request is declared stuck.
 ///
-/// A hundred and twenty at [`POLL`] is a minute: long enough for a slow phone to
-/// answer, short enough that a request nobody picked up does not hold a task
-/// (and its listener) open forever.
-const POLLS: u32 = 120;
+/// The wait runs in the background, so its length is not a cost the reader pays
+/// on the command line. Six hundred at [`POLL`] is five minutes: a `/sync`
+/// response can take tens of seconds to process on a busy account, and the SAS
+/// only appears once a later sync carries the other side's answer, so the budget
+/// has to span several of those. It still ends, so a request nobody ever picks up
+/// does not hold its task and listener open forever.
+const POLLS: u32 = 600;
 
 /// Starts a verification flow with another user.
 pub(super) async fn start_verification(
@@ -54,11 +58,7 @@ pub(super) async fn start_verification(
         .with_context(|| "requesting verification")?;
 
     let transaction_id = request.flow_id().to_string();
-    let sas = await_sas(client, &request, &user_id, &transaction_id)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("verification did not start"))?;
-
-    announce_started(&sas, &user_id, &transaction_id, events);
+    watch_for_sas(client.clone(), request, user_id, transaction_id, events.clone());
 
     Ok(())
 }
@@ -84,12 +84,15 @@ pub(super) async fn accept_verification(
         .with_context(|| "accepting verification")?;
 
     // Accepting only says yes. The SAS flow starts once both sides have agreed,
-    // so wait for it rather than reporting a completion that has not happened.
-    let sas = await_sas(client, &request, &user_id, transaction_id)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("verification did not start"))?;
-
-    announce_started(&sas, &user_id, transaction_id, events);
+    // so watch for it in the background rather than reporting a completion that
+    // has not happened.
+    watch_for_sas(
+        client.clone(),
+        request,
+        user_id,
+        transaction_id.to_string(),
+        events.clone(),
+    );
 
     Ok(())
 }
@@ -158,6 +161,34 @@ pub(super) async fn confirm_verification(
     });
 
     Ok(())
+}
+
+/// Waits for the SAS in the background, then announces it (or a failure).
+///
+/// The wait is deliberately off the command path. A `/sync` response can take
+/// tens of seconds to process on a busy account, and the SAS only exists once a
+/// later sync has carried the other side's answer, so waiting inline would both
+/// freeze the client's socket loop and give up on a flow that was merely slow.
+/// The reader has the command acknowledged at once and learns the outcome from
+/// events when it is actually there.
+fn watch_for_sas(
+    client: Client,
+    request: VerificationRequest,
+    user_id: OwnedUserId,
+    transaction_id: String,
+    events: broadcast::Sender<Event>,
+) {
+    tokio::spawn(async move {
+        match await_sas(&client, &request, &user_id, &transaction_id).await {
+            Some(sas) => announce_started(&sas, &user_id, &transaction_id, &events),
+            None => {
+                let _ = events.send(Event::VerificationCancelled {
+                    transaction_id,
+                    reason: "no answer from the other device".to_string(),
+                });
+            }
+        }
+    });
 }
 
 /// Waits for the request to turn into a SAS flow, however it gets there.

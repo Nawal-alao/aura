@@ -23,6 +23,7 @@
 #![recursion_limit = "256"]
 
 use anyhow::Context;
+use aura_core::Event;
 use aura_daemon::sync::Shared;
 use aura_daemon::{instance, server, session, sync};
 use matrix_sdk::Client;
@@ -73,6 +74,12 @@ async fn main() -> anyhow::Result<()> {
         options.config.homeserver = homeserver;
     }
 
+    // Create the shared state and event channel early, so the session build
+    // can report fine-grained steps (encryption prep, key loading) to any
+    // attached TUIs. The publisher is spawned later inside `sync::run`.
+    let shared = Arc::new(Shared::default());
+    let (event_tx, _event_rx) = sync::event_channel();
+
     // Publish a disconnected status before touching the network, so the bar
     // widget has something valid to read while the session is being restored.
     let status = session::publish_initial(&options)?;
@@ -85,8 +92,8 @@ async fn main() -> anyhow::Result<()> {
     let (client, refusal) = match saved {
         None => (None, "not logged in; press L to log in"),
         Some(_) => {
-            let client = session::build_client(&options).await?;
-            if session::restore(&client, &options.state.session).await? {
+            let client = session::build_client(&options, Some(Arc::clone(&shared))).await?;
+            if session::restore(&client, &options.state.session, Some(Arc::clone(&shared))).await? {
                 (Some(client), "")
             } else {
                 // Dropping the client closes the store again; the file stays
@@ -96,16 +103,9 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // The socket comes up before the first sync so a TUI launched right now can
-    // attach and get a snapshot, rather than being refused until the session has
-    // completed its first `/sync`.
-    let shared = Arc::new(Shared::default());
-
     // Seed the in-memory status from the file so the first sync publish
     // carries forward previews and activity from the previous run.
     shared.seed_from_file(&options.state.status);
-
-    let (event_tx, _event_rx) = sync::event_channel();
 
     // One slot, shared with the socket server: commands hold the read guard
     // while they run, so taking the write lock here waits for in-flight
@@ -116,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
         // the bar and to `aura status`, not like a healthy account with no
         // rooms yet.
         let status = shared.record_logged_out(refusal);
-        if let Err(error) = session::write_status(&options.state.status, &status) {
+        if let Err(error) = session::publish(&options, &status) {
             tracing::warn!(%error, "could not publish the sessionless status");
         }
     }
@@ -127,7 +127,11 @@ async fn main() -> anyhow::Result<()> {
         let slot = Arc::clone(&slot);
         let event_tx = event_tx.clone();
         let socket = options.socket.clone();
-        async move { server::serve(slot, shared, event_tx, socket, change_tx).await }
+        let link_opener = options.config.link_opener.clone();
+        let media_opener = options.config.media_opener.clone();
+        async move {
+            server::serve(slot, shared, event_tx, socket, change_tx, link_opener, media_opener).await
+        }
     });
 
     let mut syncing: Option<SyncTask> = None;
@@ -142,6 +146,7 @@ async fn main() -> anyhow::Result<()> {
                 client,
                 options.state.status.clone(),
                 event_tx.clone(),
+                options.config.clone(),
             )));
         }
 
@@ -155,7 +160,7 @@ async fn main() -> anyhow::Result<()> {
             // gone and nothing can drive a session change any more.
             Wake::Change(None) => break Err(anyhow::anyhow!("the socket server stopped")),
             Wake::Change(Some(change)) => {
-                apply_change(change, &mut options, &shared, &slot, &mut syncing).await;
+                apply_change(change, &mut options, Arc::clone(&shared), &slot, &mut syncing).await;
             }
             // A finished sync loop is fatal, exactly as it always was: only
             // this supervisor stops a loop, and that is not an error path.
@@ -214,7 +219,7 @@ async fn stop_sync(syncing: &mut Option<SyncTask>) {
 async fn apply_change(
     change: server::SessionChange,
     options: &mut session::Options,
-    shared: &Shared,
+    shared: Arc<Shared>,
     slot: &server::SessionSlot,
     syncing: &mut Option<SyncTask>,
 ) {
@@ -241,7 +246,7 @@ async fn apply_change(
                 login_options.config.homeserver = homeserver;
             }
 
-            match session::login_fresh(&login_options, &user, &password).await {
+            match session::login_fresh(&login_options, &user, &password, Some(Arc::clone(&shared))).await {
                 Ok(client) => {
                     // Where the session now lives is where recovery and the
                     // next start must look for it.
@@ -253,7 +258,7 @@ async fn apply_change(
                     // file, and it must not keep showing the previous
                     // account's rooms until the new sync lands.
                     let status = shared.published_status();
-                    if let Err(error) = session::write_status(&options.state.status, &status) {
+                    if let Err(error) = session::publish(options, &status) {
                         tracing::warn!(%error, "could not publish the reset status");
                     }
                     *slot.write().await = Some(client);
@@ -268,6 +273,18 @@ async fn apply_change(
                     // stays logged out instead of dying.
                     if let Some(previous) = recover(options).await {
                         *slot.write().await = Some(previous);
+                    } else {
+                        // `build_client` reported "preparing encryption" before
+                        // the credentials were even sent. With no session to
+                        // fall back on, that left the shared status frozen at
+                        // that step (phase Syncing, no rooms), so the TUI kept
+                        // its welcome screen on "preparing encryption…" long
+                        // after the login was refused. Retype the status to the
+                        // logged-out state the attempt really ended in.
+                        let status = shared.record_logged_out(&message);
+                        if let Err(error) = session::publish(options, &status) {
+                            tracing::warn!(%error, "could not publish the logged-out status");
+                        }
                     }
                     let _ = reply.send(Err(message));
                 }
@@ -285,20 +302,56 @@ async fn apply_change(
                 tracing::warn!(%error, "could not remove the session file");
             }
             let status = shared.record_logged_out("logged out; press L to log in");
-            if let Err(error) = session::write_status(&options.state.status, &status) {
+            if let Err(error) = session::publish(options, &status) {
                 // The in-memory status is still right, and the next login
                 // republishes; only the bar widget reads this file.
                 tracing::warn!(%error, "could not publish the logged-out status");
             }
             let _ = reply.send(Ok(()));
         }
+        server::SessionChange::BootstrapCrossSigning { password, reply } => {
+            // `matrix-sdk` deadlocks this against a running `/sync` loop, so
+            // the loop is stopped for the duration; leaving `syncing` at `None`
+            // is what lets the supervisor start it again on its next turn. The
+            // read guard only keeps a logout from swapping the session out from
+            // under the operation.
+            stop_sync(syncing).await;
+            let guard = slot.read().await;
+            let events = match guard.as_ref() {
+                Some(client) => {
+                    server::bootstrap_cross_signing(client, password.as_deref()).await
+                }
+                None => cross_signing_not_logged_in(),
+            };
+            drop(guard);
+            let _ = reply.send(events);
+        }
+        server::SessionChange::ResetIdentity { password, reply } => {
+            // Same hand-off and same reason as the bootstrap above.
+            stop_sync(syncing).await;
+            let guard = slot.read().await;
+            let events = match guard.as_ref() {
+                Some(client) => server::reset_identity(client, &password).await,
+                None => cross_signing_not_logged_in(),
+            };
+            drop(guard);
+            let _ = reply.send(events);
+        }
     }
+}
+
+/// The answer a cross-signing change gets when the session vanished before the
+/// supervisor could run it.
+fn cross_signing_not_logged_in() -> Vec<Event> {
+    vec![Event::CrossSigningFailed {
+        reason: "not logged in; press L to log in".to_string(),
+    }]
 }
 
 /// The session that was active before a failed login, if it still works.
 async fn recover(options: &session::Options) -> Option<Client> {
-    let client = session::build_client(options).await.ok()?;
-    match session::restore(&client, &options.state.session).await {
+    let client = session::build_client(options, None).await.ok()?;
+    match session::restore(&client, &options.state.session, None).await {
         Ok(true) => Some(client),
         Ok(false) => {
             tracing::warn!("the previous session could not be restored");

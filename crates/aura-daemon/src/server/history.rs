@@ -2,7 +2,10 @@
 //!
 //! A client attaching mid-sync has missed everything since the daemon started,
 //! so opening a room pages backwards through `/messages` rather than trusting
-//! the sync store, which may hold nothing at all for a quiet room.
+//! the sync store, which may hold nothing at all for a quiet room. The same
+//! machinery answers a reader scrolling past the top: the pagination token from
+//! the last page is kept per room, so a later request continues where that one
+//! stopped instead of re-fetching the newest rows.
 
 use aura_core::Event;
 use matrix_sdk::Client;
@@ -26,6 +29,15 @@ pub(super) const BACKFILL_LIMIT: u64 = 50;
 /// switch into an unbounded burst of requests.
 const BACKFILL_PAGES: u32 = 10;
 
+/// A batch of history plus the token to reach the page before it.
+///
+/// `next` is `None` at the start of the room's accessible timeline, which is
+/// what tells the TUI to stop offering to load older messages.
+pub(super) struct Pages {
+    pub events: Vec<Event>,
+    pub next: Option<String>,
+}
+
 /// The `/messages` query for a room the TUI just opened.
 ///
 /// Factored out so the direction and the (absence of a) start token can be
@@ -48,7 +60,31 @@ pub(super) fn history_options() -> MessagesOptions {
 /// for a quiet room -- the preview line from the room list and nothing else.
 /// Backward from the end of the accessible timeline, paging while the rows so
 /// far hold fewer than [`BACKFILL_LIMIT`] messages (see [`BACKFILL_PAGES`]).
-pub(super) async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Vec<Event>> {
+pub(super) async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<Pages> {
+    pages(client, room_id, None, false).await
+}
+
+/// Loads the page before the one the last request stopped at.
+///
+/// `from` is the token the daemon stashed there, so the reader scrolling to the
+/// top of a long room pages into its past one batch at a time instead of
+/// re-fetching the newest page forever.
+pub(super) async fn older(
+    client: &Client,
+    room_id: &str,
+    from: String,
+) -> anyhow::Result<Pages> {
+    pages(client, room_id, Some(from), true).await
+}
+
+/// Fetches up to [`BACKFILL_LIMIT`] messages ending at `from` (or the newest
+/// event when `from` is `None`), and reports the token for the page before.
+async fn pages(
+    client: &Client,
+    room_id: &str,
+    from: Option<String>,
+    older: bool,
+) -> anyhow::Result<Pages> {
     let Some(room) = lookup(client, room_id) else {
         anyhow::bail!("cannot load history for {room_id}: the room is not joined");
     };
@@ -58,11 +94,11 @@ pub(super) async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<V
     // rows in arrival order and reversing once at the end yields oldest-first.
     let mut rendered_rows: Vec<messages::Rendered> = Vec::new();
     let mut message_rows = 0usize;
-    let mut from: Option<String> = None;
+    let mut from = from;
 
     for page in 0..BACKFILL_PAGES {
         let mut options = history_options();
-        options.from = from;
+        options.from = from.clone();
         let batch = match room.messages(options).await {
             Ok(batch) => batch,
             // Without a first page there is no history to show at all, so the
@@ -76,7 +112,9 @@ pub(super) async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<V
             }
         };
 
-        from = batch.end;
+        // An empty chunk is the end of the accessible history: there is nothing
+        // behind it to ask for, so no token is worth keeping.
+        from = if batch.chunk.is_empty() { None } else { batch.end };
         for event in &batch.chunk {
             let Some(rendered) = messages::render_event(room_id, event, own_user_id) else {
                 continue;
@@ -116,15 +154,28 @@ pub(super) async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<V
         room_id,
         count = messages.len(),
         edits = edits.len(),
+        more = from.is_some(),
         "backfilled history"
     );
-    events.push(Event::History {
-        room_id: room_id.to_string(),
-        messages: messages
-            .iter()
-            .map(messages::Message::to_timeline_message)
-            .collect(),
-    });
+    let rows: Vec<_> = messages
+        .iter()
+        .map(messages::Message::to_timeline_message)
+        .collect();
+    if older {
+        events.push(Event::HistoryPage {
+            room_id: room_id.to_string(),
+            messages: rows,
+            more: from.is_some(),
+        });
+    } else {
+        events.push(Event::History {
+            room_id: room_id.to_string(),
+            messages: rows,
+        });
+    }
     events.extend(edits.into_iter().map(|edit| edit.to_event()));
-    Ok(events)
+    Ok(Pages {
+        events,
+        next: from,
+    })
 }

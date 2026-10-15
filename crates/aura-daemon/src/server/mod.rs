@@ -29,6 +29,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::messages;
 use crate::sync::{Shared, now_seconds};
 
+mod cross_signing;
 mod history;
 mod media;
 mod messaging;
@@ -65,6 +66,40 @@ pub enum SessionChange {
     Logout {
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
+    /// Finish cross-signing setup, with the sync loop stopped for the duration.
+    ///
+    /// `matrix-sdk`'s `bootstrap_cross_signing` deadlocks against a running
+    /// `/sync` loop (the crypto crate documents the hazard on `account` and the
+    /// private identity). Only the supervisor owns that loop, so the server
+    /// forwards the request here; the loop is stopped to run it and started
+    /// again on the next supervisor turn.
+    BootstrapCrossSigning {
+        password: Option<String>,
+        reply: tokio::sync::oneshot::Sender<Vec<Event>>,
+    },
+    /// Regenerate the cross-signing identity, with the sync loop stopped for the
+    /// same reason as [`SessionChange::BootstrapCrossSigning`].
+    ResetIdentity {
+        password: String,
+        reply: tokio::sync::oneshot::Sender<Vec<Event>>,
+    },
+}
+
+/// Bootstraps cross-signing for `client`.
+///
+/// The caller must have stopped the sync loop first: this is the same operation
+/// [`SessionChange::BootstrapCrossSigning`] asks the supervisor for, exposed so
+/// the supervisor (in the binary crate) can run it while the loop is paused.
+pub async fn bootstrap_cross_signing(client: &Client, password: Option<&str>) -> Vec<Event> {
+    cross_signing::bootstrap(client, password).await
+}
+
+/// Regenerates the cross-signing identity for `client`.
+///
+/// The caller must have stopped the sync loop first, as with
+/// [`bootstrap_cross_signing`].
+pub async fn reset_identity(client: &Client, password: &str) -> Vec<Event> {
+    recovery::reset_identity(client, password).await
 }
 
 /// A command refused because there is no session to act with.
@@ -105,6 +140,24 @@ struct Hub {
     events: broadcast::Sender<Event>,
     /// How to reach the supervisor for a session change.
     changes: mpsc::UnboundedSender<SessionChange>,
+    /// Aliases whose join the reader has cancelled.
+    ///
+    /// A join runs detached -- a slow homeserver must not stall this client's
+    /// event pump -- so the cancel can arrive while the request is still on the
+    /// wire. The join's result is checked here and, when the alias is present,
+    /// dropped rather than announced: the room is joined on the server, but the
+    /// reader asked not to be taken into it.
+    cancelled_joins: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Where each room's next `/messages` page starts.
+    ///
+    /// The daemon pages backward on the client's behalf, so it has to remember
+    /// the end token of the last batch it sent. Keyed by room id; a room whose
+    /// token is absent has no older page (never backfilled, or the reader has
+    /// reached the start).
+    history_tokens: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    #[allow(dead_code)]
+    link_opener: String,
+    media_opener: String,
 }
 
 impl Hub {
@@ -150,6 +203,8 @@ pub async fn serve(
     events: broadcast::Sender<Event>,
     path: PathBuf,
     changes: mpsc::UnboundedSender<SessionChange>,
+    link_opener: String,
+    media_opener: String,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -157,6 +212,15 @@ pub async fn serve(
     remove_stale_socket(&path)?;
 
     let listener = UnixListener::bind(&path)?;
+    // Owner-only: the socket carries the session, and a peer that can connect
+    // can read every room the daemon has synced. The directory above it is
+    // either `$XDG_RUNTIME_DIR` or the private fallback, both created by the
+    // caller; only the socket itself is narrowed here.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
     tracing::info!(socket = %path.display(), "listening for clients");
 
     let hub = Arc::new(Hub {
@@ -164,6 +228,10 @@ pub async fn serve(
         shared,
         events,
         changes,
+        cancelled_joins: std::sync::Mutex::new(std::collections::HashSet::new()),
+        history_tokens: std::sync::Mutex::new(std::collections::HashMap::new()),
+        link_opener,
+        media_opener,
     });
 
     // A client that disconnects reports back through this channel so focus and
@@ -204,9 +272,10 @@ pub async fn serve(
 
 /// Removes a leftover socket file, refusing to delete anything that is not one.
 ///
-/// Checking the file type matters: `socket_path()` is under `$XDG_RUNTIME_DIR`,
-/// but a misconfigured environment could point it at a regular file, and
-/// unconditionally unlinking would destroy user data.
+/// Checking the file type matters: `socket_path()` is under `$XDG_RUNTIME_DIR`
+/// (or the private `run/` directory beside the state), but a misconfigured
+/// environment could point it at a regular file, and unconditionally unlinking
+/// would destroy user data.
 fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -392,7 +461,11 @@ struct Outcome {
 }
 
 /// Applies one command.
-async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
+///
+/// Takes the hub behind an `Arc` because `Command::Join` detaches: the join runs
+/// on its own task so this connection keeps pumping events during the wait, and
+/// that task needs an owned handle to the same state.
+async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
     match command {
         Command::Snapshot => {
             // The full snapshot, not just the status: a client asking to re-sync
@@ -467,35 +540,25 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             room_or_alias,
             via,
         } => {
-            let client = hub.client().await?;
-            match room_ops::join(&client, &room_or_alias, &via).await {
-                Ok(joined) => {
-                    // The join is invisible to the incremental publisher: it
-                    // came from this command, not from a sync response naming the
-                    // room, so nothing would mark it stale and the sidebar would
-                    // keep publishing a list that lacks the room just joined.
-                    hub.shared.mark_room_dirty(&joined);
-                    // Wake the publisher: it only rebuilds when something says
-                    // so, and a join is a change nothing else will report.
-                    hub.shared.mark_dirty();
-                    // Broadcast, exactly as `Command::Open` does: the join is
-                    // only interesting if every attached client follows the
-                    // reader into the new room, and answering the one client
-                    // that asked would leave a second TUI on the old room.
-                    announce_open(&hub.events, &joined);
-                    Ok(Outcome::default())
-                }
-                Err(error) => {
-                    // To this client alone: a room another TUI joined is not
-                    // this reader's error to see.
-                    Ok(Outcome {
-                        reply: vec![Event::SyncError {
-                            message: error.to_string(),
-                        }],
-                        ..Outcome::default()
-                    })
-                }
-            }
+            // Detached, not awaited: a join is a network call that can take
+            // seconds, and awaiting it here would freeze this connection's event
+            // pump -- no other room's messages, no progress line -- for exactly
+            // the wait the reader is watching. The join broadcasts its own
+            // progress and outcome, so every attached client shows the same
+            // thing and none of them is the one that looks stuck.
+            let hub = Arc::clone(hub);
+            tokio::spawn(join_in_background(hub, room_or_alias, via));
+            Ok(Outcome::default())
+        }
+        Command::CancelJoin { room_or_alias } => {
+            // Only a note for the join task, which reads it when it lands:
+            // the homeserver call cannot be recalled, so cancelling is the
+            // promise not to act on its result rather than to stop it.
+            hub.cancelled_joins
+                .lock()
+                .expect("the cancelled-join set is never poisoned")
+                .insert(room_or_alias);
+            Ok(Outcome::default())
         }
         Command::Relogin => {
             // Re-authentication needs a password, and the daemon has no
@@ -574,13 +637,88 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
         // Answered to the requester alone, not broadcast. Every other TUI is
         // looking at a different room, and a batch of fifty rows landing in a
         // room nobody opened is pure noise.
-        Command::History { room_id } => Ok(Outcome {
-            reply: {
-                let client = hub.client().await?;
-                history::backfill(&client, &room_id).await?
-            },
-            ..Outcome::default()
-        }),
+        Command::History { room_id, older } => {
+            let client = hub.client().await?;
+            // The failure is answered rather than propagated: a `History` that
+            // could not be fetched is not a dead session, and the asking client
+            // needs the reason to replace its skeleton with a retry line. Only a
+            // missing session stays an error, which the socket already reports.
+            let result = if older {
+                // An older page needs the token the last one stopped at. Without
+                // one there is nothing further back, so the reply is an empty end
+                // marker rather than an error: the reader simply reached the top.
+                let from = hub.history_tokens.lock().unwrap().get(&room_id).cloned();
+                match from {
+                    Some(from) => history::older(&client, &room_id, from).await,
+                    None => {
+                        return Ok(Outcome {
+                            reply: vec![Event::HistoryPage {
+                                room_id,
+                                messages: Vec::new(),
+                                more: false,
+                            }],
+                            ..Outcome::default()
+                        });
+                    }
+                }
+            } else {
+                history::backfill(&client, &room_id).await
+            };
+            let reply = match result {
+                Ok(pages) => {
+                    // Stash where the next request should continue. An exhausted
+                    // page clears the token so a later `g` is a cheap no-op.
+                    let mut tokens = hub.history_tokens.lock().unwrap();
+                    match pages.next.clone() {
+                        Some(next) => {
+                            tokens.insert(room_id.clone(), next);
+                        }
+                        None => {
+                            tokens.remove(&room_id);
+                        }
+                    }
+                    drop(tokens);
+                    pages.events
+                }
+                // Only a first page has a retry line to offer; an older page that
+                // failed echoes the end marker so the TUI stops asking without
+                // covering a conversation it is already showing with an error.
+                Err(error) if older => {
+                    tracing::debug!(%error, room_id, "older history page failed");
+                    vec![Event::HistoryPage {
+                        room_id,
+                        messages: Vec::new(),
+                        more: false,
+                    }]
+                }
+                Err(error) => vec![Event::HistoryFailed {
+                    room_id,
+                    reason: error.to_string(),
+                }],
+            };
+            Ok(Outcome {
+                reply,
+                ..Outcome::default()
+            })
+        }
+        Command::SpaceHierarchy { room_id } => {
+            // Detached for the same reason a join is: following the pages is a
+            // network call, and awaiting it here would freeze this connection's
+            // event pump -- including the spinner the browser is showing -- for
+            // exactly the wait the reader is watching. The result is broadcast
+            // so a second window on the same space shows the same tree.
+            let hub = Arc::clone(hub);
+            tokio::spawn(space_hierarchy_in_background(hub, room_id));
+            Ok(Outcome::default())
+        }
+        Command::RoomPreview { room_id } => {
+            // Detached and broadcast for the same reasons as the hierarchy: the
+            // preview is a network call the browser is waiting on, and every
+            // window pointed at the same room should show the same panel.
+            let hub = Arc::clone(hub);
+            tokio::spawn(room_preview_in_background(hub, room_id));
+            Ok(Outcome::default())
+        }
         Command::React {
             room_id,
             target_event_id,
@@ -647,10 +785,31 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
             let _ = hub.events.send(row.to_event());
             Ok(Outcome::default())
         }
-        Command::OpenMedia { mxc_uri, file_name } => {
+        Command::OpenMedia {
+            mxc_uri,
+            file_name,
+            force,
+        } => {
             let client = hub.client().await?;
-            media::open_media(&client, &mxc_uri, file_name.as_deref()).await?;
-            Ok(Outcome::default())
+            match media::open_media(
+                &client,
+                &mxc_uri,
+                file_name.as_deref(),
+                &hub.media_opener,
+                force,
+            )
+            .await?
+            {
+                media::OpenOutcome::Opened => Ok(Outcome::default()),
+                media::OpenOutcome::NeedsConfirmation(path) => Ok(Outcome {
+                    reply: vec![Event::MediaNeedsConfirmation {
+                        mxc_uri,
+                        path: path.display().to_string(),
+                        file_name,
+                    }],
+                    ..Outcome::default()
+                }),
+            }
         }
         // The inline-image path: fetch to the cache and answer with the path. A
         // failure comes back as `MediaFailed` rather than an error, so the TUI
@@ -724,6 +883,44 @@ async fn handle(hub: &Hub, command: Command) -> anyhow::Result<Outcome> {
                 ..Outcome::default()
             })
         }
+        Command::BootstrapCrossSigning { password } => {
+            // The supervisor runs this with the sync loop stopped: the SDK's
+            // bootstrap deadlocks against a running sync. The pre-check keeps
+            // the "not logged in" refusal local, as it is before forwarding.
+            hub.client().await?;
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            hub.changes
+                .send(SessionChange::BootstrapCrossSigning {
+                    password,
+                    reply: reply_tx,
+                })
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor is gone"))?;
+            let reply = reply_rx
+                .await
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor dropped the bootstrap"))?;
+            Ok(Outcome {
+                reply,
+                ..Outcome::default()
+            })
+        }
+        Command::ResetIdentity { password } => {
+            // Same hand-off and same reason as the bootstrap above.
+            hub.client().await?;
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            hub.changes
+                .send(SessionChange::ResetIdentity {
+                    password,
+                    reply: reply_tx,
+                })
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor is gone"))?;
+            let reply = reply_rx
+                .await
+                .map_err(|_| anyhow::anyhow!("the daemon supervisor dropped the identity reset"))?;
+            Ok(Outcome {
+                reply,
+                ..Outcome::default()
+            })
+        }
     }
 }
 
@@ -743,7 +940,101 @@ fn announce_open(events: &broadcast::Sender<Event>, room_id: &str) {
     });
 }
 
+/// Runs one join to completion, detached from the connection that asked.
+///
+/// The broadcasts are the whole story the TUI tells: [`Event::Joining`] as soon
+/// as the request is on its way, then either [`Event::Joined`] with the room it
+/// reached or [`Event::JoinFailed`] with a line to show. A join the reader
+/// cancelled in the meantime is dropped rather than announced -- the room is
+/// joined on the server, but dragging the reader into a room they told us to
+/// stop waiting for is the one thing cancel must prevent.
+async fn join_in_background(hub: Arc<Hub>, room_or_alias: String, via: Vec<String>) {
+    let _ = hub.events.send(Event::Joining {
+        room_or_alias: room_or_alias.clone(),
+    });
 
+    // The guard borrows the hub, so it is dropped with the match arm rather than
+    // held across the broadcasts below; nothing there needs the session.
+    let joined = match hub.client().await {
+        Ok(client) => room_ops::join(&client, &room_or_alias, &via).await,
+        Err(error) => Err(error),
+    };
+
+    // Read and cleared in one step: a second join of the same alias, started
+    // after this one cancelled, must not inherit the stale note.
+    let cancelled = hub
+        .cancelled_joins
+        .lock()
+        .expect("the cancelled-join set is never poisoned")
+        .remove(&room_or_alias);
+
+    match joined {
+        Ok(room_id) => {
+            // The join is invisible to the incremental publisher: it came from
+            // this command, not from a sync response naming the room, so nothing
+            // would mark it stale and the sidebar would keep publishing a list
+            // that lacks the room just joined.
+            hub.shared.mark_room_dirty(&room_id);
+            // Wake the publisher: it only rebuilds when something says so, and a
+            // join is a change nothing else will report.
+            hub.shared.mark_dirty();
+            if !cancelled {
+                let _ = hub.events.send(Event::Joined {
+                    room_or_alias,
+                    room_id,
+                });
+            }
+        }
+        Err(error) => {
+            if !cancelled {
+                let _ = hub.events.send(Event::JoinFailed {
+                    room_or_alias,
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// Fetches a space's hierarchy off the connection's critical path.
+///
+/// Mirrors [`join_in_background`]: the wait happens on its own task, and the
+/// outcome reaches every client as an event -- the tree on success, a line to
+/// show on failure -- rather than as a reply only the asker would see.
+async fn space_hierarchy_in_background(hub: Arc<Hub>, room_id: String) {
+    let fetched = match hub.client().await {
+        Ok(client) => room_ops::space_hierarchy(&client, &room_id).await,
+        Err(error) => Err(error),
+    };
+    let event = match fetched {
+        Ok(rooms) => Event::SpaceHierarchy { room_id, rooms },
+        Err(error) => Event::SpaceHierarchyFailed {
+            room_id,
+            reason: error.to_string(),
+        },
+    };
+    let _ = hub.events.send(event);
+}
+
+/// Fetches a room preview off the connection's critical path.
+///
+/// The same shape as [`space_hierarchy_in_background`]: the metadata is fetched
+/// on its own task and broadcast, so the browser's spinner keeps turning while
+/// the server is asked about the room under the cursor.
+async fn room_preview_in_background(hub: Arc<Hub>, room_id: String) {
+    let fetched = match hub.client().await {
+        Ok(client) => room_ops::room_preview(&client, &room_id).await,
+        Err(error) => Err(error),
+    };
+    let event = match fetched {
+        Ok(preview) => Event::RoomPreview { room_id, preview },
+        Err(error) => Event::RoomPreviewFailed {
+            room_id,
+            reason: error.to_string(),
+        },
+    };
+    let _ = hub.events.send(event);
+}
 
 /// Resolves a room id from the wire into a room the client still holds.
 fn lookup(client: &Client, room_id: &str) -> Option<Room> {
@@ -1028,6 +1319,7 @@ mod tests {
         // fail silently at runtime as an empty timeline.
         let request = encode(&Command::History {
             room_id: "!a:matrix.org".to_string(),
+            older: false,
         });
         assert_eq!(
             request,
@@ -1066,6 +1358,37 @@ mod tests {
         };
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].body, "salut");
+    }
+
+    /// An older-page request keeps its `older` flag on the wire, and its reply
+    /// carries the `more` marker that tells the TUI where the room starts.
+    #[test]
+    fn an_older_history_page_survives_the_wire() {
+        // The flag is only written when set, so a first page keeps the bytes the
+        // daemon has always understood.
+        let request = encode(&Command::History {
+            room_id: "!a:matrix.org".to_string(),
+            older: true,
+        });
+        assert_eq!(
+            request,
+            b"{\"cmd\":\"history\",\"room_id\":\"!a:matrix.org\",\"older\":true}\n"
+        );
+        let parsed: Command = serde_json::from_slice(&request).expect("parse");
+        assert_eq!(encode(&parsed), request);
+
+        let reply = encode(&Event::HistoryPage {
+            room_id: "!a:matrix.org".to_string(),
+            messages: Vec::new(),
+            more: false,
+        });
+        let Event::HistoryPage { messages, more, .. } =
+            serde_json::from_slice(&reply).expect("parse the reply")
+        else {
+            panic!("expected a history page");
+        };
+        assert!(messages.is_empty());
+        assert!(!more, "an empty end marker says the room is exhausted");
     }
 
     /// A reaction and its reply survive the wire.
@@ -1198,6 +1521,8 @@ mod tests {
             events,
             path.clone(),
             changes,
+            "xdg-open".into(),
+            "xdg-open".into(),
         ));
 
         // A closure rather than a bare `async` block: the block would be a single
@@ -1427,6 +1752,7 @@ mod tests {
             Command::OpenMedia {
                 mxc_uri: "mxc://matrix.org/abc".into(),
                 file_name: Some("cat.png".into()),
+                force: false,
             },
             Command::FetchMedia {
                 mxc_uri: "mxc://matrix.org/abc".into(),
@@ -1472,7 +1798,7 @@ mod tests {
         let (changes, _changes) = session_changes();
         let slot: SessionSlot = Arc::new(tokio::sync::RwLock::new(None));
 
-        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes));
+        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes, "xdg-open".into(), "xdg-open".into()));
 
         let (mut reader, mut write) = attached(&path).await;
         write
@@ -1514,7 +1840,7 @@ mod tests {
         let (changes, mut changes_rx) = session_changes();
         let slot: SessionSlot = Arc::new(tokio::sync::RwLock::new(None));
 
-        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes));
+        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes, "xdg-open".into(), "xdg-open".into()));
 
         // The supervisor stand-in: it receives exactly what the TUI sent, and
         // refuses them the way a homeserver would.
@@ -1574,7 +1900,7 @@ mod tests {
         let (changes, mut changes_rx) = session_changes();
         let slot: SessionSlot = session_slot(offline_client().await);
 
-        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes));
+        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes, "xdg-open".into(), "xdg-open".into()));
 
         tokio::spawn(async move {
             let Some(SessionChange::Logout { reply }) = changes_rx.recv().await else {
@@ -1647,6 +1973,8 @@ mod tests {
             events,
             path.clone(),
             changes,
+            "xdg-open".into(),
+            "xdg-open".into(),
         ));
 
         // A TUI reading a room: attach, then claim the focus.
@@ -1707,6 +2035,8 @@ mod tests {
             events,
             path.clone(),
             changes,
+            "xdg-open".into(),
+            "xdg-open".into(),
         ));
 
         let (mut reader, mut write) = attached(&path).await;

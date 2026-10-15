@@ -58,6 +58,7 @@ pub fn acquire(socket: &Path) -> anyhow::Result<File> {
         .write(true)
         .open(lock_path(socket))
         .with_context(|| format!("opening {}", lock_path(socket).display()))?;
+    set_owner_only(&file);
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -65,6 +66,19 @@ pub fn acquire(socket: &Path) -> anyhow::Result<File> {
         }
         Err(std::fs::TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("holding {}", lock_path(socket).display()))
+        }
+    }
+}
+
+/// Narrows the lock to owner-only, so the socket's sibling is not readable by
+/// other local users. The private runtime directory already keeps them out; this
+/// is the same defense in depth as the store. Best effort.
+fn set_owner_only(file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(%error, "could not tighten lock permissions");
         }
     }
 }
