@@ -17,11 +17,13 @@ BarWidget {
     return xdg && xdg.length > 0 ? xdg : Quickshell.env("HOME") + "/.local/state"
   }
   readonly property string statusPath: root.stateDir + "/aura/status.json"
-  // Falls back to /tmp exactly like aura-core's `socket_path`, so a daemon
-  // started outside a user session is still reachable.
+  // Mirrors aura-core's `socket_path`: `$XDG_RUNTIME_DIR` when set, otherwise the
+  // private `run/` directory beside the state. A daemon started outside a user
+  // session lands in the same place the widget looks.
   readonly property string socketPath: {
     var runtime = Quickshell.env("XDG_RUNTIME_DIR")
-    return (runtime && runtime.length > 0 ? runtime : "/tmp") + "/aura.sock"
+    var dir = runtime && runtime.length > 0 ? runtime : root.stateDir + "/aura/run"
+    return dir + "/aura.sock"
   }
 
   property FileView statusFile: FileView {

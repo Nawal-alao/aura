@@ -86,7 +86,8 @@ One command, written as a single newline-terminated object:
 
 The daemon answers by broadcasting, so the writer gets no reply and does not need
 one. The socket path follows the same rule as the Rust side: `$XDG_RUNTIME_DIR`,
-falling back to `/tmp`.
+falling back to a private `run/` directory beside the state
+(`$XDG_STATE_HOME/aura/run/aura.sock`).
 
 ## Tests
 
