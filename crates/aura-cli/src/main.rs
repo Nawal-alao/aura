@@ -349,7 +349,10 @@ async fn login(args: &[String]) -> anyhow::Result<()> {
 
     let username = match username {
         Some(username) => username,
-        None => prompt("Matrix ID (@user:server): ")?,
+        None => prompt(
+            "Matrix ID (@user:server): ",
+            options.config.username.as_deref(),
+        )?,
     };
     if !username.starts_with('@') {
         bail!("`{username}` is not a Matrix ID; it has to look like @user:server");
@@ -421,7 +424,7 @@ async fn login(args: &[String]) -> anyhow::Result<()> {
     // The store is stashed for the duration, so a leftover account from an
     // earlier session cannot refuse this fresh login; the client is dropped
     // on return, before the daemon below opens the store itself.
-    session::login_fresh(&options, &username, &password).await?;
+    session::login_fresh(&options, &username, &password, None).await?;
 
     // Dropped as soon as it is no longer needed so it does not sit in this
     // process's memory for the rest of its life.
@@ -589,11 +592,20 @@ fn status() -> anyhow::Result<()> {
 }
 
 /// Reads a visible line, for values that are not secret.
-fn prompt(what: &str) -> anyhow::Result<String> {
+///
+/// `default` is the value `username` in the configuration offers: it is shown
+/// in the prompt and returned when the reader just presses Enter, so a single
+/// account does not have to be retyped. A non-interactive run still requires the
+/// value on the command line, so a script cannot silently log in as whoever the
+/// configuration happens to name.
+fn prompt(what: &str, default: Option<&str>) -> anyhow::Result<String> {
     if !io::stdin().is_terminal() {
         bail!("{what} is required when stdin is not a terminal; pass --user");
     }
-    eprint!("{what}");
+    match default {
+        Some(value) => eprint!("{what}[{value}] "),
+        None => eprint!("{what}"),
+    }
     io::stderr().flush()?;
     let mut line = String::new();
     let read = io::stdin()
@@ -602,7 +614,11 @@ fn prompt(what: &str) -> anyhow::Result<String> {
     if read == 0 {
         bail!("no input");
     }
-    Ok(line.trim().to_string())
+    let line = line.trim();
+    match (line.is_empty(), default) {
+        (true, Some(value)) => Ok(value.to_string()),
+        _ => Ok(line.to_string()),
+    }
 }
 
 /// Reads a line with terminal echo off, so the password is not left on screen.
