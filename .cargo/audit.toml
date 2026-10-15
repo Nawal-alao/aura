@@ -1,0 +1,23 @@
+# cargo-audit configuration (https://github.com/rustsec/rustsec).
+#
+# `ignore` removes an advisory from the report. Every entry here is a warning we
+# cannot fix from this workspace, kept with the reason it is tolerated so the
+# list stays auditable instead of silently forgotten. Only *unmaintained*
+# notices live here: a real vulnerability (a `RUSTSEC-...` with a patched
+# version) is never ignored, it is bumped.
+
+[advisories]
+ignore = [
+    # anymap2 0.13.0 -- "unmaintained". Pulled in transitively by matrix-sdk,
+    # the crate Aura is built on. No drop-in replacement is offered upstream and
+    # we touch none of its public API directly. Re-check on each matrix-sdk
+    # bump with `cargo tree -i anymap2`.
+    "RUSTSEC-2026-0319",
+
+    # derivative 2.2.0 -- "unmaintained". Reached only through
+    # `wasm_evt_listener`, a wasm32-only dependency of matrix-sdk; it is never
+    # compiled into the native Linux binaries Aura ships. Re-check on each
+    # matrix-sdk bump with
+    # `cargo tree -i derivative --target wasm32-unknown-unknown`.
+    "RUSTSEC-2024-0388",
+]

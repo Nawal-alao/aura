@@ -7,3 +7,8 @@
 .visual/
 .shots/
 .tmp-shot.png
+
+# Python bytecode and caches from scripts/
+__pycache__/
+*.py[cod]
+.pytest_cache/

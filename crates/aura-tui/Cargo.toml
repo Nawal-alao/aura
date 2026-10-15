@@ -10,6 +10,7 @@ readme = "../../README.md"
 keywords.workspace = true
 categories.workspace = true
 publish.workspace = true
+exclude.workspace = true
 
 [[bin]]
 # `aura` itself is the CLI (login/logout/doctor); the TUI is a separate binary so
@@ -33,7 +34,11 @@ unicode-segmentation = "1.13.3"
 toml = "1.1.6"
 pulldown-cmark = "0.13"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
-image = "0.25"
+# Only the formats Aura actually decodes (PNG, JPEG, GIF, WebP). The default
+# feature set drags in the AVIF and EXR encoders, which pull a large `rav1e`
+# tree and the unmaintained `paste`. An attachment in any other format is left
+# to the attachment label (see `images.rs`) and can still be opened with `O`.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 base64 = "0.22"
 tokio = { version = "1.53", features = ["fs", "io-util", "sync", "time"] }
 dirs = "5.0"

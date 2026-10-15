@@ -18,6 +18,12 @@ keywords = ["matrix", "chat", "tui", "terminal", "client"]
 categories = ["command-line-utilities"]
 publish = true
 
+# The shared README points at images under `docs/` at the repository root, which
+# sit outside every package root and so never enter a published crate. This is a
+# guard in case an image is ever dropped beside a crate's own source: the
+# crates.io package should carry code and text, not megabytes of screenshots.
+exclude = ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg"]
+
 [workspace.dependencies]
 aura-core = { package = "aura-matrix-core", path = "crates/aura-core", version = "0.1.0" }
 aura-theme = { package = "aura-matrix-theme", path = "crates/aura-theme", version = "0.1.0" }
