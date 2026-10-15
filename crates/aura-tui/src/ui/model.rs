@@ -6,8 +6,10 @@
 //! mutation that matters sets [`App::dirty`] so the next frame knows to redraw.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
+use aura_core::state::{RoomPreview, SpaceRoom};
 use aura_core::{Phase, RoomSummary, Snapshot, Status};
 use aura_theme::{Choice, Theme};
 
@@ -59,6 +61,168 @@ pub const STATUS_INFO_TTL: Duration = Duration::from_secs(3);
 /// as if it never happened.
 pub const STATUS_ERROR_TTL: Duration = Duration::from_secs(6);
 
+/// How long a join may run before the status bar stops calling it normal.
+///
+/// A join resolves in well under a second on a healthy server, so three seconds
+/// of silence is the point where "still working" starts to read as "stuck", and
+/// the reader is owed the two things that help: how long, and how to stop.
+pub const SLOW_JOIN: Duration = Duration::from_secs(3);
+
+/// A join the reader asked for that is still in flight.
+///
+/// The room has no id yet -- an alias only becomes one once the homeserver
+/// answers -- so the alias is both the label and the key a cancel or a repeat
+/// join matches on. `started` is read only through [`PendingJoin::elapsed`],
+/// which is what the spinner and the status line run on.
+#[derive(Debug, Clone)]
+pub struct PendingJoin {
+    /// What the reader typed: `#room:server`, `!id:server`, or a bare alias.
+    pub room_or_alias: String,
+    /// When the join was asked for, which every frame is measured from.
+    pub started: Instant,
+}
+
+impl PendingJoin {
+    /// Starts tracking a join that is just now on its way.
+    pub fn new(room_or_alias: impl Into<String>) -> Self {
+        Self {
+            room_or_alias: room_or_alias.into(),
+            started: Instant::now(),
+        }
+    }
+
+    /// How long the join has been in flight.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// How long a room may take to answer before the skeleton shows.
+///
+/// A local or well-cached room answers in a few milliseconds, and a skeleton
+/// that flashes for one frame reads as a bug rather than as progress. Under this
+/// the timeline stays as it was; past it the reader is told something is coming.
+pub(crate) const HISTORY_GHOST_DELAY: Duration = Duration::from_millis(200);
+
+/// The first history load of one room.
+///
+/// Keyed by room id rather than held as a single field: a reader can open one
+/// room while another is still backfilling, and only the open room's state is
+/// drawn. A room with no entry has either never been opened or finished loading
+/// -- the two are the same to the renderer, which falls back to the room's
+/// preview and then to an empty-room line.
+#[derive(Debug, Clone)]
+pub enum HistoryLoad {
+    /// The request is out; `started` is when it went, so the skeleton can wait
+    /// out [`HISTORY_GHOST_DELAY`].
+    Loading { started: Instant },
+    /// The request came back with nothing but a reason to show.
+    Failed(String),
+}
+
+impl HistoryLoad {
+    /// Starts tracking a load that is just now on its way.
+    pub fn loading() -> Self {
+        Self::Loading {
+            started: Instant::now(),
+        }
+    }
+
+    /// How long the load has been in flight; zero once it failed.
+    pub fn elapsed(&self) -> Duration {
+        match self {
+            Self::Loading { started } => started.elapsed(),
+            Self::Failed(_) => Duration::ZERO,
+        }
+    }
+
+    /// Whether the load is still in flight.
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+}
+
+/// The rooms of a space the reader opened, and where their cursor is.
+///
+/// The list is the daemon's answer to the hierarchy request: flat and
+/// depth-first, with a resolved [`SpaceRoom::depth`] per room, drawn indented.
+/// `loading` and `error` are the two other states the popup can be in -- a fetch
+/// on its way, and a fetch that came back with nothing but a reason -- so the
+/// overlay always has something to show rather than an empty box.
+#[derive(Debug, Clone)]
+pub struct SpaceBrowser {
+    /// The space this browser is for, so a reply to a closed one is dropped.
+    pub room_id: String,
+    /// The space's display name, for the popup header.
+    pub name: String,
+    pub rooms: Vec<SpaceRoom>,
+    /// Index into `rooms` of the row the cursor points at.
+    pub selected: usize,
+    /// A hierarchy request is in flight; `rooms` is not yet the space's.
+    pub loading: bool,
+    /// The fetch failed, with the line to show in place of a list.
+    pub error: Option<String>,
+    /// A room under the cursor the reader asked about; while it is up the
+    /// browser shows the room's panel instead of the tree.
+    pub preview: Option<PreviewPane>,
+}
+
+impl SpaceBrowser {
+    /// A browser waiting on the daemon for the named space.
+    pub fn loading(room_id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            room_id: room_id.into(),
+            name: name.into(),
+            rooms: Vec::new(),
+            selected: 0,
+            loading: true,
+            error: None,
+            preview: None,
+        }
+    }
+
+    /// The room under the cursor, when there is one.
+    pub fn selected(&self) -> Option<&SpaceRoom> {
+        self.rooms.get(self.selected)
+    }
+}
+
+/// The panel the browser shows for a room the reader is not in yet.
+///
+/// Opened by Enter on a joinable row and filled by
+/// [`Event::RoomPreview`](aura_core::Event::RoomPreview). While `preview` and
+/// `error` are both `None` the panel is waiting on the daemon. Deliberately not a
+/// [`SpaceRoom`]: it describes the room by what the server says about it, which
+/// is more than the hierarchy's one line and less than a joined room's timeline.
+#[derive(Debug, Clone)]
+pub struct PreviewPane {
+    pub room_id: String,
+    /// The name the row showed, kept so the panel has a header while the rest is
+    /// still loading.
+    pub name: String,
+    /// The fetched metadata, once it arrives.
+    pub preview: Option<RoomPreview>,
+    /// The fetch failed, with the line to show in place of the details.
+    pub error: Option<String>,
+}
+
+impl PreviewPane {
+    /// A panel waiting on the daemon for the named room.
+    fn loading(room_id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            room_id: room_id.into(),
+            name: name.into(),
+            preview: None,
+            error: None,
+        }
+    }
+
+    /// Waiting on the daemon: nothing to show yet, and nothing went wrong.
+    pub fn is_loading(&self) -> bool {
+        self.preview.is_none() && self.error.is_none()
+    }
+}
+
 /// What kind of one-line message is on the bottom bar, which is also how it is
 /// drawn: see [`Styles`](crate::style::Styles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +269,14 @@ pub enum Divider {
 /// without limit for as long as the daemon runs, in a process whose memory the
 /// user notices.
 pub(crate) const HISTORY: usize = 500;
+
+/// How far a timeline may grow once the reader pages into the past.
+///
+/// The live window stays at [`HISTORY`]; this is the room for rows the reader
+/// explicitly asked for by reaching the top. They are evicted from the newest
+/// end, so paging far enough back eventually gives up the present rather than
+/// the past the reader is reading -- the window stays bounded either way.
+pub(crate) const HISTORY_PAGED: usize = 2000;
 
 /// How many committed searches the `/` prompt offers back.
 ///
@@ -353,6 +525,8 @@ pub struct App {
     pub collapsed_spaces: HashSet<String>,
     /// The list the reader picks a link from, when a message carried several.
     pub link_picker: Option<LinkPicker>,
+    /// The space hierarchy the reader opened with `S`, when one is up.
+    pub space_browser: Option<SpaceBrowser>,
     /// A leave waiting for confirmation, as `(room_id, name)`.
     ///
     /// Held rather than sent immediately because leaving is irreversible for the
@@ -360,6 +534,11 @@ pub struct App {
     /// the confirmation is a second, different word. Anything other than `:yes`
     /// cancels it, so a reader who changes their mind is not stuck.
     pub pending_leave: Option<(String, String)>,
+    /// An attachment the daemon would not open without a word, as
+    /// `(mxc_uri, file_name)`. Set when [`Event::MediaNeedsConfirmation`]
+    /// arrives; `:yes` re-asks the daemon to open it against its own advice,
+    /// anything else drops it.
+    pub pending_media_open: Option<(String, Option<String>)>,
     /// A key the reader pressed that starts a two-key sequence, waiting for its
     /// second half.
     ///
@@ -422,6 +601,17 @@ pub struct App {
     /// the draw (which knows how many rows fit) and read by the scroll keys.
     pub help_scroll: u16,
     pub help_max_scroll: u16,
+    /// The command palette's filter text, and whether `/` is open to type it.
+    ///
+    /// While the help popup is up it doubles as a command palette: `/` opens
+    /// the filter, typed characters narrow the list, and the selection runs the
+    /// highlighted action. Empty and closed by default so `?` still reads as
+    /// plain help.
+    pub help_filter: String,
+    pub help_filter_mode: bool,
+    pub help_filter_cursor: usize,
+    /// Which row of the (filtered) palette is highlighted.
+    pub help_selected: usize,
     pub show_room_info: bool,
 
     /// Columns the room list is drawn in, or `0` for "auto": a share of the
@@ -543,6 +733,43 @@ pub struct App {
     pub theme_choices: Vec<Choice>,
     /// The open theme picker, when the reader is choosing one.
     pub theme_picker: Option<ThemePicker>,
+    /// Joins in flight, oldest first.
+    ///
+    /// Each one is a dimmed row above the room list and the line on the status
+    /// bar, so the reader sees the command was heard before the homeserver
+    /// answers. Emptied by the matching `Joined`/`JoinFailed`, or by an Esc that
+    /// calls the wait off.
+    pub pending_joins: Vec<PendingJoin>,
+    /// The first history load of each room, while it has not answered yet.
+    ///
+    /// A room drops out of the map the moment its `Event::History` lands, so the
+    /// presence of an entry is exactly "this room's timeline is still coming".
+    pub history_loads: HashMap<String, HistoryLoad>,
+    /// Rooms whose older page is on the wire right now.
+    ///
+    /// Kept apart from [`App::history_loads`]: an older page has no skeleton to
+    /// show and must not move the cursor, so the only thing to remember is not to
+    /// ask twice while one is in flight.
+    pub older_loads: HashSet<String>,
+    /// Rooms the reader has paged all the way back.
+    ///
+    /// The daemon says `more: false` when it reaches the start of the accessible
+    /// timeline; from then on a request from the top would only come back empty,
+    /// so the reminder is kept here and the request is skipped.
+    pub history_exhausted: HashSet<String>,
+    /// Set when the reader moves past the oldest row, drained by the event loop
+    /// into a request for the page before it.
+    pub(crate) wants_older: bool,
+    /// Whether in-flight actions animate. Off pins every spinner to one glyph.
+    pub animations: bool,
+    /// Whether this locale can draw the spinner's braille. Resolved once, like
+    /// the reply glyph, because it cannot change while the TUI runs.
+    pub spinner_unicode: bool,
+    /// Whether the terminal advertises 24-bit colour. The shimmer interpolates
+    /// between theme shades, which needs truecolor; without it the placeholders
+    /// are drawn fixed rather than moving. Resolved once, like the other terminal
+    /// questions.
+    pub truecolor: bool,
     /// Effect produced by the last action, drained by the event loop.
     pub pending: Option<Effect>,
     /// Set by the event loop so the next frame parks the real cursor in the
@@ -564,6 +791,27 @@ pub struct App {
     pub login_user_cursor: usize,
     pub login_pass_cursor: usize,
     pub login_focus: LoginFocus,
+
+    /// Configuration: whether the first-sync banner is enabled.
+    pub sync_banner: bool,
+    /// Timeout for the first sync in seconds. 0 = no timeout.
+    pub sync_timeout_s: u64,
+    /// Whether to replace ambiguous-width symbols with ASCII equivalents.
+    pub ascii_icons: bool,
+    /// Draw the body panels without borders (`:set frameless`).
+    pub frameless: bool,
+    /// Force a full timeline redraw (clear before drawing) on room change/resize/Ctrl-L.
+    pub force_timeline_redraw: bool,
+    /// When the first sync started, for elapsed time display.
+    pub first_sync_started: Option<Instant>,
+    /// Current fine-grained sync step from the daemon.
+    pub first_sync_step: aura_core::SyncStep,
+    /// Number of rooms received so far in the first sync.
+    pub first_sync_rooms_count: usize,
+    /// Whether the first-sync welcome banner is currently shown.
+    pub show_first_sync_banner: bool,
+    /// Error message if the first sync failed.
+    pub first_sync_error: Option<String>,
 }
 
 impl App {
@@ -581,7 +829,9 @@ impl App {
             collapsed_spaces: HashSet::new(),
             pending_prefix: None,
             link_picker: None,
+            space_browser: None,
             pending_leave: None,
+            pending_media_open: None,
             scrollback: 0,
             view_follows_cursor: false,
             cursor: None,
@@ -604,6 +854,10 @@ impl App {
             show_help: false,
             help_scroll: 0,
             help_max_scroll: 0,
+            help_filter: String::new(),
+            help_filter_mode: false,
+            help_filter_cursor: 0,
+            help_selected: 0,
             show_room_info: false,
             sidebar_width: 0,
             room_info_width: 0,
@@ -628,12 +882,33 @@ impl App {
             theme_choice: "auto".to_string(),
             theme_choices: Vec::new(),
             theme_picker: None,
+            pending_joins: Vec::new(),
+            history_loads: HashMap::new(),
+            older_loads: HashSet::new(),
+            history_exhausted: HashSet::new(),
+            wants_older: false,
+            animations: true,
+            sync_banner: true,
+            sync_timeout_s: 60,
+            ascii_icons: false,
+            frameless: false,
+            force_timeline_redraw: false,
+            spinner_unicode: aura_core::config::terminal_is_utf8(),
+            truecolor: aura_core::config::terminal_is_truecolor(),
             pending: None,
             focus_composer: false,
             should_quit: false,
             read_only: false,
             read_only_warned: false,
             images_enabled: crate::images::supported(),
+
+            // First-sync welcome screen state.
+            first_sync_started: None,
+            first_sync_step: aura_core::SyncStep::Connecting,
+            first_sync_rooms_count: 0,
+            show_first_sync_banner: false,
+            first_sync_error: None,
+
             login_user: String::new(),
             login_pass: String::new(),
             login_user_cursor: 0,
@@ -646,6 +921,15 @@ impl App {
     #[allow(dead_code)] // used by the IPC event handler
     pub fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    /// Whether the first-sync banner should be shown based on config and environment.
+    ///
+    /// Respects NO_COLOR, requires a terminal, and the config option.
+    fn config_sync_banner_enabled(&self) -> bool {
+        self.sync_banner
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::io::stdout().is_terminal()
     }
 
     /// Puts a confirmation on the bottom line and starts its countdown.
@@ -736,33 +1020,431 @@ impl App {
         }
     }
 
-    /// The keys that mean something while the help popup is up. Scrolling and
-    /// closing are the whole vocabulary; everything else is a no-op rather than
-    /// a keypress that acts on a pane the reader cannot see.
+    /// Records a join the reader asked for, unless it is already tracked.
+    ///
+    /// A second `:join` of the same alias while the first is still on the wire
+    /// is a repeat of the same command, not two rooms: everything downstream
+    /// matches on the alias, so a duplicate row would only be a row that can
+    /// never be cleared on its own.
+    pub fn begin_join(&mut self, room_or_alias: &str) {
+        if self
+            .pending_joins
+            .iter()
+            .any(|join| join.room_or_alias == room_or_alias)
+        {
+            return;
+        }
+        self.pending_joins.push(PendingJoin::new(room_or_alias));
+        self.dirty = true;
+    }
+
+    /// Clears the pending join an outcome names, whatever it was.
+    pub fn finish_join(&mut self, room_or_alias: &str) {
+        let before = self.pending_joins.len();
+        self.pending_joins
+            .retain(|join| join.room_or_alias != room_or_alias);
+        if self.pending_joins.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// Drops every pending join, returning the aliases a cancel must be sent
+    /// for. Empty when there was nothing in flight.
+    pub fn cancel_joins(&mut self) -> Vec<String> {
+        let aliases: Vec<String> = self
+            .pending_joins
+            .iter()
+            .map(|join| join.room_or_alias.clone())
+            .collect();
+        if !aliases.is_empty() {
+            self.pending_joins.clear();
+            self.dirty = true;
+        }
+        aliases
+    }
+
+    /// True while a spinner should be moving, which is also while the run loop
+    /// keeps redrawing an otherwise idle screen.
+    pub fn is_animating(&self) -> bool {
+        self.animations
+            && (!self.pending_joins.is_empty()
+                || self.open_room_is_loading()
+                || self.show_first_sync_banner)
+    }
+
+    /// Whether the open room's first history load is still in flight.
+    ///
+    /// Only the open room animates: a background room backfilling itself must not
+    /// keep the whole TUI redrawing at ten frames a second for a timeline nobody
+    /// is looking at.
+    fn open_room_is_loading(&self) -> bool {
+        self.selected()
+            .and_then(|room| self.history_loads.get(&room.room_id))
+            .is_some_and(HistoryLoad::is_loading)
+    }
+
+    /// Records that a room's first history load is on its way.
+    ///
+    /// Called where the request actually goes out, not when a room is selected,
+    /// so a room the reader bounced off before the command was sent never flashes
+    /// a skeleton it will never resolve.
+    pub fn begin_history_load(&mut self, room_id: &str) {
+        self.history_loads
+            .insert(room_id.to_string(), HistoryLoad::loading());
+        self.dirty = true;
+    }
+
+    /// Records that a room's history fetch failed, so the timeline can offer a
+    /// retry in place of a skeleton that would otherwise never stop.
+    pub fn history_failed(&mut self, room_id: &str, reason: String) {
+        // Only a load still being tracked may fail: a fetch that lost its race
+        // against a `History` (or a room switch) must not leave a stale error.
+        if self.history_loads.contains_key(room_id) {
+            self.history_loads
+                .insert(room_id.to_string(), HistoryLoad::Failed(reason));
+            self.dirty = true;
+        }
+    }
+
+    /// The state of a room's first history load, while it has not finished
+    /// successfully.
+    pub fn history_load(&self, room_id: &str) -> Option<&HistoryLoad> {
+        self.history_loads.get(room_id)
+    }
+
+    /// Turns a move past the oldest row into a one-shot request, if there is a
+    /// page left to ask for.
+    ///
+    /// Returns the room id to ask about, and records that the page is in flight
+    /// so a held key does not fire a request per repeat. An exhausted room, or
+    /// one already loading, yields `None` and the flag is cleared either way.
+    pub fn take_older_request(&mut self) -> Option<String> {
+        if !self.wants_older {
+            return None;
+        }
+        self.wants_older = false;
+        let room_id = self.selected()?.room_id.clone();
+        if self.history_exhausted.contains(&room_id) || self.older_loads.contains(&room_id) {
+            return None;
+        }
+        self.older_loads.insert(room_id.clone());
+        self.dirty = true;
+        Some(room_id)
+    }
+
+    /// Records that an older page could not even be asked for.
+    ///
+    /// The request never reached the daemon, so the in-flight marker is lifted
+    /// and the next move past the top may try again.
+    pub fn older_failed(&mut self, room_id: &str) {
+        if self.older_loads.remove(room_id) {
+            self.dirty = true;
+        }
+    }
+
+    /// Merges a page of older messages in front of the timeline.
+    ///
+    /// Unlike [`App::merge_history`], this leaves the cursor and the scroll
+    /// where they are: the reader is at the top reading backwards, and a page
+    /// that yanked the view to the newest row would fight the very gesture that
+    /// asked for it. `more` is the daemon's word on whether another page exists.
+    pub fn merge_history_page(&mut self, room_id: &str, incoming: Vec<Message>, more: bool) {
+        self.older_loads.remove(room_id);
+        if !more {
+            self.history_exhausted.insert(room_id.to_string());
+        }
+        if incoming.is_empty() {
+            self.dirty = true;
+            return;
+        }
+
+        let mut incoming = incoming;
+        for message in &mut incoming {
+            self.attach_waiting_reactions(message);
+        }
+
+        let mut rows = {
+            let timeline = self.timelines.entry(room_id.to_string()).or_default();
+            let merged: Vec<Message> = timeline.drain(..).chain(incoming).collect();
+            let mut seen: HashMap<String, usize> = HashMap::with_capacity(merged.len());
+            let mut rows: Vec<Message> = Vec::with_capacity(merged.len());
+            for message in merged {
+                match seen.get(&message.event_id) {
+                    Some(&index) => {
+                        for reaction in message.reactions {
+                            rows[index].attach(reaction);
+                        }
+                    }
+                    None => {
+                        seen.insert(message.event_id.clone(), rows.len());
+                        rows.push(message);
+                    }
+                }
+            }
+            rows.sort_by_key(|message| message.timestamp);
+            rows
+        };
+
+        for message in &mut rows {
+            self.attach_waiting_edits(message);
+        }
+
+        let timeline = self.timelines.entry(room_id.to_string()).or_default();
+        timeline.extend(rows);
+        // Evict from the newest end: the rows just paged in are the ones the
+        // reader reached the top for, so they are the ones to keep.
+        while timeline.len() > HISTORY_PAGED {
+            timeline.pop_back();
+        }
+        self.dirty = true;
+    }
+
+    /// The line the status bar shows for the join that is furthest along, and
+    /// the tone to draw it in.
+    ///
+    /// One line for the oldest join: two at once is rare, they were asked for in
+    /// order, and a bar that flickered between them would be worse than an
+    /// incomplete one. Past [`SLOW_JOIN`] the line switches to a question with
+    /// the one answer that helps, which is Esc.
+    pub fn join_notice(&self) -> Option<(String, Tone)> {
+        let join = self.pending_joins.first()?;
+        let elapsed = join.elapsed();
+        let alias = &join.room_or_alias;
+        let glyph = if self.animations {
+            crate::ui::spinner::frame(elapsed, self.spinner_unicode)
+        } else {
+            crate::ui::spinner::still(self.spinner_unicode)
+        };
+        if elapsed >= SLOW_JOIN {
+            Some((
+                format!("{glyph} joining {alias} — {}s, Esc to cancel", elapsed.as_secs()),
+                Tone::Ask,
+            ))
+        } else {
+            Some((format!("{glyph} joining {alias}…"), Tone::Info))
+        }
+    }
+
+    /// The keys that mean something while the help popup is up.
+    ///
+    /// The popup is also a command palette. Without a filter it is a plain
+    /// list: `j`/`k`/the page keys walk the selection, `/` opens the filter,
+    /// Enter (or `Ctrl-x`) runs the highlighted action, and `?`/`q`/Esc close.
+    /// With the filter open, typed characters narrow the list (they are routed
+    /// here as text, see [`TextSlot::HelpFilter`] in `main.rs`) and only the
+    /// navigation and confirm keys still act. Everything else is a no-op rather
+    /// than a keypress that acts on a pane the reader cannot see.
     fn act_help(&mut self, action: Action) -> Effect {
         match action {
-            Action::Down => self.scroll_help(1),
-            Action::Up => self.scroll_help(-1),
-            Action::PageDown => self.scroll_help(PAGE as i16),
-            Action::PageUp => self.scroll_help(-(PAGE as i16)),
-            Action::Top => self.help_scroll = 0,
-            Action::Bottom => self.help_scroll = self.help_max_scroll,
+            Action::Down => self.move_help(1),
+            Action::Up => self.move_help(-1),
+            Action::PageDown => self.move_help(PAGE as i32),
+            Action::PageUp => self.move_help(-(PAGE as i32)),
+            Action::Top => self.help_selected = 0,
+            Action::Bottom => {
+                self.help_selected = self.help_matches().len().saturating_sub(1);
+            }
+            // `/` in Normal mode is Search; inside the palette it opens the
+            // filter instead, so the same key that searches the timeline
+            // searches the action list.
+            Action::Search if !self.help_filter_mode => {
+                self.help_filter.clear();
+                self.help_filter_cursor = 0;
+                self.help_filter_mode = true;
+                self.help_selected = 0;
+            }
+            // Enter is Normal-mode `OpenRoom`; `Ctrl-x` is Normal-mode `Logout`.
+            // Both are really "activate the selection" here. Running the
+            // highlighted action closes the palette first, so an action that
+            // opens another overlay is not immediately covered by it.
+            Action::OpenRoom | Action::Logout | Action::Accept => {
+                let chosen = self.help_selected_action();
+                self.close_help();
+                if let Some(action) = chosen {
+                    return self.act(action);
+                }
+            }
             // `?`, `esc` and `q` all back out of the popup. A reader's instinct
             // on a `q`-to-close popup is right far more often than a wish to
             // quit the app mid-help, and `Q`/Ctrl-c still get out.
-            Action::ToggleHelp | Action::Esc | Action::Quit => self.show_help = false,
+            Action::ToggleHelp | Action::Esc | Action::Quit => self.close_help(),
             Action::ForceQuit => self.should_quit = true,
             _ => {}
         }
         Effect::None
     }
 
-    /// Walks the help list by `delta` rows, clamped to the range the draw last
-    /// reported. Before the first draw the ceiling is unknown and zero, so the
-    /// first press is a no-op rather than a scroll into nowhere.
-    fn scroll_help(&mut self, delta: i16) {
-        let next = self.help_scroll as i16 + delta;
-        self.help_scroll = next.clamp(0, self.help_max_scroll as i16) as u16;
+    /// Opens the help popup on a clean palette.
+    pub(crate) fn open_help(&mut self) {
+        self.show_help = true;
+        self.help_filter.clear();
+        self.help_filter_cursor = 0;
+        self.help_filter_mode = false;
+        self.help_selected = 0;
+        self.help_scroll = 0;
+    }
+
+    /// Hides the help popup and forgets the palette state, so the next `?`
+    /// opens on a clean list rather than on a stale filter.
+    fn close_help(&mut self) {
+        self.show_help = false;
+        self.help_filter.clear();
+        self.help_filter_cursor = 0;
+        self.help_filter_mode = false;
+        self.help_selected = 0;
+        self.help_scroll = 0;
+    }
+
+    /// Moves the palette selection by `delta`, clamped to the current list.
+    fn move_help(&mut self, delta: i32) {
+        let len = self.help_matches().len();
+        if len == 0 {
+            self.help_selected = 0;
+            return;
+        }
+        let next = self.help_selected as i32 + delta;
+        self.help_selected = next.clamp(0, len as i32 - 1) as usize;
+    }
+
+    /// The action the palette would run for the current selection.
+    pub fn help_selected_action(&self) -> Option<Action> {
+        let entries = self.help_matches();
+        entries
+            .get(self.help_selected.min(entries.len().saturating_sub(1)))
+            .map(|(_, action)| *action)
+    }
+
+    /// Every binding the palette can offer, in display order.
+    ///
+    /// Contextual filtering lives here: an action whose moment has not come is
+    /// left out rather than offered and then silently ignored. `J` (join the
+    /// previewed room) is the one such action today -- it only means something
+    /// while a room preview is on screen.
+    pub fn help_entries(&self) -> Vec<(crate::keymap::Key, Action)> {
+        self.keymap
+            .bindings(self.mode)
+            .into_iter()
+            .filter(|(_, action)| self.help_action_applies(*action))
+            .collect()
+    }
+
+    /// Whether an action makes sense right now, for the palette to include it.
+    fn help_action_applies(&self, action: Action) -> bool {
+        match action {
+            Action::JoinFromPreview => self
+                .space_browser
+                .as_ref()
+                .is_some_and(|browser| browser.preview.is_some()),
+            _ => true,
+        }
+    }
+
+    /// The palette rows for the current filter, best match first.
+    ///
+    /// With no filter this is [`Self::help_entries`] in its natural order. With
+    /// one, a fuzzy subsequence match over `key description` keeps the list
+    /// short and ranks a match near the start of the description above one
+    /// buried at the end.
+    pub fn help_matches(&self) -> Vec<(crate::keymap::Key, Action)> {
+        let needle = self.help_filter.trim().to_lowercase();
+        if needle.is_empty() {
+            return self.help_entries();
+        }
+        let mut scored: Vec<(u32, crate::keymap::Key, Action)> = self
+            .help_entries()
+            .into_iter()
+            .filter_map(|(key, action)| {
+                let hay = format!(
+                    "{} {}",
+                    crate::ui::help::render_key(&key),
+                    action.describe()
+                )
+                .to_lowercase();
+                fuzzy_score(&hay, &needle).map(|score| (score, key, action))
+            })
+            .collect();
+        // Higher score first; the stable sort keeps the natural order on ties so
+        // equal matches do not shuffle between frames.
+        scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        scored.into_iter().map(|(_, key, action)| (key, action)).collect()
+    }
+
+    /// The keys that mean something while the space browser is up.
+    ///
+    /// `j`/`k` (and the arrows, the page keys, `gg`/`G`) walk the tree; Enter
+    /// opens the room under the cursor when the reader is already in it. A room
+    /// they are not in yet opens a preview of it, and `J` joins from there. `S`
+    /// and `?` close the popup; while a preview is up, `Esc` backs out to the
+    /// tree and `J` joins. Everything else is swallowed so a stray verb cannot
+    /// act on the room behind the popup.
+    fn act_space_browser(&mut self, action: Action) -> Effect {
+        // A preview sits over the list and owns its own, smaller key set.
+        if let Some(room_id) = self
+            .space_browser
+            .as_ref()
+            .and_then(|browser| browser.preview.as_ref())
+            .map(|pane| pane.room_id.clone())
+        {
+            return match action {
+                Action::JoinFromPreview => {
+                    // The browser goes away so the pending-join row and, after
+                    // it, the room itself are what the reader lands on.
+                    self.space_browser = None;
+                    self.pane = Pane::Timeline;
+                    Effect::Join(room_id)
+                }
+                // Back out one level -- the tree -- rather than all the way out.
+                Action::Esc => {
+                    if let Some(browser) = self.space_browser.as_mut() {
+                        browser.preview = None;
+                    }
+                    Effect::None
+                }
+                Action::BrowseSpace | Action::Quit => {
+                    self.space_browser = None;
+                    Effect::None
+                }
+                _ => Effect::None,
+            };
+        }
+
+        let Some(browser) = self.space_browser.as_mut() else {
+            return Effect::None;
+        };
+        match action {
+            Action::Down => browser.selected = (browser.selected + 1).min(browser.rooms.len().saturating_sub(1)),
+            Action::Up => browser.selected = browser.selected.saturating_sub(1),
+            Action::PageDown => {
+                browser.selected = (browser.selected + PAGE as usize).min(browser.rooms.len().saturating_sub(1));
+            }
+            Action::PageUp => browser.selected = browser.selected.saturating_sub(PAGE as usize),
+            Action::Top => browser.selected = 0,
+            Action::Bottom => browser.selected = browser.rooms.len().saturating_sub(1),
+            Action::OpenRoom => {
+                let Some(room) = browser.selected() else {
+                    return Effect::None;
+                };
+                if room.joined {
+                    let room_id = room.room_id.clone();
+                    self.space_browser = None;
+                    self.pane = Pane::Timeline;
+                    return Effect::OpenRoom(room_id);
+                }
+                // Not in it yet: show what the server knows about it, and offer
+                // to join from there.
+                let room_id = room.room_id.clone();
+                let name = room.name.clone();
+                browser.preview = Some(PreviewPane::loading(room_id.clone(), name));
+                return Effect::RoomPreview(room_id);
+            }
+            Action::ToggleHelp => {
+                self.space_browser = None;
+                self.open_help();
+            }
+            Action::BrowseSpace | Action::Esc | Action::Quit => self.space_browser = None,
+            _ => {}
+        }
+        Effect::None
     }
 
     /// The room list's width for a body `width`, honouring a pinned nudge and
@@ -839,6 +1521,16 @@ impl App {
         self.dirty = true;
     }
 
+    /// Toggles the frameless body layout, or sets it explicitly.
+    ///
+    /// A full body redraw is latched so the panel chrome (borders versus
+    /// surface fill) is rewritten rather than patched over the previous mode.
+    pub fn set_frameless(&mut self, on: Option<bool>) {
+        self.frameless = on.unwrap_or(!self.frameless);
+        self.force_timeline_redraw = true;
+        self.invalidate();
+    }
+
     /// Whether the active choice follows the system (Omarchy) theme.
     ///
     /// The theme watcher only repaints on an Omarchy switch when this is true,
@@ -897,6 +1589,86 @@ impl App {
         true
     }
 
+    /// Opens the space browser, waiting on the daemon for the space's rooms.
+    ///
+    /// The overlay comes up immediately in its loading state rather than after
+    /// the fetch: the reader pressed a key and deserves an answer now, and the
+    /// spinner is that answer while the pages are walked.
+    pub fn open_space_browser(&mut self, room_id: &str, name: &str) {
+        self.space_browser = Some(SpaceBrowser::loading(room_id, name));
+        // The browser is the modal thing now; the help pane behind it would only
+        // be in the way of the keymap it is documenting.
+        self.show_help = false;
+        self.dirty = true;
+    }
+
+    /// Fills the browser with a hierarchy that arrived, if it is still wanted.
+    ///
+    /// Returns whether it was, so the caller can tell a reply for the open
+    /// space from one for a browser the reader already closed.
+    pub fn space_hierarchy(&mut self, room_id: &str, rooms: Vec<SpaceRoom>) -> bool {
+        let Some(browser) = self.space_browser.as_mut() else {
+            return false;
+        };
+        if browser.room_id != room_id {
+            return false;
+        }
+        browser.selected = 0;
+        browser.rooms = rooms;
+        browser.loading = false;
+        browser.error = None;
+        self.dirty = true;
+        true
+    }
+
+    /// Shows a hierarchy fetch's failure in the open browser, if it is the one
+    /// that asked. Returns whether the browser consumed it.
+    pub fn space_hierarchy_failed(&mut self, room_id: &str, reason: String) -> bool {
+        let Some(browser) = self.space_browser.as_mut() else {
+            return false;
+        };
+        if browser.room_id != room_id {
+            return false;
+        }
+        browser.loading = false;
+        browser.error = Some(reason);
+        self.dirty = true;
+        true
+    }
+
+    /// Fills the preview panel with a room that arrived, if it is still wanted.
+    ///
+    /// Returns whether it was, so the caller can tell a preview for the room on
+    /// screen from one the reader has already backed out of.
+    pub fn room_preview(&mut self, room_id: &str, preview: RoomPreview) -> bool {
+        let Some(pane) = self.space_browser.as_mut().and_then(|browser| browser.preview.as_mut())
+        else {
+            return false;
+        };
+        if pane.room_id != room_id {
+            return false;
+        }
+        pane.preview = Some(preview);
+        pane.error = None;
+        self.dirty = true;
+        true
+    }
+
+    /// Shows a preview fetch's failure in the open panel, if it is the one that
+    /// asked. Returns whether the panel consumed it.
+    pub fn room_preview_failed(&mut self, room_id: &str, reason: String) -> bool {
+        let Some(pane) = self.space_browser.as_mut().and_then(|browser| browser.preview.as_mut())
+        else {
+            return false;
+        };
+        if pane.room_id != room_id {
+            return false;
+        }
+        pane.error = Some(reason);
+        self.dirty = true;
+        true
+    }
+
     /// Applies the highlighted choice: closes the picker and queues the switch.
     ///
     /// The effect is what actually repaints and saves; this only reads the
@@ -928,9 +1700,10 @@ impl App {
     ///
     /// One door for every way in: the `L` binding, `--login` at startup, a
     /// logout that just happened, and a daemon that answered a command with
-    /// "not logged in". The username is prefilled from the last known account
-    /// so a re-login is a password away; the password field is emptied, because
-    /// it only ever holds the digits of one attempt.
+    /// "not logged in". The username is prefilled from the account named in the
+    /// configuration, or, when none is named, from the last account the daemon
+    /// saw -- so a re-login is a password away. The password field is emptied,
+    /// because it only ever holds the digits of one attempt.
     pub fn open_login_screen(&mut self) {
         self.mode = Mode::Login;
         if self.login_user.is_empty() {
@@ -965,6 +1738,68 @@ impl App {
                 self.connection = Connection::Offline(reason);
             }
         }
+
+        // Track first-sync welcome screen state.
+        let was_first_sync = self.first_sync_started.is_some();
+        let now_rooms = status.rooms.len();
+        let rooms_arrived = now_rooms > 0;
+        let is_first_sync_now = !status.cached && status.phase == Phase::Syncing && !rooms_arrived;
+
+        // Check for first-sync timeout.
+        let timed_out = if let Some(started) = self.first_sync_started {
+            let elapsed = started.elapsed();
+            self.sync_timeout_s > 0 && elapsed >= Duration::from_secs(self.sync_timeout_s)
+        } else {
+            false
+        };
+
+        if is_first_sync_now && !was_first_sync {
+            // Entering first sync without cache: start the welcome screen.
+            self.first_sync_started = Some(std::time::Instant::now());
+            self.first_sync_step = status.step;
+            self.first_sync_rooms_count = 0;
+            // Show banner if config allows, terminal supports it, and NO_COLOR not set.
+            self.show_first_sync_banner = self.config_sync_banner_enabled();
+            self.first_sync_error = None;
+        } else if timed_out && was_first_sync {
+            // First sync timed out: show error on banner.
+            self.first_sync_error = Some(format!(
+                "timed out after {}s — the server is unreachable or the session has expired",
+                self.sync_timeout_s
+            ));
+            self.show_first_sync_banner = self.config_sync_banner_enabled();
+        } else if rooms_arrived && was_first_sync {
+            // Rooms arrived during first sync: transition to rooms view.
+            self.first_sync_started = None;
+            self.first_sync_step = aura_core::SyncStep::Done;
+            self.first_sync_rooms_count = now_rooms;
+            self.show_first_sync_banner = false;
+            self.first_sync_error = None;
+        } else if !is_first_sync_now && was_first_sync {
+            // Exiting first sync (sync completed/failed without rooms).
+            self.first_sync_started = None;
+            self.first_sync_step = aura_core::SyncStep::Done;
+            self.first_sync_rooms_count = now_rooms;
+            self.show_first_sync_banner = false;
+            self.first_sync_error = None;
+        } else if is_first_sync_now {
+            // Still in first sync: update step and room count.
+            self.first_sync_step = status.step;
+            self.first_sync_rooms_count = now_rooms;
+            // Check for error during first sync.
+            if status.phase == Phase::Error {
+                self.first_sync_error = status.warnings.first().cloned();
+            }
+            // If rooms just arrived, we'll transition on next status.
+        } else if status.phase == Phase::Live {
+            // Fully live: ensure first-sync state is cleared.
+            self.first_sync_started = None;
+            self.first_sync_step = aura_core::SyncStep::Done;
+            self.first_sync_rooms_count = now_rooms;
+            self.show_first_sync_banner = false;
+            self.first_sync_error = None;
+        }
+
         // The selection follows the room the user is reading, by id. The list
         // reorders constantly -- mentions first, then unread, then recency --
         // so an index into it would silently point at a different conversation
@@ -1249,7 +2084,14 @@ impl App {
     /// copy of the same event is a downgrade -- the visible symptom would be a
     /// message that suddenly reads "cannot decrypt".
     pub fn merge_history(&mut self, room_id: &str, incoming: Vec<Message>) {
+        // The answer landed, empty or not, so the skeleton must not outlive it:
+        // an empty batch is a room that really has no messages, which is a
+        // different thing on screen from a room still being loaded.
+        let was_loading = self.history_loads.remove(room_id).is_some();
         if incoming.is_empty() {
+            if was_loading {
+                self.dirty = true;
+            }
             return;
         }
 
@@ -1334,10 +2176,13 @@ impl App {
                 self.selected_room = index;
                 self.pane = Pane::Timeline;
                 self.scrollback = 0;
+                // A pending request belonged to the room being left.
+                self.wants_older = false;
                 // A fresh room: the cursor follows again, pointing at the newest
                 // message the timeline already holds.
                 self.cursor_pinned = false;
                 self.follow_newest(room_id);
+                self.force_timeline_redraw = true;
                 self.dirty = true;
                 true
             }
@@ -1389,6 +2234,13 @@ impl App {
             .position(|message| Some(&message.event_id) == self.cursor.as_ref())
             .unwrap_or_else(|| timeline.len() - 1);
         let next = (index as isize + step).clamp(0, timeline.len() as isize - 1) as usize;
+
+        // Pressing older at the oldest row is a request for what came before it.
+        // Clamped at the top, the cursor would otherwise sit there doing nothing
+        // while the reader keeps asking.
+        if step < 0 && index == 0 {
+            self.wants_older = true;
+        }
 
         self.cursor = Some(timeline[next].event_id.clone());
         self.cursor_pinned = true;
@@ -1610,29 +2462,76 @@ impl App {
 
         match command {
             "" => Effect::None,
+            "bootstrap" => {
+                // Bare `:bootstrap` tries without a password; the daemon says
+                // when the server wants one and the reader runs it again with
+                // the password on the line, like `:recovery recover` already
+                // takes the key.
+                let rest = command_args(&line);
+                Effect::BootstrapCrossSigning {
+                    password: (!rest.is_empty()).then(|| rest.to_string()),
+                }
+            }
+            "identity" => {
+                // `:identity reset` is destructive (other sessions de-verify),
+                // so the password is demanded up front: nothing is reset until
+                // the reader proves they own the account.
+                let rest = command_args(&line);
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let action = parts.next().unwrap_or_default();
+                if action == "reset" {
+                    let password = parts.next().unwrap_or_default().trim();
+                    if password.is_empty() {
+                        self.complain("usage: :identity reset <password>".to_string());
+                        self.dirty = true;
+                        Effect::None
+                    } else {
+                        Effect::ResetIdentity {
+                            password: password.to_string(),
+                        }
+                    }
+                } else {
+                    self.complain("usage: :identity reset <password>".to_string());
+                    self.dirty = true;
+                    Effect::None
+                }
+            }
             "q" | "quit" => {
                 self.should_quit = true;
                 Effect::None
             }
             "help" => {
-                self.show_help = !self.show_help;
+                if self.show_help {
+                    self.close_help();
+                } else {
+                    self.open_help();
+                }
                 Effect::None
             }
             "logout" => Effect::Logout,
             "yes" => {
-                // The second half of a `:leave`. Anything else cancels, so the
-                // confirmation is not a trap.
+                // The second half of a `:leave` or a risky attachment open.
+                // Anything else cancels, so the confirmation is not a trap.
                 match self.pending_leave.take() {
                     Some((room_id, name)) => Effect::Leave { room_id, name },
-                    None => {
-                        self.complain("nothing to confirm".to_string());
-                        self.dirty = true;
-                        Effect::None
-                    }
+                    None => match self.pending_media_open.take() {
+                        Some((mxc_uri, file_name)) => Effect::OpenMedia {
+                            mxc_uri,
+                            file_name,
+                            force: true,
+                        },
+                        None => {
+                            self.complain("nothing to confirm".to_string());
+                            self.dirty = true;
+                            Effect::None
+                        }
+                    },
                 }
             }
             "no" => {
-                if self.pending_leave.take().is_some() {
+                let had_leave = self.pending_leave.take().is_some();
+                let had_media = self.pending_media_open.take().is_some();
+                if had_leave || had_media {
                     self.say("cancelled".to_string());
                     self.dirty = true;
                 }
@@ -1695,6 +2594,42 @@ impl App {
                     Effect::None
                 }
             }
+            "set" => {
+                // Runtime toggles. Only `frameless` is settable for now; a bare
+                // word toggles it, an explicit `on`/`off` pins it.
+                let rest = command_args(&line);
+                let mut parts = rest.split_whitespace();
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some("frameless"), None, None) => {
+                        self.set_frameless(None);
+                        self.say(format!(
+                            "frameless: {}",
+                            if self.frameless { "on" } else { "off" }
+                        ));
+                        Effect::None
+                    }
+                    (Some("frameless"), Some(value), None) => match parse_on_off(value) {
+                        Some(on) => {
+                            self.set_frameless(Some(on));
+                            self.say(format!(
+                                "frameless: {}",
+                                if self.frameless { "on" } else { "off" }
+                            ));
+                            Effect::None
+                        }
+                        None => {
+                            self.complain(format!("usage: :set frameless [on|off] (got {value})"));
+                            self.dirty = true;
+                            Effect::None
+                        }
+                    },
+                    _ => {
+                        self.complain("usage: :set frameless [on|off]".to_string());
+                        self.dirty = true;
+                        Effect::None
+                    }
+                }
+            }
             unknown => {
                 self.complain(format!("unknown command: {unknown}"));
                 Effect::None
@@ -1747,6 +2682,13 @@ impl App {
     pub fn act(&mut self, action: Action) -> Effect {
         self.dirty = true;
         self.pending = None;
+        // The space browser is modal, and above the help pane: it owns j/k, the
+        // arrows, Enter and Esc while it is up, so a stray `j` cannot move the
+        // room selection behind the popup. Quit still falls through, because
+        // being unable to leave is not what "modal" should mean.
+        if self.space_browser.is_some() && !matches!(action, Action::Quit | Action::ForceQuit) {
+            return self.act_space_browser(action);
+        }
         // The help popup is modal: while it is up it scrolls its own list and
         // closes, and swallows every other key, so a stray `j` cannot move the
         // room selection behind it.
@@ -1820,6 +2762,16 @@ impl App {
                 } else {
                     self.pane
                 };
+                // A join in flight is the reader's to call off. Esc has already
+                // done its usual job of leaving whatever mode was open; this is
+                // the one extra thing it owes while a network call is pending,
+                // and it is the answer the status line offers once the wait has
+                // gone on long enough to say so.
+                if !self.pending_joins.is_empty() {
+                    let aliases = self.cancel_joins();
+                    self.say(format!("cancelled joining {}", aliases.join(", ")));
+                    return Effect::CancelJoin(aliases);
+                }
                 Effect::None
             }
             // In the timeline `j`/`k` move the message cursor; everywhere else
@@ -1921,6 +2873,22 @@ impl App {
                 self.dirty = true;
                 Effect::None
             }
+            // Opening a space's room list: the browser comes up at once, in its
+            // loading state, and the daemon is asked for the hierarchy. Only a
+            // space has rooms to show, and saying so beats a key that silently
+            // does nothing on a plain room.
+            Action::BrowseSpace => {
+                let Some(room) = self.selected().cloned() else {
+                    return Effect::None;
+                };
+                if !room.is_space {
+                    self.complain(format!("{} is not a space", room.name));
+                    self.dirty = true;
+                    return Effect::None;
+                }
+                self.open_space_browser(&room.room_id, &room.name);
+                Effect::BrowseSpace(room.room_id)
+            }
             // A link under the cursor is acted on, not the message: with one
             // link the verb applies straight away, with several the reader
             // picks one off a short list. Both paths end in an `Effect`, so the
@@ -1984,9 +2952,11 @@ impl App {
                 Effect::None
             }
             Action::ToggleHelp => {
-                self.show_help = !self.show_help;
-                // Opening starts at the top; the draw fills in the ceiling.
-                self.help_scroll = 0;
+                if self.show_help {
+                    self.close_help();
+                } else {
+                    self.open_help();
+                }
                 Effect::None
             }
             Action::ToggleRoomInfo => {
@@ -2042,10 +3012,12 @@ impl App {
                 Effect::None
             }
             Action::Top => {
-                // `g` jumps to the oldest message we hold.
+                // `g` jumps to the oldest message we hold, and asks for the page
+                // before it: the reader clearly wants the start of the room.
                 self.scrollback = u16::MAX;
                 if self.pane == Pane::Timeline {
                     self.move_cursor_to_first();
+                    self.wants_older = true;
                 }
                 Effect::None
             }
@@ -2063,6 +3035,11 @@ impl App {
             Action::ReplyInThread => self.reply_to_cursor_message(true),
             Action::OpenAttachment => self.open_cursor_attachment(),
             Action::ReactToMessage => self.react_to_cursor_message(),
+            Action::Redraw => {
+                self.force_timeline_redraw = true;
+                self.dirty = true;
+                Effect::None
+            }
             _ => Effect::None,
         }
     }
@@ -2202,6 +3179,7 @@ impl App {
             Some(mxc_uri) => Effect::OpenMedia {
                 mxc_uri,
                 file_name: message.file_name.clone(),
+                force: false,
             },
             None => {
                 self.complain("message has no attachment to open".to_string());
@@ -2209,6 +3187,23 @@ impl App {
                 Effect::None
             }
         }
+    }
+
+    /// The daemon held an attachment back because its type is risky to open
+    /// blind. Shows the question on the status line and remembers it for a
+    /// `:yes`.
+    pub(crate) fn media_needs_confirmation(
+        &mut self,
+        mxc_uri: String,
+        file_name: Option<String>,
+    ) {
+        let label = file_name
+            .as_deref()
+            .map_or_else(|| "this attachment".to_string(), |name| format!("\"{name}\""));
+        self.pending_media_open = Some((mxc_uri, file_name));
+        self.ask(format!(
+            "{label} can run or render as a document — type :yes to open it anyway"
+        ));
     }
 
     /// Label shown before the draft when the composer is rewriting or answering
@@ -2364,11 +3359,59 @@ impl App {
 /// Not split on whitespace: an argument can be a room alias, a `via` list or a
 /// body, and cutting it at the first space would make half of every one of them
 /// untypeable. Leading space is dropped so the first word is the command.
+/// Scores `needle` as a subsequence of `hay`, or `None` when it is not one.
+///
+/// A subsequence keeps `rk` matching "reply in thread" and "mark read", which a
+/// plain substring would miss; the bonuses steer the better match to the top:
+/// a run of adjacent characters beats the same characters scattered, and an
+/// early start beats a late one. Higher is better.
+fn fuzzy_score(hay: &str, needle: &str) -> Option<u32> {
+    let hay_chars: Vec<(usize, char)> = hay.char_indices().collect();
+    let mut score = 0u32;
+    let mut previous: Option<usize> = None;
+    let mut first_match: Option<usize> = None;
+    let mut search_from = 0usize;
+    for wanted in needle.chars() {
+        if wanted == ' ' {
+            continue;
+        }
+        let found = search_from
+            + hay_chars[search_from..]
+                .iter()
+                .position(|(_, character)| *character == wanted)?;
+        let (index, _) = hay_chars[found];
+        first_match.get_or_insert(index);
+        score += 1;
+        if let Some(prev) = previous {
+            let (prev_index, prev_char) = hay_chars[prev];
+            // Adjacent characters read as a real word rather than a coincidence.
+            if prev_index + prev_char.len_utf8() == index {
+                score += 6;
+            }
+        }
+        previous = Some(found);
+        search_from = found + 1;
+    }
+    // Reward a match that begins near the front of the haystack.
+    let start_penalty = first_match.unwrap_or(0).min(24) as u32;
+    Some(score.saturating_add(16).saturating_sub(start_penalty / 3))
+}
+
 pub(crate) fn command_args(line: &str) -> String {
     line.trim_start()
         .split_once(char::is_whitespace)
         .map(|(_, rest)| rest.trim().to_string())
         .unwrap_or_default()
+}
+
+/// Parses an on/off argument for the runtime toggles. Anything else is `None`,
+/// so a mistyped value is reported rather than silently treated as "on".
+fn parse_on_off(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Some(true),
+        "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 impl App {

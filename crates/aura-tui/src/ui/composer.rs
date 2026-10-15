@@ -456,14 +456,14 @@ mod tests {
         assert_eq!(super::composer_height(&app, width), 1, "a word is one row");
 
         // Twenty cells of text at a width of twenty is two rows.
-        app.composer = "a".repeat(40).into();
+        app.composer = "a".repeat(40);
         assert_eq!(
             super::composer_height(&app, width),
             2,
             "text that wraps is taller than one row"
         );
 
-        app.composer = "b".repeat(400).into();
+        app.composer = "b".repeat(400);
         assert_eq!(
             super::composer_height(&app, width),
             3,
@@ -505,7 +505,7 @@ mod tests {
                 row.ends_with(' ')
                     // The last row has nothing after it, so a word boundary is
                     // also "the end of the source".
-                    || source.ends_with(&format!("{}", row.trim_end()))
+                    || source.ends_with(row.trim_end())
                     || source.contains(&format!("{} ", row)),
                 "a row ended somewhere other than a word boundary: {row:?}"
             );

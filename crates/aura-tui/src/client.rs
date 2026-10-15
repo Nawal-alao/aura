@@ -67,7 +67,11 @@ pub enum Incoming {
     /// The socket just opened, so the UI can leave "connecting".
     Connected,
     /// A message, a status update or a snapshot.
-    Event(Event),
+    ///
+    /// Boxed because [`Event`] is by far the largest variant and the enum is
+    /// moved through a channel: without the indirection every wake-up, including
+    /// a bare reconnect, would pay for a snapshot-sized copy.
+    Event(Box<Event>),
     /// The connection is gone. This is a status line, not a dialog: the daemon
     /// restarting is routine, and a modal would only be in the way.
     Disconnected(String),
@@ -161,7 +165,7 @@ impl Client {
 
     /// Asks the daemon to join a room by alias or id.
     ///
-    /// The answer comes back as a broadcast `Event::OpenRoom` once the daemon
+    /// The answer comes back as a broadcast [`Event::Joined`] once the daemon
     /// has resolved the alias, so this deliberately does not open anything
     /// locally: a reader who asked for `#general:example.com` ends up in a room
     /// whose id they never typed.
@@ -169,6 +173,17 @@ impl Client {
         self.send(Command::Join {
             room_or_alias: room_or_alias.to_string(),
             via: Vec::new(),
+        })
+    }
+
+    /// Tells the daemon to stop acting on a join the reader called off.
+    ///
+    /// The homeserver call cannot be recalled once it is on the wire, so this is
+    /// not an abort: it is the promise not to drag the reader into the room when
+    /// the join lands.
+    pub fn cancel_join(&self, room_or_alias: &str) -> bool {
+        self.send(Command::CancelJoin {
+            room_or_alias: room_or_alias.to_string(),
         })
     }
 
@@ -226,11 +241,13 @@ impl Client {
     /// Asks the daemon to download and open an attachment.
     ///
     /// The TUI cannot fetch media itself: the daemon owns the access token, and
-    /// encrypted media can only be decrypted on that side.
-    pub fn open_media(&self, mxc_uri: &str, file_name: Option<&str>) -> bool {
+    /// encrypted media can only be decrypted on that side. `force` skips the
+    /// confirmation the daemon would otherwise ask for a risky file type.
+    pub fn open_media(&self, mxc_uri: &str, file_name: Option<&str>, force: bool) -> bool {
         self.send(Command::OpenMedia {
             mxc_uri: mxc_uri.to_string(),
             file_name: file_name.map(str::to_string),
+            force,
         })
     }
 
@@ -243,10 +260,36 @@ impl Client {
         })
     }
 
-    /// Asks for recent history of a room the user just opened.
-    pub fn load_history(&self, room_id: &str) -> bool {
+    /// Asks the daemon for the rooms of a space.
+    ///
+    /// The tree arrives as a broadcast [`Event::SpaceHierarchy`] or a
+    /// `SpaceHierarchyFailed`, both carrying the space id, so a reply to a
+    /// browser the reader has already closed can be ignored rather than drawn.
+    pub fn space_hierarchy(&self, room_id: &str) -> bool {
+        self.send(Command::SpaceHierarchy {
+            room_id: room_id.to_string(),
+        })
+    }
+
+    /// Asks the daemon to describe a room the reader has not joined.
+    ///
+    /// The answer is the broadcast [`Event::RoomPreview`], or a
+    /// [`Event::RoomPreviewFailed`] line, both naming the room so a panel that
+    /// was closed or superseded can ignore a preview it no longer wants.
+    pub fn room_preview(&self, room_id: &str) -> bool {
+        self.send(Command::RoomPreview {
+            room_id: room_id.to_string(),
+        })
+    }
+
+    /// Asks for a room's history: the newest page, or the one before it.
+    ///
+    /// `older` pages backwards from wherever the daemon's stored token points,
+    /// which is how the reader reaches a room's past from the top of the list.
+    pub fn load_history(&self, room_id: &str, older: bool) -> bool {
         self.send(Command::History {
             room_id: room_id.to_string(),
+            older,
         })
     }
 
@@ -330,6 +373,22 @@ impl Client {
     pub fn recovery_recover(&self, key: &str) -> bool {
         self.send(Command::RecoveryRecover {
             key: key.to_string(),
+        })
+    }
+
+    /// Asks the daemon to finish the cross-signing setup, optionally with the
+    /// password the homeserver demands as interactive auth.
+    pub fn bootstrap_cross_signing(&self, password: Option<&str>) -> bool {
+        self.send(Command::BootstrapCrossSigning {
+            password: password.map(str::to_string),
+        })
+    }
+
+    /// Asks the daemon to regenerate the cross-signing identity, proving it
+    /// with `password`. Other sessions of the account de-verify.
+    pub fn reset_identity(&self, password: &str) -> bool {
+        self.send(Command::ResetIdentity {
+            password: password.to_string(),
         })
     }
 }
@@ -468,7 +527,7 @@ fn deliver(line: &[u8], incoming: &mpsc::Sender<Incoming>) -> bool {
     }
 
     match serde_json::from_slice::<Event>(trimmed) {
-        Ok(event) => incoming.send(Incoming::Event(event)).is_ok(),
+        Ok(event) => incoming.send(Incoming::Event(Box::new(event))).is_ok(),
         // One malformed line does not justify dropping a working connection: in
         // practice both ends are the same build, so this only happens across a
         // version skew, and the next event is fine.
@@ -578,7 +637,7 @@ mod tests {
 
         assert!(deliver(line, &incoming_tx));
         match incoming_rx.try_recv() {
-            Ok(Incoming::Event(Event::Heartbeat)) => {}
+            Ok(Incoming::Event(event)) if matches!(*event, Event::Heartbeat) => {}
             other => panic!("expected a heartbeat, got {other:?}"),
         }
 

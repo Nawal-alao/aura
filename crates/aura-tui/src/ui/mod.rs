@@ -11,17 +11,22 @@ mod composer;
 mod help;
 mod login;
 mod model;
+mod panel;
 mod recovery;
 mod room_info;
+mod shimmer;
 mod sidebar;
+mod space;
 #[cfg(test)]
-mod test_util;
+pub(crate) mod test_util;
 mod theme;
 mod timeline;
+pub(crate) mod spinner;
 mod verification;
 
 pub use login::LoginFocus;
 pub use model::{App, Connection, Divider, Edit, Message, Reaction, Tone};
+pub(crate) use model::{HistoryLoad, HISTORY_GHOST_DELAY};
 pub use recovery::Recovery;
 pub use theme::ThemePicker;
 pub(crate) use theme::handle_key as theme_picker_key;
@@ -31,6 +36,7 @@ use std::collections::VecDeque;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
@@ -98,6 +104,22 @@ pub enum Effect {
     /// to a room id the reader never typed -- so the effect carries what was
     /// asked for rather than what was found.
     Join(String),
+    /// Call off a join still in flight, by the aliases it was asked for.
+    ///
+    /// A list because Esc cancels every join on screen at once; the daemon
+    /// cannot recall the homeserver call, so this only stops it acting on the
+    /// result.
+    CancelJoin(Vec<String>),
+    /// Ask the daemon for the rooms of a space, so the browser can list them.
+    ///
+    /// The tree comes back as an event rather than being fetched here: the token
+    /// lives in the daemon, and the walk of a space's pages is the daemon's work.
+    BrowseSpace(String),
+    /// Ask the daemon to describe a room the browser is previewing.
+    ///
+    /// Metadata only, and an event rather than a reply: the server is asked, not
+    /// the local store, and the answer belongs to whichever window is showing it.
+    RoomPreview(String),
     /// Leave the room the reader is reading.
     ///
     /// `name` rides along so the confirmation can name it; the daemon acts on
@@ -147,9 +169,11 @@ pub enum Effect {
     },
     /// Download an attachment and open it with the system viewer. The TUI
     /// only names the content; the daemon owns the token that can fetch it.
+    /// `force` opens a risky file type the daemon would otherwise confirm.
     OpenMedia {
         mxc_uri: String,
         file_name: Option<String>,
+        force: bool,
     },
     Resync,
     Relogin,
@@ -184,6 +208,19 @@ pub enum Effect {
     RecoveryEnable { passphrase: Option<String> },
     /// Unlock the account's secrets with a recovery key.
     RecoveryRecover { key: String },
+    /// Finish the cross-signing setup, asking the daemon for the one
+    /// password-assisted exchange when the homeserver demands interactive auth.
+    ///
+    /// The password crosses the socket once and is dropped; it is never stored
+    /// or logged, so entering it on the `:` line is as safe as the recovery key
+    /// already is.
+    BootstrapCrossSigning { password: Option<String> },
+    /// Regenerate the cross-signing identity, proving it with the password.
+    ///
+    /// Irreversible for other sessions (they fall back to unverified), which is
+    /// why the password is required here: the reader cannot reset identity by
+    /// accident. It crosses the socket once and is dropped.
+    ResetIdentity { password: String },
     /// Move the terminal cursor into the composer, so typing feels immediate
     /// instead of having to infer the insertion point from the highlight.
     FocusComposer,
@@ -214,7 +251,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .split(area);
 
     draw_header(frame, app, rows[0]);
-    draw_body(frame, app, rows[1]);
+
+    // Show first-sync welcome screen instead of body when appropriate.
+    if app.show_first_sync_banner {
+        draw_first_sync_screen(frame, app, rows[1]);
+    } else {
+        draw_body(frame, app, rows[1]);
+    }
 
     // The prompt row only exists when there is something to type into, and
     // the suggestion row only under an open `:` line with something to show.
@@ -251,6 +294,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.link_picker.is_some() {
         app.image_placements.clear();
         draw_link_picker(frame, app, rows[1]);
+    }
+
+    // The space browser sits over the timeline too: it is a detour to somewhere
+    // else, taken without losing the room behind it.
+    if app.space_browser.is_some() {
+        app.image_placements.clear();
+        space::draw_space_browser(frame, app, rows[1]);
     }
 
     // Drawn last: the theme picker is a choice about the whole window, so it
@@ -347,6 +397,138 @@ fn build_badges(app: &App) -> Vec<Span<'static>> {
     spans
 }
 
+/// Draws the first-sync welcome screen with banner, steps, room counter, and elapsed time.
+///
+/// Shown only on a fresh login (no cache) while the initial sync is in flight.
+/// Disappears as soon as the first rooms arrive.
+fn draw_first_sync_screen(frame: &mut Frame, app: &App, area: Rect) {
+    let styles = &app.styles;
+    let is_utf8 = app.spinner_unicode;
+
+    // Short ASCII banner.
+    let banner = if is_utf8 {
+        r#"   ▄████████ ███    █▄     ▄████████    ▄████████
+  ███    ███ ███    ███   ███    ███   ███    ███
+  ███    ███ ███    ███   ███    ███   ███    ███
+  ███    ███ ███    ███  ▄███▄▄▄▄██▀   ███    ███
+▀███████████ ███    ███ ▀▀███▀▀▀▀▀   ▀███████████
+  ███    ███ ███    ███ ▀███████████   ███    ███
+  ███    ███ ███    ███   ███    ███   ███    ███
+  ███    █▀  ████████▀    ███    ███   ███    █▀
+                          ███    ███"#
+    } else {
+        "  +------------------------------+\n  |  Aura — first sync             |\n  +------------------------------+"
+    };
+
+    // Current step with spinner.
+    let step_label = app.first_sync_step.label();
+    let spinner = if app.animations {
+        crate::ui::spinner::frame(app.first_sync_started.map_or(std::time::Duration::ZERO, |s| s.elapsed()), is_utf8)
+    } else {
+        crate::ui::spinner::still(is_utf8)
+    };
+    let step_line = format!("  {} {}", spinner, step_label);
+
+    // Room counter. The initial sync is a single response, so the daemon can
+    // only report the whole list at once: a count of 0 would read as "this
+    // account has no rooms" while the fetch is still in flight, which is the
+    // one thing it does not mean. Shown only once there really are rooms, and
+    // even then only for the frame before the rooms view takes over.
+    let rooms_line = (app.first_sync_rooms_count > 0)
+        .then(|| format!("  rooms received: {}", app.first_sync_rooms_count));
+
+    // Elapsed time (only after 3 seconds).
+    let elapsed_line = if let Some(started) = app.first_sync_started {
+        let elapsed = started.elapsed();
+        if elapsed >= std::time::Duration::from_secs(3) {
+            let secs = elapsed.as_secs();
+            let mins = secs / 60;
+            let secs = secs % 60;
+            Some(format!("  elapsed: {:02}:{:02}", mins, secs))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Error message if sync failed.
+    let error_lines: Vec<String> = if let Some(ref err) = app.first_sync_error {
+        vec![
+            "".to_string(),
+            format!("  error: {}", err),
+            "  press r to retry, q to quit".to_string(),
+        ]
+    } else {
+        vec!["".to_string(), "  press q to quit".to_string()]
+    };
+
+    // Build all lines.
+    //
+    // The banner's letters carry the same light band as the loading skeleton
+    // (and the same off switch): a sweep that crosses them left to right, each
+    // line a beat after the one above, so the welcome screen is not the only
+    // thing on it that never moves. With animations off, or on a terminal
+    // without truecolor, the banner stays the flat accent it always was.
+    let moving = app.animations && app.truecolor;
+    let (banner_base, banner_peak) = styles.banner_bounds();
+    let banner_ramp = shimmer::Ramp::new(banner_base, banner_peak);
+    let banner_elapsed = app
+        .first_sync_started
+        .map_or(std::time::Duration::ZERO, |started| started.elapsed());
+
+    let mut lines = Vec::new();
+    for (row, line) in banner.lines().enumerate() {
+        if moving {
+            let glyphs: Vec<char> = line.chars().collect();
+            let levels = shimmer::row_levels(banner_elapsed, row, glyphs.len());
+            let spans = glyphs
+                .into_iter()
+                .zip(levels)
+                .map(|(glyph, level)| {
+                    Span::styled(glyph.to_string(), Style::default().fg(banner_ramp.color(level)))
+                })
+                .collect::<Vec<_>>();
+            lines.push(Line::from(spans));
+        } else {
+            lines.push(Line::from(Span::styled(line, styles.accent)));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(step_line, styles.foreground)));
+    if let Some(rooms_line) = rooms_line {
+        lines.push(Line::from(Span::styled(rooms_line, styles.foreground)));
+    }
+    if let Some(elapsed) = elapsed_line {
+        lines.push(Line::from(Span::styled(elapsed, styles.muted)));
+    }
+    for err_line in error_lines {
+        let style = if err_line.starts_with("  error:") { styles.danger } else { styles.muted };
+        lines.push(Line::from(Span::styled(err_line, style)));
+    }
+
+    // Center the content vertically and horizontally.
+    // Compute the actual content width (max line width).
+    let content_width = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
+    let content_height = lines.len() as u16;
+
+    let vertical_padding = area.height.saturating_sub(content_height) / 2;
+    let horizontal_padding = area.width.saturating_sub(content_width).saturating_sub(2) / 2;
+
+    let mut final_lines = Vec::new();
+    for _ in 0..vertical_padding {
+        final_lines.push(Line::from(""));
+    }
+    for line in lines {
+        let mut spans = vec![Span::raw(" ".repeat(horizontal_padding as usize))];
+        spans.extend(line.spans);
+        final_lines.push(Line::from(spans));
+    }
+
+    let paragraph = Paragraph::new(final_lines).style(styles.background);
+    frame.render_widget(paragraph, area);
+}
+
 /// The floor the timeline keeps before the info pane is allowed to dock. Below
 /// it the conversation would wrap to a few words a line, which reads worse than
 /// a momentarily hidden pane.
@@ -387,9 +569,9 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect) {
         app.info_divider = None;
     }
 
-    // The panes announce focus with their own border colour, so no column is
-    // spent on a bar between them: it read as a scrollbar sitting in the gutter
-    // and never said anything the border did not.
+    // Framed panes announce focus with their own border colour. Frameless panes
+    // carry it on an accent bar and title instead; either way no column is spent
+    // on a bar that says nothing the chrome does not.
 }
 
 /// The messages for the selected room, if the daemon has sent any.
@@ -410,7 +592,7 @@ pub(crate) fn compact(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, ComposerNote, Connection, Effect, Message, Pane, compact};
+    use super::{App, ComposerNote, Connection, Effect, Message, Pane, Tone, compact};
     use crate::keymap::{Action, Key, Mode};
     use crate::markdown::LinkDisplay;
     use crate::style::Styles;
@@ -421,6 +603,7 @@ mod tests {
         render_messages, render_timeline,
     };
     use aura_core::config::{ReplyGlyph, ReplyGlyphColour};
+    use aura_core::state::{RoomPreview, SpaceRoom};
     use aura_core::{Phase, Status};
     use aura_theme::{Rgb, Theme};
     use ratatui::Terminal;
@@ -428,7 +611,102 @@ mod tests {
     use ratatui::style::{Color, Style};
     use ratatui::text::Line;
     use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
     use unicode_width::UnicodeWidthStr;
+
+    /// A join in flight is its own row above the list, dimmed, until it lands --
+    /// and then it is gone. This is the visible half of "the reader sees the
+    /// command was heard before the homeserver answers".
+    #[test]
+    fn a_join_shows_its_own_row_until_it_lands() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.begin_join("#general:example.com");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("joining #general:example.com"),
+            "the join gets a row of its own:\n{rendered}"
+        );
+
+        // Landing drops it: the row is for the wait, not for the room.
+        app.finish_join("#general:example.com");
+        assert!(app.pending_joins.is_empty());
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(!buffer_text(&terminal).contains("joining #general:example.com"));
+    }
+
+    /// The status bar carries the stage, and switches to a question offering Esc
+    /// once the wait has gone on long enough to be worth calling off.
+    #[test]
+    fn the_join_notice_escalates_to_a_question() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        assert_eq!(app.join_notice(), None, "nothing in flight, no notice");
+
+        app.begin_join("#general:example.com");
+        let (text, tone) = app.join_notice().expect("a notice while joining");
+        assert!(text.contains("joining #general:example.com"));
+        assert_eq!(tone, Tone::Info, "a fresh join is a confirmation");
+
+        // Rewind the clock rather than sleep: the escalation is a function of
+        // elapsed time, and the test should not wait for it.
+        app.pending_joins[0].started = Instant::now() - Duration::from_secs(9);
+        let (text, tone) = app.join_notice().expect("still in flight");
+        assert!(text.contains("Esc to cancel"), "offers the way out: {text}");
+        assert_eq!(tone, Tone::Ask, "a long wait is a question");
+    }
+
+    /// A repeat join of the same alias is one row, not two: the second command
+    /// is the same wait, and two rows would leave one of them stranded when the
+    /// single answer arrived.
+    #[test]
+    fn joining_the_same_alias_twice_keeps_one_row() {
+        let mut app = app_with(vec![]);
+        app.begin_join("#general:example.com");
+        app.begin_join("#general:example.com");
+        assert_eq!(app.pending_joins.len(), 1);
+
+        app.begin_join("#autre:example.com");
+        assert_eq!(app.pending_joins.len(), 2, "a different alias is its own row");
+    }
+
+    /// Esc calls the wait off: the rows go, and the effect carries every alias
+    /// so the daemon drops each join's result instead of opening the room.
+    #[test]
+    fn esc_cancels_a_pending_join() {
+        let mut app = app_with(vec![]);
+        let mut app = {
+            app.begin_join("#general:example.com");
+            app.begin_join("#autre:example.com");
+            app
+        };
+
+        assert_eq!(
+            app.act(Action::Esc),
+            Effect::CancelJoin(vec![
+                "#general:example.com".to_string(),
+                "#autre:example.com".to_string(),
+            ])
+        );
+        assert!(app.pending_joins.is_empty());
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("cancelled joining #general:example.com, #autre:example.com")
+        );
+    }
+
+    /// With nothing in flight, Esc is still just Esc: it does not invent a
+    /// cancel for the daemon to ignore.
+    #[test]
+    fn esc_without_a_join_is_still_a_plain_escape() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        assert_eq!(app.act(Action::Esc), Effect::None);
+    }
 
     #[test]
     fn a_reaction_lands_on_the_message_it_annotates() {
@@ -1053,6 +1331,7 @@ mod tests {
             Effect::OpenMedia {
                 mxc_uri: "mxc://matrix.org/abc".into(),
                 file_name: Some("cat.png".into()),
+                force: false,
             }
         );
 
@@ -1522,7 +1801,7 @@ mod tests {
     fn a_wide_glyph_is_never_cut_in_half() {
         let quote = ReplyQuote {
             author: "@ana:matrix.org".into(),
-            body: "🎉".repeat(40).into(),
+            body: "🎉".repeat(40),
         };
         let styles = Styles::new(&Theme::default());
         let rows = quote_rows(
@@ -1606,7 +1885,7 @@ mod tests {
             foreground: Rgb::new(0x1c, 0x1c, 0x1c),
             faint: Rgb::new(0x8a, 0x8a, 0x8a),
             muted: Rgb::new(0x70, 0x70, 0x70),
-            ..dark.clone()
+            ..dark
         };
         // A low-contrast theme: the mix of dim and bright lands under the
         // floor, so the quote has to be lifted rather than left where the
@@ -1615,7 +1894,7 @@ mod tests {
             background: Rgb::new(0x3a, 0x3a, 0x3a),
             foreground: Rgb::new(0xb0, 0xb0, 0xb0),
             faint: Rgb::new(0x76, 0x76, 0x76),
-            ..dark.clone()
+            ..dark
         };
 
         for (theme, label) in [
@@ -1894,6 +2173,189 @@ mod tests {
     }
 
     #[test]
+    fn reaching_the_oldest_row_asks_for_the_page_before_it() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "first"), "!a");
+        app.push_message(row("$m2", 2, "second"), "!a");
+        app.select_room("!a");
+        app.move_cursor_to_first();
+
+        // One press older than the oldest row is the request, and it goes out
+        // only once: a held key must not fire a page per repeat.
+        app.act(crate::keymap::Action::Up);
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+        app.act(crate::keymap::Action::Up);
+        assert_eq!(app.take_older_request(), None, "the page is already coming");
+
+        // A request that never reached the daemon can be tried again.
+        app.older_failed("!a");
+        app.act(crate::keymap::Action::Up);
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+    }
+
+    #[test]
+    fn a_room_paged_to_its_start_is_not_asked_again() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "first"), "!a");
+        app.select_room("!a");
+        app.move_cursor_to_first();
+
+        // The daemon's `more: false` is the end of the road.
+        app.merge_history_page("!a", vec![], false);
+        app.act(crate::keymap::Action::Up);
+        assert_eq!(
+            app.take_older_request(),
+            None,
+            "an exhausted room must not be re-asked"
+        );
+    }
+
+    #[test]
+    fn a_page_of_older_messages_lands_in_front_without_moving_the_reader() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$new", 20, "newest"), "!a");
+        app.select_room("!a");
+        app.move_cursor_to_first();
+        let anchored = app.cursor.clone();
+
+        app.merge_history_page(
+            "!a",
+            vec![row("$older", 10, "older"), row("$oldest", 5, "oldest")],
+            true,
+        );
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(
+            timeline.front().unwrap().event_id,
+            "$oldest",
+            "the page sits in front"
+        );
+        assert_eq!(
+            app.cursor, anchored,
+            "the reader keeps their place, rather than being pulled to the newest"
+        );
+    }
+
+    #[test]
+    fn a_room_still_loading_shows_a_skeleton_only_after_the_delay() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.spinner_unicode = true;
+        app.begin_history_load("!a");
+
+        // Inside the delay nothing is drawn: a skeleton that lasts one frame
+        // reads as a flicker, not as progress.
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let quick = buffer_text(&terminal);
+        assert!(
+            !quick.contains('█'),
+            "no skeleton within the delay:\n{quick}"
+        );
+
+        // Past it the placeholder rows are up.
+        app.history_loads.insert(
+            "!a".into(),
+            crate::ui::HistoryLoad::Loading {
+                started: Instant::now() - Duration::from_millis(500),
+            },
+        );
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let slow = buffer_text(&terminal);
+        assert!(
+            slow.contains('█'),
+            "a skeleton past the delay:\n{slow}"
+        );
+
+        // The answer clears it: the row is up and nothing is animating.
+        app.merge_history("!a", vec![row("$m", 1, "voilà")]);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let landed = buffer_text(&terminal);
+        assert!(landed.contains("voilà"), "the message is up:\n{landed}");
+        assert!(
+            !landed.contains('█'),
+            "and the skeleton is gone:\n{landed}"
+        );
+        assert!(!app.is_animating(), "a settled room does not animate");
+    }
+
+    #[test]
+    fn a_failed_history_load_shows_the_reason_and_the_retry_key() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.begin_history_load("!a");
+        app.history_failed("!a", "network down".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("could not load messages: network down"),
+            "the reason is shown:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Enter retries"),
+            "and the retry key:\n{rendered}"
+        );
+        assert!(
+            !app.is_animating(),
+            "a failure is settled, waiting on the reader rather than a spinner"
+        );
+    }
+
+    #[test]
+    fn a_loaded_but_empty_room_says_so() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.begin_history_load("!a");
+        app.merge_history("!a", vec![]);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("no messages in this room yet"),
+            "an empty room is not a loading one:\n{rendered}"
+        );
+        assert!(!app.is_animating());
+    }
+
+    #[test]
+    fn a_failure_for_a_finished_load_is_dropped() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.begin_history_load("!a");
+        app.merge_history("!a", vec![row("$m", 1, "salut")]);
+
+        // A failure that lost the race must not overwrite a room whose rows are
+        // already up with a stale error the reader cannot act on.
+        app.history_failed("!a", "too late".into());
+        assert!(app.history_load("!a").is_none());
+    }
+
+    #[test]
+    fn only_the_open_rooms_load_animates() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0), room("!b", "b", 0, 0)]);
+        app.begin_history_load("!b");
+        assert!(
+            !app.is_animating(),
+            "a background backfill must not redraw the screen"
+        );
+
+        app.select_room("!b");
+        assert!(app.is_animating(), "but the open room's load does");
+
+        app.animations = false;
+        assert!(!app.is_animating(), "with animations off, nothing moves");
+    }
+
+    #[test]
     fn an_empty_backfill_batch_changes_nothing() {
         // A room whose history the server has forgotten, or a room with only
         // state events. Must not create an empty timeline or clear what is there.
@@ -1998,6 +2460,10 @@ mod tests {
 
         let rendered = buffer_text(&terminal);
         assert!(rendered.contains("could not be decrypted"), "{rendered}");
+        assert!(
+            rendered.contains("(missing key)"),
+            "the reason is named, not just the failure:\n{rendered}"
+        );
     }
 
     #[test]
@@ -2741,6 +3207,33 @@ mod tests {
             assert_eq!(app.mode, Mode::Normal, "`{command}` closed the prompt");
             assert!(app.command_line.is_none(), "`{command}` consumed the line");
         }
+    }
+
+    /// `:set frameless` toggles the body chrome without a restart, and latches a
+    /// full redraw so the old borders are not left behind.
+    #[test]
+    fn set_frameless_toggles_and_latches_a_full_redraw() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        assert!(!app.frameless, "frameless is off by default");
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "set frameless");
+        app.act(Action::Accept);
+        assert!(app.frameless, "a bare word toggles it on");
+        assert!(
+            app.force_timeline_redraw,
+            "the mode change must repaint the body from scratch"
+        );
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "set frameless off");
+        app.act(Action::Accept);
+        assert!(!app.frameless, "an explicit off pins it");
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "set frameless bananas");
+        app.act(Action::Accept);
+        assert!(!app.frameless, "a mistyped value changes nothing");
     }
 
     /// `:join` hands the alias to the daemon, which resolves it and broadcasts
@@ -3543,7 +4036,7 @@ mod tests {
         let theme = Theme::default();
         let mut collected = LinkCollection::new(LinkDisplay { domain_hint: true });
         let (lines, _, _) = render_timeline(
-            &body_of(&github),
+            &body_of(github),
             &styles,
             &theme,
             0,
@@ -3727,6 +4220,7 @@ mod tests {
             reserve_images: false,
             reply_glyph: ReplyGlyph::Box,
             reply_glyph_colour: ReplyGlyphColour::Sender,
+            ascii_icons: false,
         }
     }
 
@@ -3989,6 +4483,54 @@ mod tests {
         assert!(!placement.data.is_empty(), "the PNG travels with it");
     }
 
+    /// An attachment in a format the build does not decode (AVIF) still shows
+    /// its "[image]" caption, reserves no rows -- so there is no half-painted
+    /// block and no spinner left waiting on a picture that will never come --
+    /// and stays openable with `O`, because the daemon, not the TUI, is what
+    /// actually opens the file.
+    #[test]
+    fn an_unsupported_image_keeps_its_caption_and_opens_with_big_o() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.images_enabled = true;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attachment-0123456789abcdef");
+        std::fs::write(&path, b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00").unwrap();
+        assert!(
+            !app.images.load("mxc://a/avif", &path),
+            "no AVIF decoder is compiled in"
+        );
+
+        let mut attachment = row("$img", 1, "[image]");
+        attachment.mxc_uri = Some("mxc://a/avif".into());
+        attachment.file_name = Some("photo.avif".into());
+        app.push_message(attachment, "!a");
+        app.select_room("!a");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 26)).expect("terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .expect("draw");
+
+        assert!(
+            app.image_placements.is_empty(),
+            "nothing is placed for a picture that will never decode"
+        );
+        assert!(
+            buffer_text(&terminal).contains("[image]"),
+            "the caption stands in for the picture"
+        );
+        assert_eq!(
+            app.act(Action::OpenAttachment),
+            Effect::OpenMedia {
+                mxc_uri: "mxc://a/avif".into(),
+                file_name: Some("photo.avif".into()),
+                force: false,
+            },
+            "O still hands the file to the daemon"
+        );
+    }
+
     /// Two close images must not fight: each one keeps its own reserved block of
     /// rows, so a tall picture shifts what follows it instead of being drawn on
     /// top of it, and the second is placed below the first rather than at the
@@ -4125,27 +4667,29 @@ mod tests {
     }
 
     #[test]
-    fn the_help_popup_is_modal_and_scrolls_itself() {
+    fn the_help_palette_is_modal_and_walks_its_own_selection() {
         let mut app = app_with(vec![room("!a", "a", 0, 0)]);
-        app.show_help = true;
-        // Stand in for a draw that found the list taller than the popup.
-        app.help_max_scroll = 40;
+        app.open_help();
+        let last = app.help_matches().len().saturating_sub(1);
+        assert!(last > 2, "the normal-mode list has several rows");
 
         app.act(Action::Down);
         app.act(Action::Down);
-        assert_eq!(app.help_scroll, 2, "j walks the help list");
+        assert_eq!(app.help_selected, 2, "j walks the palette");
         app.act(Action::Up);
-        assert_eq!(app.help_scroll, 1);
+        assert_eq!(app.help_selected, 1);
 
-        // Clamped to the range the draw reported, both ways.
-        app.act(Action::Bottom);
-        assert_eq!(app.help_scroll, 40);
-        app.act(Action::Down);
-        assert_eq!(app.help_scroll, 40, "does not drift past the end");
+        // Clamped to the list, both ways.
         app.act(Action::Top);
-        assert_eq!(app.help_scroll, 0);
+        assert_eq!(app.help_selected, 0);
+        app.act(Action::Up);
+        assert_eq!(app.help_selected, 0, "does not drift past the start");
+        app.act(Action::Bottom);
+        assert_eq!(app.help_selected, last);
+        app.act(Action::Down);
+        assert_eq!(app.help_selected, last, "does not drift past the end");
 
-        // A key the popup does not use is swallowed, so it cannot move the
+        // A key the palette does not use is swallowed, so it cannot move the
         // room selection or open a pane behind the popup.
         app.act(Action::ToggleRoomInfo);
         assert!(app.show_help && !app.show_room_info, "swallowed while help is up");
@@ -4154,6 +4698,39 @@ mod tests {
         app.act(Action::Quit);
         assert!(!app.show_help);
         assert!(!app.should_quit, "q closes help, it does not quit");
+    }
+
+    #[test]
+    fn the_help_filter_narrows_the_list_and_runs_the_selection() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.open_help();
+        app.act(Action::Search);
+        assert!(app.help_filter_mode, "/ opens the filter");
+
+        // Typing goes to the filter and re-ranks the list: `mark read` is the
+        // only action matching `m r` as a subsequence with `m` first.
+        app.help_filter = "mark".to_string();
+        app.help_selected = 0;
+        assert_eq!(
+            app.help_selected_action(),
+            Some(Action::MarkRead),
+            "the filter leaves the matching action first"
+        );
+
+        // Confirming closes the palette and runs the highlighted action.
+        app.act(Action::Accept);
+        assert!(!app.show_help, "the palette closes on the action");
+        assert!(!app.help_filter_mode, "and forgets the filter");
+    }
+
+    #[test]
+    fn the_help_palette_hides_join_without_a_preview() {
+        let app = app_with(vec![room("!a", "a", 0, 0)]);
+        let actions: Vec<Action> = app.help_entries().into_iter().map(|(_, a)| a).collect();
+        assert!(
+            !actions.contains(&Action::JoinFromPreview),
+            "J is offered only while a room is being previewed"
+        );
     }
 
     #[test]
@@ -4182,5 +4759,335 @@ mod tests {
         let rendered = buffer_text(&terminal);
         assert!(rendered.contains("room info"), "titled: {rendered}");
         assert!(rendered.contains("Ana"), "and names the room: {rendered}");
+    }
+
+    // -- the space browser ------------------------------------------------
+
+    fn space_room(id: &str, name: &str, depth: u8, joined: bool) -> SpaceRoom {
+        SpaceRoom {
+            room_id: id.to_string(),
+            name: name.to_string(),
+            num_joined_members: 3,
+            depth,
+            joined,
+            ..SpaceRoom::default()
+        }
+    }
+
+    /// A space carries a tree; a plain room has none to show. `S` on the space
+    /// opens the browser and asks the daemon, and on a plain room says so rather
+    /// than opening an empty box.
+    #[test]
+    fn browsing_a_space_asks_the_daemon_and_a_plain_room_is_refused() {
+        let mut space = room("!space:matrix.org", "Café", 0, 0);
+        space.is_space = true;
+        let mut app = app_with(vec![space]);
+        app.selected_room = 0;
+
+        let effect = app.act(Action::BrowseSpace);
+        assert_eq!(effect, Effect::BrowseSpace("!space:matrix.org".to_string()));
+        assert!(app.space_browser.is_some(), "the browser is up at once");
+        assert!(
+            app.space_browser.as_ref().is_some_and(|b| b.loading),
+            "waiting on the daemon"
+        );
+
+        let mut plain = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        plain.selected_room = 0;
+        let effect = plain.act(Action::BrowseSpace);
+        assert_eq!(effect, Effect::None);
+        assert!(plain.space_browser.is_none());
+        assert!(
+            plain.status_line.as_deref().is_some_and(|line| line.contains("not a space")),
+            "and it says why: {:?}",
+            plain.status_line
+        );
+    }
+
+    /// The reply only lands in the browser that asked for that space: a reader
+    /// who closed it, or opened another, is not shown a tree they did not ask
+    /// for.
+    #[test]
+    fn a_hierarchy_fills_only_the_browser_that_asked() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        assert!(!app.space_hierarchy("!other:matrix.org", vec![]), "wrong space");
+        assert!(app.space_hierarchy("!s:matrix.org", vec![space_room("!r:matrix.org", "Salon", 1, true)]));
+        let browser = app.space_browser.as_ref().unwrap();
+        assert!(!browser.loading);
+        assert_eq!(browser.rooms.len(), 1);
+        assert_eq!(browser.selected(), Some(&space_room("!r:matrix.org", "Salon", 1, true)));
+    }
+
+    /// j/k and the page keys walk the list and clamp at both ends, and Enter on
+    /// a joined room opens it and closes the popup.
+    #[test]
+    fn the_browser_cursor_clamps_and_opens_a_joined_room() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![
+                space_room("!a:matrix.org", "A", 0, true),
+                space_room("!b:matrix.org", "B", 0, false),
+            ],
+        );
+
+        app.act(Action::Down);
+        app.act(Action::Down);
+        assert_eq!(app.space_browser.as_ref().unwrap().selected, 1, "clamped at the last");
+        app.act(Action::Up);
+        app.act(Action::Up);
+        assert_eq!(app.space_browser.as_ref().unwrap().selected, 0, "clamped at the first");
+        app.act(Action::Bottom);
+        assert_eq!(app.space_browser.as_ref().unwrap().selected, 1);
+
+        // The second row is not joined: Enter asks the daemon about it and keeps
+        // the browser up, showing a preview panel.
+        let effect = app.act(Action::OpenRoom);
+        assert_eq!(effect, Effect::RoomPreview("!b:matrix.org".to_string()));
+        assert!(
+            app.space_browser.as_ref().is_some_and(|b| b.preview.is_some()),
+            "the preview panel is up"
+        );
+
+        // Esc backs out of the preview to the tree, not out of the browser.
+        app.act(Action::Esc);
+        assert!(app.space_browser.as_ref().is_some_and(|b| b.preview.is_none()));
+        assert!(app.space_browser.is_some(), "still browsing");
+
+        // The first row is joined: Enter opens it and takes the popup down.
+        app.act(Action::Top);
+        let effect = app.act(Action::OpenRoom);
+        assert_eq!(effect, Effect::OpenRoom("!a:matrix.org".to_string()));
+        assert!(app.space_browser.is_none());
+    }
+
+    /// While the browser is up it is modal: a stray verb does nothing to the
+    /// panes behind it, and Esc closes it without quitting.
+    #[test]
+    fn the_browser_is_modal_and_esc_closes_it() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        app.space_hierarchy("!s:matrix.org", vec![space_room("!a:matrix.org", "A", 0, true)]);
+
+        app.act(Action::ToggleRoomInfo);
+        assert!(app.space_browser.is_some(), "a stray key is swallowed");
+        assert!(!app.show_room_info);
+
+        app.act(Action::Esc);
+        assert!(app.space_browser.is_none());
+        assert!(!app.should_quit, "Esc closes the popup, it does not quit");
+    }
+
+    /// The popup draws the space's name, an indented tree, and the joined /
+    /// joinable distinction, and it erases what is under it.
+    #[test]
+    fn the_browser_draws_the_tree_over_the_timeline() {
+        let mut space = room("!s:matrix.org", "Café", 0, 0);
+        space.is_space = true;
+        let mut app = app_with(vec![space]);
+        app.selected_room = 0;
+        app.act(Action::BrowseSpace);
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![
+                SpaceRoom {
+                    room_id: "!a:matrix.org".to_string(),
+                    name: "Salon".to_string(),
+                    topic: Some("On cause".to_string()),
+                    num_joined_members: 42,
+                    depth: 0,
+                    joined: true,
+                    ..SpaceRoom::default()
+                },
+                space_room("!b:matrix.org", "Annexe", 1, false),
+            ],
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = buffer_text(&terminal);
+
+        assert!(rendered.contains("Café"), "titled with the space:\n{rendered}");
+        assert!(rendered.contains("Salon"), "lists a room:\n{rendered}");
+        assert!(rendered.contains("42 members"), "and its size:\n{rendered}");
+        assert!(rendered.contains("+ Annexe"), "a joinable child is marked:\n{rendered}");
+        assert!(rendered.contains("Enter: open"), "with a key legend:\n{rendered}");
+    }
+
+    /// A fetch with nothing to show yet says so rather than drawing an empty
+    /// box; a failed one shows the reason instead of a spinner that never stops.
+    #[test]
+    fn the_browser_shows_loading_and_failure_lines() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("loading rooms"), "waiting:\n{rendered}");
+
+        app.space_hierarchy_failed("!s:matrix.org", "M_FORBIDDEN".to_string());
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("M_FORBIDDEN"), "the reason, not a stuck spinner:\n{rendered}");
+    }
+
+    // -- the room preview ------------------------------------------------
+
+    fn room_preview(id: &str, name: &str) -> RoomPreview {
+        RoomPreview {
+            room_id: id.to_string(),
+            name: name.to_string(),
+            num_joined_members: 7,
+            join_rule: "public".to_string(),
+            ..RoomPreview::default()
+        }
+    }
+
+    /// A preview fills only the panel that asked for it: a reader who moved
+    /// back to the tree, or on to another room, is not shown metadata they did
+    /// not request.
+    #[test]
+    fn a_preview_fills_only_the_panel_that_asked() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![space_room("!b:matrix.org", "B", 0, false)],
+        );
+        app.act(Action::OpenRoom);
+
+        assert!(!app.room_preview("!other:matrix.org", room_preview("!other:matrix.org", "X")));
+        assert!(app.room_preview("!b:matrix.org", room_preview("!b:matrix.org", "B")));
+        let pane = app.space_browser.as_ref().unwrap().preview.as_ref().unwrap();
+        assert!(!pane.is_loading());
+        assert_eq!(pane.preview.as_ref().unwrap().num_joined_members, 7);
+    }
+
+    /// `J` on a preview joins the room: it closes the browser and hands the room
+    /// id to the join the Part 1 spinner already watches.
+    #[test]
+    fn j_joins_the_previewed_room() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![space_room("!b:matrix.org", "B", 0, false)],
+        );
+        app.act(Action::OpenRoom);
+        assert!(app.space_browser.as_ref().is_some_and(|b| b.preview.is_some()));
+
+        let effect = app.act(Action::JoinFromPreview);
+        assert_eq!(effect, Effect::Join("!b:matrix.org".to_string()));
+        assert!(app.space_browser.is_none(), "the browser steps aside for the join");
+    }
+
+    /// A stray list key while the preview is up is swallowed: `j` must not walk
+    /// the tree hidden behind the panel.
+    #[test]
+    fn the_preview_is_modal_over_the_list() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![
+                space_room("!a:matrix.org", "A", 0, false),
+                space_room("!b:matrix.org", "B", 0, false),
+            ],
+        );
+        app.act(Action::Down); // select B
+        let before = app.space_browser.as_ref().unwrap().selected;
+        app.act(Action::OpenRoom); // preview B
+        app.act(Action::Down); // swallowed
+        app.act(Action::Up); // swallowed
+        assert_eq!(app.space_browser.as_ref().unwrap().selected, before);
+        assert!(app.space_browser.as_ref().unwrap().preview.is_some());
+    }
+
+    /// The panel names the room, its size and join rule, and is honest about
+    /// history: a members-only room says so, and a public one still needs a join.
+    #[test]
+    fn the_preview_draws_metadata_and_a_history_note() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![space_room("!b:matrix.org", "Annexe", 0, false)],
+        );
+        app.act(Action::OpenRoom);
+        app.room_preview("!b:matrix.org", {
+            let mut preview = room_preview("!b:matrix.org", "Annexe");
+            preview.topic = Some("Le débarras".to_string());
+            preview
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = buffer_text(&terminal);
+
+        assert!(rendered.contains("Annexe"), "titled with the room:\n{rendered}");
+        assert!(rendered.contains("7 members"), "and its size:\n{rendered}");
+        assert!(rendered.contains("public"), "and its join rule:\n{rendered}");
+        assert!(rendered.contains("Le débarras"), "and its topic:\n{rendered}");
+        assert!(rendered.contains("history is members-only"), "and its history:\n{rendered}");
+        assert!(rendered.contains("J: join"), "with a join legend:\n{rendered}");
+    }
+
+    /// A failed preview shows the reason in the panel rather than spinning.
+    #[test]
+    fn a_failed_preview_shows_the_reason() {
+        let mut app = App::new(Theme::default(), Status::default());
+        app.open_space_browser("!s:matrix.org", "Café");
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![space_room("!b:matrix.org", "B", 0, false)],
+        );
+        app.act(Action::OpenRoom);
+        app.room_preview_failed("!b:matrix.org", "M_FORBIDDEN".to_string());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("M_FORBIDDEN"), "the reason:\n{rendered}");
+    }
+
+    /// A cold first sync owns the screen while rooms are still coming, and
+    /// hands over to the rooms view the moment the daemon publishes them --
+    /// without a restart. The daemon rebuilds its status from room facts, so
+    /// before this the step never advanced past "connecting" and the welcome
+    /// screen looked frozen at zero rooms even though the sync was moving.
+    #[test]
+    fn the_first_sync_screen_hands_over_when_the_rooms_arrive() {
+        let mut app = app_with(vec![]);
+        app.sync_banner = true;
+
+        app.set_status(Status {
+            phase: Phase::Syncing,
+            step: aura_core::SyncStep::FetchingRooms,
+            cached: false,
+            ..Status::default()
+        });
+        assert!(
+            app.first_sync_started.is_some(),
+            "a cold first sync takes over the screen"
+        );
+        assert_eq!(app.first_sync_step, aura_core::SyncStep::FetchingRooms);
+        assert_eq!(app.first_sync_rooms_count, 0);
+
+        app.set_status(Status {
+            phase: Phase::Live,
+            step: aura_core::SyncStep::Done,
+            cached: false,
+            rooms: vec![room("!a", "Ana", 0, 0)],
+            ..Status::default()
+        });
+        assert!(
+            app.first_sync_started.is_none(),
+            "the rooms view takes over with no restart"
+        );
+        assert_eq!(app.first_sync_rooms_count, 1);
+        assert!(!app.show_first_sync_banner);
     }
 }

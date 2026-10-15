@@ -44,6 +44,17 @@ use crate::ui::{App, Connection, Divider, Effect, Message, Pane};
 /// theme switch is picked up even if no other event ever arrives.
 const POLL: Duration = Duration::from_millis(250);
 
+/// The wait while something is animating.
+///
+/// A spinner and the skeleton's shimmer are the things whose frames change
+/// without new data, so the idle tick has to be fast enough to carry them:
+/// fifteen frames a second, which is where the shimmer crosses a row in about
+/// ninety even steps rather than lurching. Everything else -- status timeouts,
+/// the theme watch -- is answered on this tick too, just more often than it
+/// needs to be, and the coarser [`POLL`] takes over the moment the last moving
+/// thing stops.
+const ANIMATION_POLL: Duration = Duration::from_millis(66);
+
 const USAGE: &str = "\
 usage: aura-tui [--preview] [--no-follow]
 
@@ -126,14 +137,39 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> anyhow::Result<Options>
     Ok(options)
 }
 
-fn main() -> anyhow::Result<()> {
-    let options = parse_args()?;
+/// Sends the TUI's own logs to a file rather than the terminal it draws on.
+///
+/// The TUI owns the whole screen, so a log line written to stderr lands wherever
+/// the cursor happens to be and smears across the interface -- which is exactly
+/// what a `tracing::info!` in the event loop did. Logs go to `tui.log` beside the
+/// rest of the daemon's state, and a file that cannot be opened degrades to
+/// discarding them rather than corrupting the display. `RUST_LOG` still selects
+/// the level.
+fn init_tracing() {
+    let writer: Box<dyn std::io::Write + Send> = match aura_core::ensure_state_dir()
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(aura_core::state_dir().join("tui.log"))
+        }) {
+        Ok(file) => Box::new(file),
+        Err(_) => Box::new(std::io::sink()),
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "aura_tui=info".into()),
         )
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(writer))
         .init();
+}
+
+fn main() -> anyhow::Result<()> {
+    let options = parse_args()?;
+    init_tracing();
 
     let paths = Paths::omarchy();
 
@@ -220,6 +256,22 @@ fn run(
     // fallback is applied here once rather than at every row that draws a quote.
     app.reply_glyph = ReplyGlyph::resolve(&config.reply_glyph);
     app.reply_glyph_colour = ReplyGlyphColour::resolve(&config.reply_glyph_colour);
+    // The spinner's alphabet is the same locale question as the reply glyph's,
+    // answered once here; whether it moves at all is the reader's own choice.
+    app.animations = config.animations;
+    app.sync_banner = config.sync_banner;
+    app.sync_timeout_s = config.sync_timeout_s;
+    app.ascii_icons = config.ascii_icons;
+    app.frameless = config.frameless;
+    app.spinner_unicode = aura_core::config::terminal_is_utf8();
+    app.truecolor = aura_core::config::terminal_is_truecolor();
+    // A configured account is what the login screen offers first: the reader
+    // named it on purpose, where the daemon's remembered id is only a report of
+    // the last session. `open_login_screen` keeps whatever is already here and
+    // falls back to the daemon's id when the configuration names no one.
+    if let Some(username) = &config.username {
+        app.login_user = username.clone();
+    }
     if app.reply_glyph != ReplyGlyph::Box && config.reply_glyph.trim() == "box" {
         tracing::info!(glyph = ?app.reply_glyph, "reply glyph demoted for this terminal");
     }
@@ -255,6 +307,12 @@ fn run(
     }
 
     while !app.should_quit {
+        // A spinner's frame changes with the clock rather than with data, so an
+        // otherwise idle screen is marked dirty for as long as one is turning;
+        // the redraw stops by itself when the last join lands.
+        if app.is_animating() {
+            app.dirty = true;
+        }
         if app.dirty {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             app.dirty = false;
@@ -287,14 +345,21 @@ fn run(
             }
         }
 
-        match event::poll(POLL)? {
+        match event::poll(if app.is_animating() {
+            ANIMATION_POLL
+        } else {
+            POLL
+        })? {
             // crossterm on some platforms emits both Press and Release for a
             // single key. Acting on Release would double every keystroke.
             true => match event::read()? {
                 TermEvent::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut app, key);
                 }
-                TermEvent::Resize(_, _) => app.dirty = true,
+                TermEvent::Resize(_, _) => {
+                    app.dirty = true;
+                    app.force_timeline_redraw = true;
+                }
                 TermEvent::Mouse(mouse) => handle_mouse(&mut app, mouse),
                 _ => {}
             },
@@ -332,7 +397,11 @@ fn run(
                 // change daemon or Matrix state is dropped.
                 let local_only = matches!(
                     effect,
-                    Effect::None | Effect::FocusComposer | Effect::OpenRoom(_)
+                    Effect::None
+                        | Effect::FocusComposer
+                        | Effect::OpenRoom(_)
+                        | Effect::BrowseSpace(_)
+                        | Effect::RoomPreview(_)
                 );
                 if app.read_only && !local_only {
                     // Say so once, on the same line the user is already reading,
@@ -347,6 +416,15 @@ fn run(
                     apply_effect(&mut app, effect, &client);
                 }
             }
+        }
+
+        // Moving past the oldest row asks the daemon for the page before it. A
+        // preview never does: there is no session behind it and nothing to page.
+        if !app.read_only
+            && let Some(room_id) = app.take_older_request()
+            && !client.load_history(&room_id, true)
+        {
+            app.older_failed(&room_id);
         }
 
         // The draw pass queued any inline image the open room needs. Sent here,
@@ -393,7 +471,7 @@ fn apply_incoming(app: &mut App, client: &Client, incoming: &std::sync::mpsc::Re
                 app.last_reported_focus = None;
                 app.set_connection(Connection::Offline(reason));
             }
-            Incoming::Event(event) => apply_event(app, client, event),
+            Incoming::Event(event) => apply_event(app, client, *event),
         }
     }
 }
@@ -429,9 +507,74 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 // hang a backfill on. Asking here is what makes a bar click land
                 // on a conversation rather than on an empty pane.
                 if !app.has_history(room_id) && !app.read_only {
-                    let _ = client.load_history(room_id);
+                    app.begin_history_load(room_id);
+                    let _ = client.load_history(room_id, false);
                 }
             }
+        }
+        // A join the reader asked for, now on the wire. Recorded here as well as
+        // when the effect was sent, so a second TUI that did not send the
+        // command still shows the same spinner rather than a screen that looks
+        // frozen while another window joins.
+        Event::Joining { room_or_alias } => {
+            app.begin_join(room_or_alias);
+        }
+        // The join landed: follow the reader into the room it reached. Same
+        // landing as a bar click, because it is the same thing to the reader --
+        // a room they did not have a moment ago, now on screen and worth a
+        // backfill.
+        Event::Joined {
+            room_or_alias,
+            room_id,
+        } => {
+            app.finish_join(room_or_alias);
+            if app.select_room(room_id) {
+                app.set_focused_room(Some(room_id.clone()));
+                if !app.has_history(room_id) && !app.read_only {
+                    app.begin_history_load(room_id);
+                    let _ = client.load_history(room_id, false);
+                }
+            }
+        }
+        // The space browser's rooms arrived. Filled in only if the browser for
+        // that space is still open: the reader may have closed it, or opened
+        // another, while the daemon walked the pages.
+        Event::SpaceHierarchy { room_id, rooms } => {
+            if app.space_hierarchy(room_id, rooms.clone()) {
+                app.dirty = true;
+            }
+        }
+        // The walk failed: shown in the browser itself, in place of the list,
+        // because it is the popup's question that went unanswered.
+        Event::SpaceHierarchyFailed { room_id, reason } => {
+            if app.space_hierarchy_failed(room_id, reason.clone()) {
+                app.dirty = true;
+            }
+        }
+        // A preview arrived. Filled in only if the panel for that room is still
+        // open: the reader may have backed out to the tree or closed the browser
+        // while the server was being asked.
+        Event::RoomPreview { room_id, preview } => {
+            if app.room_preview(room_id, preview.clone()) {
+                app.dirty = true;
+            }
+        }
+        // The preview failed: shown in the panel itself, because it is the
+        // panel's question that went unanswered.
+        Event::RoomPreviewFailed { room_id, reason } => {
+            if app.room_preview_failed(room_id, reason.clone()) {
+                app.dirty = true;
+            }
+        }
+        // The join did not land. The alias, not a room id: there is no room, and
+        // the reader named the alias, so that is the name they will recognise.
+        Event::JoinFailed {
+            room_or_alias,
+            reason,
+        } => {
+            app.finish_join(room_or_alias);
+            app.complain(format!("could not join {room_or_alias}: {reason}"));
+            app.invalidate();
         }
         Event::Message { room_id, .. } => {
             // New activity in a room the user is not reading must not vanish, but
@@ -449,6 +592,26 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 .collect();
             app.merge_history(room_id, rows);
         }
+        // A page of older messages, prepended to what is already on screen. The
+        // cursor stays where the reader left it, at the top of the room.
+        Event::HistoryPage {
+            room_id,
+            messages,
+            more,
+        } => {
+            let rows = messages
+                .iter()
+                .map(Message::from_timeline_message)
+                .collect();
+            app.merge_history_page(room_id, rows, *more);
+        }
+        // The fetch failed. The timeline can never resolve a skeleton on its own,
+        // so the reason is kept for the open room to show in its place, with the
+        // retry key. A failure for a room whose load already finished is dropped
+        // rather than remembered as a stale error.
+        Event::HistoryFailed { room_id, reason } => {
+            app.history_failed(room_id, reason.clone());
+        }
         // The daemon fetched an inline image to a local file. Decoded here,
         // between frames, so the draw path never touches the disk; a failure to
         // decode is remembered by the cache so it is not asked for again.
@@ -462,6 +625,17 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         Event::MediaFailed { mxc_uri, reason } => {
             trace_media(&format!("media-failed {mxc_uri} reason={reason}"));
             app.images.mark_failed(mxc_uri);
+        }
+        // The daemon downloaded the attachment but would not open it: HTML,
+        // SVG, an executable or a desktop shortcut. The reader confirms with
+        // `:yes` before anything is launched.
+        Event::MediaNeedsConfirmation {
+            mxc_uri,
+            file_name,
+            ..
+        } => {
+            trace_media(&format!("media-needs-confirmation {mxc_uri}"));
+            app.media_needs_confirmation(mxc_uri.clone(), file_name.clone());
         }
         // Not a row: a reaction has no body and no place in the conversation's
         // order, only on the message it points at. Applying it to the room's
@@ -534,7 +708,11 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             transaction_id,
         } => {
             let notice = app.verification.requested(user_id, transaction_id);
-            app.say(notice);
+            // A request is a question the reader still has to answer, so the line
+            // stays until `:accept`, `:cancel`, or a cancellation from the other
+            // side replaces it. The default countdown is only a few seconds, which
+            // is not enough time to read the notice and type the command.
+            app.ask(notice);
             app.invalidate();
         }
         Event::VerificationStarted {
@@ -543,7 +721,7 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             other_device_id,
         } => {
             let notice = app.verification.started(transaction_id, other_user_id, other_device_id);
-            app.say(notice);
+            app.ask(notice);
             app.invalidate();
         }
         Event::VerificationEmoji {
@@ -551,7 +729,10 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             emoji,
         } => {
             if let Some(notice) = app.verification.emoji(transaction_id, emoji) {
-                app.say(notice);
+                // The emoji are the thing the reader must compare against the
+                // other device, so the line has to outlive a glance: it stays
+                // until `:confirm` or a cancellation.
+                app.ask(notice);
                 app.invalidate();
             }
         }
@@ -593,6 +774,14 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         Event::RecoveryFailed { reason } => {
             let notice = app.recovery.failed(reason);
             app.say(notice);
+            app.invalidate();
+        }
+        Event::CrossSigningDone { message } => {
+            app.say(message.clone());
+            app.invalidate();
+        }
+        Event::CrossSigningFailed { reason } => {
+            app.say(format!("cross-signing: {reason}"));
             app.invalidate();
         }
         // A heartbeat carries no information, so there is nothing to redraw.
@@ -660,7 +849,8 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
             // and on a large room the user switches between, it would be the
             // slowest thing in the app.
             if empty && !app.read_only {
-                let _ = client.load_history(&room_id);
+                app.begin_history_load(&room_id);
+                let _ = client.load_history(&room_id, false);
             }
         }
         Effect::MarkRead(room_id) => {
@@ -674,13 +864,42 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
             }
         }
         Effect::Join(room_or_alias) => {
-            // "joining…" before the round trip, so the reader sees the command
-            // was heard: a join is a network call that can take a moment, and
-            // silence for a moment reads as a key that did nothing.
-            app.say(format!("joining {room_or_alias}…"));
-            app.dirty = true;
+            // The pending row and the status line are the feedback now, not a
+            // status message with a countdown: the join is a network call that
+            // can take a moment, and both of them stay up until the daemon says
+            // how it went. Recorded before the send so a failure to reach the
+            // daemon still cancels the row it created.
+            app.begin_join(&room_or_alias);
             if !client.join_room(&room_or_alias) {
+                app.finish_join(&room_or_alias);
                 unreachable_daemon(app, "join room");
+            }
+        }
+        Effect::CancelJoin(aliases) => {
+            // Best effort: if the daemon is gone there is no join to cancel
+            // either, and the row is already off the screen.
+            for alias in aliases {
+                if !client.cancel_join(&alias) {
+                    unreachable_daemon(app, "cancel join");
+                }
+            }
+        }
+        Effect::BrowseSpace(room_id) => {
+            // The preview has no daemon to ask, so the browser is spared a
+            // spinner that would never stop and told why instead.
+            if app.read_only {
+                app.space_hierarchy_failed(&room_id, "space browsing needs the daemon".to_string());
+            } else if !client.space_hierarchy(&room_id) {
+                unreachable_daemon(app, "space hierarchy");
+            }
+        }
+        Effect::RoomPreview(room_id) => {
+            // Same as browsing: the panel is told why rather than left spinning.
+            if app.read_only {
+                app.room_preview_failed(&room_id, "room preview needs the daemon".to_string());
+            } else if !client.room_preview(&room_id) {
+                app.room_preview_failed(&room_id, "daemon unreachable".to_string());
+                unreachable_daemon(app, "room preview");
             }
         }
         Effect::Leave { room_id, name } => {
@@ -757,8 +976,12 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "reply");
             }
         }
-        Effect::OpenMedia { mxc_uri, file_name } => {
-            if !client.open_media(&mxc_uri, file_name.as_deref()) {
+        Effect::OpenMedia {
+            mxc_uri,
+            file_name,
+            force,
+        } => {
+            if !client.open_media(&mxc_uri, file_name.as_deref(), force) {
                 unreachable_daemon(app, "open attachment");
             } else {
                 app.say("opening attachment…".to_string());
@@ -841,6 +1064,18 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
             app.say("recovering…".to_string());
             if !client.recovery_recover(&key) {
                 unreachable_daemon(app, "recover");
+            }
+        }
+        Effect::BootstrapCrossSigning { password } => {
+            app.say("setting up cross-signing…".to_string());
+            if !client.bootstrap_cross_signing(password.as_deref()) {
+                unreachable_daemon(app, "bootstrap cross-signing");
+            }
+        }
+        Effect::ResetIdentity { password } => {
+            app.say("resetting identity…".to_string());
+            if !client.reset_identity(&password) {
+                unreachable_daemon(app, "reset identity");
             }
         }
     }
@@ -1008,6 +1243,28 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     // login screen catches it -- so it is intercepted here. The popup's other
     // keys (j/k, PageUp/Down, q, ?) are real bindings and reach `act`, which
     // routes them to the popup while it is up.
+    //
+    // While the palette filter is open, Esc means "clear the filter" rather
+    // than "close the popup", so it is routed to `act` in that one case. The
+    // arrow keys are handled here too: they are unbound in Normal mode, and the
+    // filter's text slot would otherwise swallow them as nothing.
+    if app.show_help && app.help_filter_mode {
+        match &translated {
+            crate::keymap::Key::Named(name) if name == "esc" => {
+                app.act(crate::keymap::Action::Esc);
+                return;
+            }
+            crate::keymap::Key::Named(name) if name == "up" => {
+                app.act(crate::keymap::Action::Up);
+                return;
+            }
+            crate::keymap::Key::Named(name) if name == "down" => {
+                app.act(crate::keymap::Action::Down);
+                return;
+            }
+            _ => {}
+        }
+    }
     if app.show_help && matches!(&translated, crate::keymap::Key::Named(name) if name == "esc") {
         app.show_help = false;
         return;
@@ -1151,6 +1408,25 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    // First-sync welcome screen: q quits, r retries the sync.
+    // Don't intercept keys when the composer is active (handle_text_entry
+    // already consumes them, but this is a safety net).
+    if app.show_first_sync_banner
+        && !(app.mode == Mode::Insert && app.pane == ui::Pane::Composer)
+    {
+        match &translated {
+            crate::keymap::Key::Char('q') => {
+                app.should_quit = true;
+                return;
+            }
+            crate::keymap::Key::Char('r') => {
+                app.pending = Some(ui::Effect::Resync);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     if let Some(action) = app.keymap.lookup(app.mode, &translated) {
         let effect = app.act(action);
         app.pending = Some(effect);
@@ -1167,9 +1443,15 @@ enum TextSlot {
     Composer,
     LoginUser,
     LoginPass,
+    HelpFilter,
 }
 
 fn active_text_slot(app: &App) -> Option<TextSlot> {
+    // The palette filter is the topmost modal: while it is open every ordinary
+    // character is filter text, not a binding.
+    if app.show_help && app.help_filter_mode {
+        return Some(TextSlot::HelpFilter);
+    }
     if app.search.is_some() {
         return Some(TextSlot::Search);
     }
@@ -1208,6 +1490,7 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
         TextSlot::Composer => (&mut app.composer, &mut app.composer_cursor),
         TextSlot::LoginUser => (&mut app.login_user, &mut app.login_user_cursor),
         TextSlot::LoginPass => (&mut app.login_pass, &mut app.login_pass_cursor),
+        TextSlot::HelpFilter => (&mut app.help_filter, &mut app.help_filter_cursor),
     };
 
     let eaten = match key {
@@ -1246,6 +1529,11 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
             TextSlot::Search => {
                 let query = app.search.clone().unwrap_or_default();
                 app.autocomplete.update_input(&query, app.search_cursor);
+            }
+            // Every edit re-filters the action list, and the selection snaps
+            // back to the top so the best match is the one under the cursor.
+            TextSlot::HelpFilter => {
+                app.help_selected = 0;
             }
             _ => {}
         }
@@ -1788,7 +2076,7 @@ mod tests {
         assert!(
             matches!(
                 sent.try_recv(),
-                Ok(aura_core::Command::History { room_id }) if room_id == "!a:matrix.org"
+                Ok(aura_core::Command::History { room_id, older: false }) if room_id == "!a:matrix.org"
             ),
             "a bar click must ask the daemon for that room's history"
         );
@@ -2009,6 +2297,27 @@ mod tests {
         handle_key(&mut app, press(KeyCode::Char('y')));
 
         assert_eq!(app.login_pass, "y");
+    }
+
+    #[test]
+    fn a_configured_username_beats_the_daemons_last_account() {
+        // `username` in the config is a deliberate choice; the daemon's id is
+        // only the account of the last session. When both exist, the login
+        // screen opens on the configured one.
+        let mut app = App::new(aura_theme::Theme::default(), aura_core::Status::default());
+        app.status.user_id = "@daemon:example.org".to_string();
+        app.login_user = "@configured:example.org".to_string();
+        app.open_login_screen();
+        assert_eq!(
+            app.login_user, "@configured:example.org",
+            "the configured account is offered first"
+        );
+
+        // With none configured, the daemon's remembered id is the fallback.
+        let mut fallback = App::new(aura_theme::Theme::default(), aura_core::Status::default());
+        fallback.status.user_id = "@daemon:example.org".to_string();
+        fallback.open_login_screen();
+        assert_eq!(fallback.login_user, "@daemon:example.org");
     }
 
     #[test]

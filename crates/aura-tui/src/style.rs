@@ -49,6 +49,12 @@ const REPLY_CONTRAST: f32 = 3.0;
 /// still reading as prose rather than decoration.
 const QUOTE_MIX: f32 = 0.66;
 
+/// Below this contrast the recessed surface is indistinguishable from the
+/// window background, so a frameless layout cannot tell its panels apart by
+/// fill alone and draws a quiet vertical rule between them instead. Chosen from
+/// the built-in dark themes, whose surfaces sit only slightly off the page.
+const PANEL_SEPARATOR_CONTRAST: f32 = 1.15;
+
 /// Contrast floor a link's label must clear.
 ///
 /// Higher than a sender name's: a link is read, not skimmed, and an accent
@@ -65,6 +71,22 @@ const DOMAIN_MIX: f32 = 0.6;
 /// Lower than the label's, because it is the *supporting* half of the warning:
 /// the reader needs it to be there and readable, not to draw the eye.
 const DOMAIN_CONTRAST: f32 = 3.5;
+
+/// How far the loading skeleton's lit end sits from its surface, toward the text
+/// colour.
+///
+/// The resting bars sit on the theme's surface; the shimmer lifts them toward
+/// the text colour. Large enough that the twenty-level ramp reaches visibly
+/// distinct shades on a dark theme (too small a step collapses the gradient to a
+/// couple of values), but still furniture rather than content: the placeholder
+/// must never outshine the messages that replace it.
+const SKELETON_MIX: f32 = 0.30;
+
+/// How far the welcome banner's shimmer lifts the accent toward the text colour.
+///
+/// The banner is the one loud thing during a first sync, so its sweep is a
+/// brightening of the accent rather than a move away from it.
+const BANNER_MIX: f32 = 0.45;
 
 /// Contrast floor the quoted text must clear.
 ///
@@ -98,6 +120,11 @@ pub struct Styles {
     pub focus_border: Style,
     pub normal_border: Style,
     pub divider: Style,
+    /// The accent bar a focused frameless pane draws down its left edge.
+    pub focus_bar: Style,
+    /// The quiet vertical rule between frameless panes, drawn only when the
+    /// recessed surface does not separate them from the page on its own.
+    pub rule: Style,
 
     pub selection: Style,
     pub selection_focused: Style,
@@ -221,6 +248,8 @@ impl Styles {
             focus_border,
             normal_border,
             divider: Style::default().fg(rgb(theme.divider())),
+            focus_bar: Style::default().bg(rgb(theme.accent)),
+            rule: Style::default().bg(rgb(theme.divider())),
 
             selection,
             selection_focused,
@@ -301,6 +330,34 @@ impl Styles {
         name.hash(&mut hasher);
         let index = (hasher.finish() as usize) % SENDER_COLORS;
         self.sender_colors[index]
+    }
+
+    /// Whether the recessed surface separates from the window background on its
+    /// own. When it does not, a frameless layout draws a quiet rule between
+    /// panels; when it does, the fill does the work and no rule is needed.
+    pub fn panels_need_separator(&self) -> bool {
+        self.theme.surface.contrast_ratio(self.theme.background) < PANEL_SEPARATOR_CONTRAST
+    }
+
+    /// The two colours the loading skeleton's bars run between.
+    ///
+    /// The base is the theme's surface -- what the recessed body sits on -- and
+    /// the lit end is a step toward the text colour, so the shimmer reads as
+    /// "content is coming" on a dark theme and as a soft tint on a light one.
+    /// Returned as raw RGB so the shimmer can interpolate between them smoothly;
+    /// a pair of fixed styles would step and flicker.
+    pub fn skeleton_bounds(&self) -> (Rgb, Rgb) {
+        let base = self.theme.surface;
+        (base, base.mix(self.theme.foreground, SKELETON_MIX))
+    }
+
+    /// The two colours the welcome banner's letters run between.
+    ///
+    /// The base is the theme's accent and the lit end a step toward the text
+    /// colour, so the same sweep crosses the banner without changing its hue.
+    pub fn banner_bounds(&self) -> (Rgb, Rgb) {
+        let base = self.theme.accent;
+        (base, base.mix(self.theme.foreground, BANNER_MIX))
     }
 
     /// Background style for the given mode indicator.
@@ -566,9 +623,22 @@ mod tests {
     /// colour circle rather than all sharing its dominant channel.
     #[test]
     fn a_monochrome_theme_still_gets_a_colourful_wheel() {
-        let theme = aura_theme::builtin("crimson")
-            .expect("shipped")
-            .theme();
+        let monochrome = aura_theme::Palette::parse(
+            r##"
+mode = "dark"
+background = "#2A0D0D"
+foreground = "#F7E3E3"
+accent = "#FF0000"
+red = "#FF0000"
+green = "#FF0000"
+yellow = "#FF0000"
+blue = "#FF0000"
+magenta = "#FF0000"
+cyan = "#FF0000"
+"##,
+        )
+        .expect("the monochrome fixture parses");
+        let theme = Theme::from_palette(&monochrome);
         let styles = styles(&theme);
 
         let in_the_red_family = styles
@@ -650,5 +720,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Frameless panels put the conversation and the room list on the recessed
+    /// surface, so the text has to stay legible against that fill -- not just
+    /// against the window background it used to sit on. Covered on both a light
+    /// theme and the dark ones, since the two regimes fail in opposite ways.
+    #[test]
+    fn panel_text_stays_legible_on_a_light_and_two_dark_themes() {
+        let mut light = 0;
+        let mut dark = 0;
+        for builtin in aura_theme::BUILTINS {
+            let theme = builtin.theme();
+            let slug = builtin.slug;
+
+            let foreground = theme.foreground.contrast_ratio(theme.surface);
+            assert!(
+                foreground >= 4.5,
+                "{slug}: body text only reached {foreground:.2}:1 on the panel surface"
+            );
+            let muted = theme.muted.contrast_ratio(theme.surface);
+            assert!(
+                muted >= 3.0,
+                "{slug}: secondary text only reached {muted:.2}:1 on the panel surface"
+            );
+
+            match theme.mode {
+                aura_theme::Mode::Light => light += 1,
+                aura_theme::Mode::Dark => dark += 1,
+            }
+        }
+        assert!(light >= 1, "the suite needs at least one light theme");
+        assert!(dark >= 2, "the suite needs at least two dark themes");
     }
 }

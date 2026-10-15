@@ -136,6 +136,10 @@ pub enum Action {
 
     // sidebar
     ToggleSpace,
+    /// Browse the hierarchy of the space under the cursor.
+    BrowseSpace,
+    /// Join the room previewed in the space browser.
+    JoinFromPreview,
 
     // search and command line
     Search,
@@ -207,6 +211,8 @@ impl Action {
             Self::GrowPane => "widen the focused pane",
             Self::ToggleCompose => "focus the composer",
             Self::ToggleSpace => "fold the space",
+            Self::BrowseSpace => "browse the rooms of a space",
+            Self::JoinFromPreview => "join the previewed room",
             Self::OpenLink => "open the link",
             Self::CopyLink => "copy the link",
             Self::Quit => "quit",
@@ -217,6 +223,25 @@ impl Action {
             Self::OpenLogin => "open login screen",
             Self::Redraw => "force a redraw",
         }
+    }
+
+    /// Whether this action has behaviour behind it yet.
+    ///
+    /// A few vim-shaped composer and message verbs are declared so they are
+    /// valid `keymap.toml` values and appear in the palette, but the reducer has
+    /// no arm for them and they do nothing. The help pane marks them rather than
+    /// hiding them, so a reader is not misled into thinking a key is broken.
+    pub fn is_implemented(self) -> bool {
+        !matches!(
+            self,
+            Self::DeleteWord
+                | Self::DeleteLine
+                | Self::KillLine
+                | Self::Yank
+                | Self::Paste
+                | Self::Undo
+                | Self::ToggleReaction
+        )
     }
 }
 
@@ -236,7 +261,9 @@ pub enum Category {
 }
 
 impl Category {
-    /// Every category, in display order.
+    /// Every category, in display order. Used by the palette's tests to prove
+    /// each group is still tagged.
+    #[allow(dead_code)]
     pub fn all() -> [Category; 5] {
         [
             Category::Navigation,
@@ -278,7 +305,9 @@ impl Action {
             | Self::MarkRead
             | Self::ToggleRoomInfo
             | Self::ShrinkPane
-            | Self::GrowPane => Navigation,
+            | Self::GrowPane
+            | Self::BrowseSpace
+            | Self::JoinFromPreview => Navigation,
             Self::ReactToMessage
             | Self::ReplyToMessage
             | Self::ReplyInThread
@@ -357,6 +386,11 @@ impl Keymap {
 
     /// Every binding for `mode`, grouped under its help-pane category and
     /// sorted by description inside the group.
+    ///
+    /// The palette no longer draws headers, but the tests still assert the
+    /// grouping is complete and well ordered, so the helper lives on under
+    /// `cfg(test)`.
+    #[cfg(test)]
     pub fn bindings_by_category(&self, mode: Mode) -> Vec<(Category, Vec<(Key, Action)>)> {
         let all = self.bindings(mode);
         Category::all()
@@ -500,6 +534,12 @@ pub fn defaults() -> Keymap {
     // Space rather than a letter: every vim-shaped letter is taken, and a key
     // that reads as "open this" is the one people reach for on a heading.
     map.bind(Mode::Normal, Key::Char(' '), Action::ToggleSpace);
+    // `S` opens the space under the cursor: the initial of "space", and free
+    // where most of the lowercase letters are already chat verbs.
+    map.bind(Mode::Normal, Key::Char('S'), Action::BrowseSpace);
+    // `J` joins the room the browser is previewing. Shift-`j` reads as "join"
+    // next to the lowercase motion, and only acts while a preview is up.
+    map.bind(Mode::Normal, Key::Char('J'), Action::JoinFromPreview);
     // `g`-prefixed exactly as in vim: these are verbs on something the row
     // points at, and the pairing with `y`/`p` is what makes them guessable.
     map.bind(Mode::Normal, Key::Named("gx".into()), Action::OpenLink);
@@ -528,6 +568,14 @@ pub fn defaults() -> Keymap {
     // unconditional escape hatch, so it is deliberately absent here.
     map.bind(Mode::Normal, Key::Char('q'), Action::Quit);
     map.bind(Mode::Normal, Key::Char('Q'), Action::ForceQuit);
+    map.bind(
+        Mode::Normal,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "l".to_string(),
+        },
+        Action::Redraw,
+    );
 
     // Insert mode: text editing.
     map.bind(Mode::Insert, Key::Named("esc".into()), Action::Esc);
@@ -759,6 +807,18 @@ mod tests {
             listed.iter().any(|(_, action)| *action == Action::OpenLink),
             "and it shows up where a reader looks for it"
         );
+    }
+
+    /// The browser's verbs are part of the discoverable surface too: `S` opens a
+    /// space and `J` joins the room it is previewing, both under navigation so a
+    /// reader looking for "where do I go" finds them.
+    #[test]
+    fn the_space_browser_verbs_are_bound_and_listed() {
+        assert_eq!(map(Mode::Normal, "S"), Some(Action::BrowseSpace));
+        assert_eq!(map(Mode::Normal, "J"), Some(Action::JoinFromPreview));
+        assert_eq!(Action::BrowseSpace.category(), Category::Navigation);
+        assert_eq!(Action::JoinFromPreview.category(), Category::Navigation);
+        assert!(!Action::JoinFromPreview.describe().is_empty());
     }
 
     #[test]

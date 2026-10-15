@@ -31,8 +31,14 @@ pub(crate) fn room(id: &str, name: &str, unread: u64, mentions: u64) -> RoomSumm
 }
 
 pub(crate) fn app_with(rooms: Vec<RoomSummary>) -> App {
+    app_with_theme(Theme::default(), rooms)
+}
+
+/// Like [`app_with`] but with a chosen theme, for the tests that render the
+/// chrome on a palette they build themselves.
+pub(crate) fn app_with_theme(theme: Theme, rooms: Vec<RoomSummary>) -> App {
     App::new(
-        Theme::default(),
+        theme,
         Status {
             connected: true,
             rooms,
@@ -165,4 +171,23 @@ pub(crate) fn fg_of(
             matches.then(|| buffer[(column, row)].fg)
         })
     })
+}
+
+/// The foreground colour of a single cell, as a `Style` field (always set by
+/// the time it reaches the buffer).
+pub(crate) fn fg_at(
+    terminal: &Terminal<TestBackend>,
+    column: u16,
+    row: u16,
+) -> Option<ratatui::style::Color> {
+    Some(terminal.backend().buffer()[(column, row)].fg)
+}
+
+/// The background colour of a single cell.
+pub(crate) fn bg_at(
+    terminal: &Terminal<TestBackend>,
+    column: u16,
+    row: u16,
+) -> Option<ratatui::style::Color> {
+    Some(terminal.backend().buffer()[(column, row)].bg)
 }

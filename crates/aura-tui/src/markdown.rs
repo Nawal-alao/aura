@@ -715,6 +715,7 @@ mod tests {
         links.iter().map(|link| link.label.clone()).collect()
     }
 
+    #[test]
     fn test_blockquote() {
         let theme = test_theme();
         let lines = markdown_to_lines("> quoted text", &theme);

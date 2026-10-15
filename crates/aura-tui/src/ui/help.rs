@@ -35,60 +35,64 @@ pub fn render_key(key: &crate::keymap::Key) -> String {
     }
 }
 
-/// Lays the help out as one column: a section per category, each a quiet header
-/// over its `key  description` rows, with a blank line between sections.
+/// Lays the palette out as one flat list: a `key  description` row per action,
+/// with the highlighted row marked and its category shown quietly at the end.
 ///
-/// One column rather than a grid. Two columns of key/value pairs read as a wall
-/// of text; a single column with air between the sections is what makes the
-/// list scannable, at the cost of being taller -- which is what the scroll in
-/// [`draw_help`] is for.
-fn help_lines(
-    groups: &[(
-        crate::keymap::Category,
-        Vec<(crate::keymap::Key, crate::keymap::Action)>,
-    )],
+/// One line per action, no section headers: the popup doubles as a command
+/// palette, and a header a filter could hide would only be in the way. The
+/// category survives as a trailing tag so the grouping is still legible.
+fn palette_lines(
+    entries: &[(crate::keymap::Key, crate::keymap::Action)],
+    selected: usize,
     styles: &Styles,
 ) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    for (category, bindings) in groups {
-        if bindings.is_empty() {
-            continue;
-        }
-        // Air before every section but the first: the grouping is carried by the
-        // gap as much as by the header.
-        if !lines.is_empty() {
-            lines.push(Line::from(Span::raw("")));
-        }
-        lines.push(Line::from(Span::styled(
-            category.label().to_string(),
-            styles.accent,
-        )));
-
-        for (key, action) in bindings {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(
-                        "{:indent$}{:<key$}",
-                        "",
-                        render_key(key),
-                        indent = HELP_INDENT,
-                        key = HELP_KEY_COLUMN,
-                    ),
-                    styles.help_key,
-                ),
-                Span::styled(action.describe().to_string(), styles.help_text),
-            ]));
-        }
+    if entries.is_empty() {
+        return vec![Line::from(Span::styled(
+            format!("{:indent$}no matching command", "", indent = HELP_INDENT),
+            styles.muted,
+        ))];
     }
 
-    lines
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, (key, action))| {
+            let chosen = index == selected;
+            let implemented = action.is_implemented();
+            let marker = if chosen { "▸" } else { " " };
+            let key_style = if chosen { styles.accent } else { styles.help_key };
+            let text_style = if chosen {
+                styles.selection_focused
+            } else if implemented {
+                styles.help_text
+            } else {
+                styles.faint
+            };
+            // A declared action with no reducer arm is dimmed and tagged rather
+            // than hidden: the key is real and rebindable, it just does nothing
+            // yet, and a reader should see that instead of assuming a bug.
+            let tag = if implemented {
+                format!("  · {}", action.category().label())
+            } else {
+                format!("  · {} · not yet", action.category().label())
+            };
+            Line::from(vec![
+                Span::styled(format!(" {marker} "), key_style),
+                Span::styled(
+                    format!("{:<key$}", render_key(key), key = HELP_KEY_COLUMN),
+                    key_style,
+                ),
+                Span::styled(action.describe().to_string(), text_style),
+                Span::styled(tag, styles.faint),
+            ])
+        })
+        .collect()
 }
 
 pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     let styles = app.styles;
-    let lines = help_lines(&app.keymap.bindings_by_category(app.mode), &styles);
-    let content = lines.len() as u16;
+    let entries = app.help_matches();
+    let content = entries.len().max(1) as u16;
 
     let width = area
         .width
@@ -101,11 +105,20 @@ pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     let height = (content + 2).min(max_height);
 
     // The popup shows fewer rows than it has when the list is longer than the
-    // window, so it scrolls. The offset is clamped here and remembered, so a
-    // key that walks past the end stops at the end rather than drifting away.
+    // window, so it scrolls to keep the highlighted row on screen. The bounds
+    // are remembered so the selection keys clamp against the real list.
     let view = height.saturating_sub(2);
     let max_scroll = content.saturating_sub(view);
-    let scroll = app.help_scroll.min(max_scroll);
+    let selected = app.help_selected.min(entries.len().saturating_sub(1));
+    app.help_selected = selected;
+    let scroll = if (selected as u16) < app.help_scroll {
+        selected as u16
+    } else if selected as u16 >= app.help_scroll + view {
+        (selected as u16 + 1).saturating_sub(view)
+    } else {
+        app.help_scroll
+    };
+    let scroll = scroll.min(max_scroll);
     app.help_scroll = scroll;
     app.help_max_scroll = max_scroll;
 
@@ -116,11 +129,10 @@ pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         height,
     };
 
-    // The title says how to scroll only when there is something to scroll to.
-    let title = if max_scroll > 0 {
-        format!(" {} mode · j/k scroll ", app.mode_label())
+    let title = if app.help_filter_mode {
+        format!(" filter: {}▏· enter run · esc clear ", app.help_filter)
     } else {
-        format!(" {} mode ", app.mode_label())
+        format!(" {} mode · / filter · enter run · ? close ", app.mode_label())
     };
 
     // Clear so the popup does not show the room list through its own background,
@@ -128,7 +140,7 @@ pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     // opaque fill even where the border alone would not carry one.
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(palette_lines(&entries, selected, &styles))
             .style(styles.surface)
             .scroll((scroll, 0))
             .block(
@@ -189,20 +201,43 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     let label = format!(" {} ", mode.label());
     let mut spans = vec![Span::styled(label.clone(), styles.mode(mode))];
+
+    // The version sits in the bottom-right corner, out of the hints' way. On a
+    // window too narrow to hold both it is dropped rather than drawn over a
+    // hint: a clipped binding is worse than a missing version.
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let reserve = if area.width as usize >= label.width() + version.width() + 8 {
+        version.width() + 1
+    } else {
+        0
+    };
     // The bar survives a one-cell terminal, so nothing here may underflow: the
     // mode label alone is already wider than a window can be.
-    let room = area.width as usize - label.width().min(area.width as usize);
+    let room = (area.width as usize)
+        .saturating_sub(reserve)
+        .saturating_sub(label.width());
     let mut left = room;
 
     // The message goes on the line before the hints: it is the only part of the
     // bar that says what just happened, or what the reader still owes. Trimmed
     // here rather than left to the terminal, which cut wherever the edge fell
     // and left "…n'est envoyé — q pour qui" hanging off the end.
-    let message = app.status_line.as_deref().unwrap_or_default();
+    //
+    // A join in flight takes the line while it lasts: it is what the reader is
+    // waiting on, and the only message with a live clock in it. Its tone is its
+    // own, because past the slow threshold it becomes a question -- Esc -- rather
+    // than the confirmation it started as.
+    let (message, tone) = match app.join_notice() {
+        Some((text, tone)) => (text, tone),
+        None => (
+            app.status_line.clone().unwrap_or_default(),
+            app.status_tone,
+        ),
+    };
     let message = if message.is_empty() {
         String::new()
     } else {
-        fit_words(message, room)
+        fit_words(&message, room)
     };
     if !message.is_empty() {
         left = room.saturating_sub(message.width() + 2);
@@ -233,7 +268,7 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
         // A confirmation is grey, a complaint red, a question held in accent.
         // Every line used to be red, which made "theme: burnt-orange" look
         // like a failure and made the bar the wrong place to glance at.
-        let tone_style = match app.status_tone {
+        let tone_style = match tone {
             Tone::Info => styles.muted,
             Tone::Error => styles.danger,
             Tone::Ask => styles.accent,
@@ -245,6 +280,24 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Line::from(spans)).style(styles.background),
         area,
     );
+
+    // Drawn after the bar so it owns its corner: the hints were measured to stop
+    // short of it, and the version is the one thing on this line that is always
+    // true. Dim, so it reads as a label rather than another hint. Its own rect,
+    // not the whole bar, so it cannot reset the style of the message beside it.
+    if reserve > 0 && area.height > 0 {
+        let version_area = Rect {
+            x: area.x + area.width - version.width() as u16,
+            y: area.y,
+            width: version.width() as u16,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(version, styles.faint)))
+                .style(styles.background),
+            version_area,
+        );
+    }
 }
 
 /// Cuts a message to the last whole word that fits in `budget`, and marks the
@@ -293,23 +346,19 @@ mod tests {
         let rendered = terminal.backend().to_string();
 
         // The popup is titled and over the content.
-        assert!(rendered.contains("normal mode"));
-        // A section header over its rows: the single-column layout kept the
-        // grouping, not flattened it.
+        assert!(rendered.contains("normal mode"), "{rendered}");
+        assert!(rendered.contains("/ filter"), "the title hints the filter");
+        // One line per action: the highlighted row's description is drawn, not
+        // a fragment.
+        let first = app.help_matches()[0].1.describe();
         assert!(
-            rendered.contains("Navigation"),
-            "expected a section header: {rendered}"
-        );
-        // Whatever fits in the window must be a real binding/description pair,
-        // not a truncated fragment.
-        assert!(
-            rendered.contains("scroll down") || rendered.contains("scroll up"),
-            "expected at least one binding description in the popup"
+            rendered.contains(first),
+            "expected {first:?} in the popup: {rendered}"
         );
     }
 
     #[test]
-    fn help_popup_is_grouped_by_category() {
+    fn the_palette_tags_every_action_with_its_category() {
         let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
         app.show_help = true;
         let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
@@ -318,34 +367,36 @@ mod tests {
             .unwrap();
         let rendered = terminal.backend().to_string();
 
-        // Every category that has at least one binding must appear as a
-        // header, in display order, so the popup is browsable rather than one
-        // long alphabetical list.
+        // Every category that has at least one binding is legible as a tag, so
+        // filtering and reordering did not throw the grouping away.
         for category in crate::keymap::Category::all() {
             assert!(
                 rendered.contains(category.label()),
-                "help should show the {} group",
+                "help should tag the {} group",
                 category.label()
             );
         }
     }
 
     #[test]
-    fn help_popup_offers_to_scroll_when_the_list_overflows() {
-        // Every normal-mode binding is listed; a short terminal must clip
-        // rather than panic, and the title must say the list scrolls.
+    fn the_palette_scrolls_to_keep_the_selection_visible() {
+        // Every normal-mode binding is listed; a short terminal must clip rather
+        // than panic, and the draw must report a non-zero ceiling so the
+        // selection keys clamp against the real list.
         let mut app = app_with(vec![]);
         app.show_help = true;
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
-        let rendered = terminal.backend().to_string();
-        assert!(
-            rendered.contains("j/k scroll"),
-            "title hints the scroll: {rendered}"
-        );
         assert!(app.help_max_scroll > 0, "the list is taller than the popup");
+
+        // Highlighting the last row scrolls the view down to reach it.
+        app.help_selected = app.help_matches().len().saturating_sub(1);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.help_scroll > 0, "the view followed the selection down");
     }
 
     /// The bottom bar used to run off the edge of the window and get cut by the
@@ -372,12 +423,21 @@ mod tests {
         let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
         app.ask("aperçu : rien n'est envoyé");
 
+        // The version owns the far-right corner and is stripped before the
+        // word-boundary assertions, which are about the message.
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         for width in [140u16, 120, 90, 62, 40] {
             let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
             terminal
                 .draw(|frame| super::draw_hint_bar(frame, &app, frame.area()))
                 .unwrap();
-            let line = buffer_text(&terminal).trim_end().to_string();
+            let full = buffer_text(&terminal);
+            let line = full
+                .trim_end()
+                .strip_suffix(&version)
+                .unwrap_or(full.trim_end())
+                .trim_end()
+                .to_string();
 
             assert!(
                 !line.ends_with("q/") && !line.ends_with("qu"),
@@ -402,6 +462,24 @@ mod tests {
         assert!(
             line.contains("Ctrl-c quit") && line.contains("aperçu : rien n'est envoyé"),
             "everything fit: {line:?}"
+        );
+    }
+
+    /// The version sits in the bottom-right corner of the bar, whatever else the
+    /// line is carrying, so a bug report can name the build from a screenshot.
+    #[test]
+    fn the_version_labels_the_bottom_right_corner() {
+        let app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let mut terminal = Terminal::new(TestBackend::new(120, 1)).unwrap();
+        terminal
+            .draw(|frame| super::draw_hint_bar(frame, &app, frame.area()))
+            .unwrap();
+        let line = buffer_text(&terminal);
+
+        assert!(
+            line.trim_end().ends_with(&version),
+            "the version should end the bar: {line:?}"
         );
     }
 }

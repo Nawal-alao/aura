@@ -21,7 +21,80 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::images::{Geometry, ImageCache};
 use crate::markdown::{LinkDisplay, markdown_to_lines_with_links, plain_first_line};
 use crate::style::Styles;
+use crate::ui::shimmer;
 use crate::ui::{App, Message, Pane, Reaction, selected_messages};
+use crate::ui::{HISTORY_GHOST_DELAY, HistoryLoad};
+
+/// Normalizes text for display, handling ambiguous-width characters.
+///
+/// - Strips variation selectors (U+FE0E text style, U+FE0F emoji style).
+/// - When `ascii_icons` is true, replaces common ambiguous-width symbols
+///   (emoji, box drawing, etc.) with ASCII equivalents.
+/// - Removes zero-width joiners (U+200D) when `ascii_icons` is true.
+/// - This runs before markdown parsing so the normalized text is what gets
+///   measured and rendered.
+pub fn normalize_text(text: &str, ascii_icons: bool) -> String {
+    if !ascii_icons {
+        // Just strip variation selectors even in Unicode mode.
+        return text
+            .chars()
+            .filter(|&c| !matches!(c, '\u{FE0E}' | '\u{FE0F}'))
+            .collect();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Strip variation selectors.
+        if matches!(c, '\u{FE0E}' | '\u{FE0F}') {
+            continue;
+        }
+        // Replace zero-width joiner with nothing (it only affects emoji composition).
+        if c == '\u{200D}' {
+            continue;
+        }
+        // Replace common ambiguous-width symbols with ASCII equivalents.
+        let replacement = match c {
+            // Check marks / bullets
+            '✓' | '✔' | '✅' => "[OK]",
+            '✗' | '✘' | '❌' => "[X]",
+            '✳' | '✱' | '✲' | '✴' => "*",
+            '⬛' | '⬜' | '◼' | '◻' => "[#]",
+            '●' | '○' | '◆' | '◇' => "[o]",
+            '■' | '□' | '▪' | '▫' => "[#]",
+            '►' | '▶' | '▷' => ">",
+            '◄' | '◀' | '◁' => "<",
+            // Arrows
+            '→' | '⇒' | '➡' => "->",
+            '←' | '⇐' | '⬅' => "<-",
+            '↑' | '⇑' | '⬆' => "^",
+            '↓' | '⇓' | '⬇' => "v",
+            '↔' | '⇔' => "<->",
+            // Misc symbols
+            '★' | '☆' | '⭐' => "*",
+            '♥' | '♡' | '❤' => "<3",
+            '♠' | '♣' | '♦' => "[+]",
+            // Box drawing (keep simple ones, replace complex)
+            '┌' | '┍' | '┎' | '┏' => "+",
+            '┐' | '┑' | '┒' | '┓' => "+",
+            '└' | '┕' | '┖' | '┗' => "+",
+            '┘' | '┙' | '┚' | '┛' => "+",
+            '├' | '┝' | '┞' | '┟' => "+",
+            '┤' | '┥' | '┦' | '┧' => "+",
+            '┬' | '┭' | '┮' | '┯' => "+",
+            '┴' | '┵' | '┶' | '┷' => "+",
+            '┼' | '┽' | '┾' | '┿' => "+",
+            '│' | '┃' | '┆' | '┇' => "|",
+            '─' | '━' | '┄' | '┅' => "-",
+            // Keep other characters as-is
+            _ => {
+                out.push(c);
+                continue;
+            },
+        };
+        out.push_str(replacement);
+    }
+    out
+}
 
 pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     // Ask for the open room's images before borrowing the rest of the app; a
@@ -30,25 +103,35 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let styles = &app.styles;
     let focused = app.pane == Pane::Timeline;
 
-    let border = if focused {
-        styles.focus_border
-    } else {
-        styles.normal_border
-    };
     let title = match app.selected() {
-        Some(room) => format!(" {} ", room.name),
-        None => " timeline ".to_string(),
+        Some(room) => {
+            let mut title = room.name.clone();
+            // The spinner rides the pane's own title, not the message area: the
+            // skeleton is the timeline's only body while it loads, and a second
+            // moving thing inside it would read as noise.
+            if let Some(load) = app.history_load(&room.room_id).filter(|load| load.is_loading()) {
+                let glyph = if app.animations {
+                    crate::ui::spinner::frame(load.elapsed(), app.spinner_unicode)
+                } else {
+                    crate::ui::spinner::still(app.spinner_unicode)
+                };
+                title = format!("{title} {glyph}");
+            }
+            title
+        }
+        None => "timeline".to_string(),
     };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(border)
-        .title(Span::styled(title, styles.muted))
-        .style(styles.background);
+    // Frameless moves the whole panel -- chrome and all -- onto the recessed
+    // surface the other panels sit on; framed keeps it on the window
+    // background, flush with the page.
+    let (fill, body_style) = if app.frameless {
+        (crate::ui::panel::Fill::Surface, styles.surface)
+    } else {
+        (crate::ui::panel::Fill::Background, styles.background)
+    };
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = crate::ui::panel::draw(frame, app, area, &title, focused, fill);
 
     // Real messages when the daemon has sent any, and the room's preview
     // otherwise. The fallback matters for a TUI that attaches mid-sync: showing
@@ -73,6 +156,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
                 reserve_images: app.images_enabled,
                 reply_glyph: app.reply_glyph,
                 reply_glyph_colour: app.reply_glyph_colour,
+                ascii_icons: app.ascii_icons,
             },
             if app.images_enabled {
                 Some(&app.images)
@@ -83,35 +167,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
             app.search_engine.query(),
             &mut links,
         ),
-        _ => {
-            (
-                match app.selected() {
-                    // Aligned to the same gutter as a real message row, so the text starts
-                    // where the timeline would have started. The label used to be the bare
-                    // word "preview", which read as a sender name and collided with the
-                    // "preview" connection indicator in the header.
-                    Some(room) if !room.preview.is_empty() => {
-                        let blank = Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint);
-                        let label = Span::styled(
-                            format!("{:<SENDER_COLUMNS$}  ", "last message"),
-                            styles.muted,
-                        );
-                        let text = Span::styled(room.preview.clone(), styles.foreground);
-                        vec![Line::from(vec![blank, label, text])]
-                    }
-                    Some(_) => vec![Line::from(Span::styled(
-                        "no messages yet — scroll up once the daemon catches up",
-                        styles.faint,
-                    ))],
-                    None => vec![Line::from(Span::styled(
-                        "select a room on the left",
-                        styles.faint,
-                    ))],
-                },
-                None,
-                Vec::new(),
-            )
-        }
+        _ => (placeholder_lines(app, available, text_width), None, Vec::new()),
     };
 
     // While scrolled back, skip the newest lines off the top. Scrollback counts
@@ -196,11 +252,152 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    frame.render_widget(Paragraph::new(visible).style(styles.background), inner);
+    // If a full redraw was requested (room change, resize, Ctrl-L), clear the
+    // timeline area first to avoid leftover characters from the previous room.
+    if app.force_timeline_redraw {
+        frame.render_widget(Clear, inner);
+        app.force_timeline_redraw = false;
+    }
+
+    frame.render_widget(Paragraph::new(visible).style(body_style), inner);
 
     // The links the render found become the app's, so a keypress later does not
     // have to parse the message again to learn where its links were.
     app.links = links.take();
+}
+
+/// The timeline body for a room with nothing to draw yet.
+///
+/// Three distinct states, in order of precedence: the history is still coming (a
+/// skeleton, but only past [`HISTORY_GHOST_DELAY`] so a fast answer never
+/// flashes), the load failed (the reason, plus the key that retries it), or the
+/// room is simply empty. The preview line survives for the daemonless preview,
+/// where no load is ever begun and the room list's last-message line is all
+/// there is to show.
+fn placeholder_lines(app: &App, available: usize, text_width: usize) -> Vec<Line<'static>> {
+    let styles = &app.styles;
+    let Some(room) = app.selected() else {
+        return vec![Line::from(Span::styled(
+            "select a room on the left",
+            styles.faint,
+        ))];
+    };
+
+    match app.history_load(&room.room_id) {
+        // Inside the delay, draw nothing: a skeleton that lasts one frame reads
+        // as a flicker, so the timeline stays as it was until the wait is real.
+        Some(load) if load.is_loading() && load.elapsed() < HISTORY_GHOST_DELAY => Vec::new(),
+        Some(load @ HistoryLoad::Loading { .. }) => {
+            skeleton_lines(app, load.elapsed(), available, text_width)
+        }
+        Some(HistoryLoad::Failed(reason)) => vec![Line::from(Span::styled(
+            format!("could not load messages: {reason} (Enter retries)"),
+            styles.danger,
+        ))],
+        None => {
+            // Aligned to the same gutter as a real message row, so the text
+            // starts where the timeline would have started. The label used to be
+            // the bare word "preview", which read as a sender name and collided
+            // with the "preview" connection indicator in the header.
+            if !room.preview.is_empty() {
+                let blank = Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint);
+                let label = Span::styled(
+                    format!("{:<SENDER_COLUMNS$}  ", "last message"),
+                    styles.muted,
+                );
+                let text = Span::styled(room.preview.clone(), styles.foreground);
+                vec![Line::from(vec![blank, label, text])]
+            } else {
+                vec![Line::from(Span::styled(
+                    "no messages in this room yet",
+                    styles.faint,
+                ))]
+            }
+        }
+    }
+}
+
+/// A solid block, so a ghost row reads as a bar of text rather than as a dither
+/// pattern. The ASCII fallback keeps the same "solid" reading where the terminal
+/// cannot draw the block.
+const SKELETON_BLOCK: &str = "█";
+const SKELETON_BLOCK_ASCII: &str = "#";
+
+/// How many ghost rows the skeleton draws when the pane has room for them.
+const SKELETON_ROWS: usize = 8;
+
+/// The share of the body width each ghost row fills.
+///
+/// Fixed rather than random: a layout that changed every frame would fidget, and
+/// a test cannot pin a random one. The ups and downs are what make the rows read
+/// as text of different lengths rather than as one solid block.
+const SKELETON_LENGTHS: [f32; 8] = [0.55, 0.82, 0.42, 0.9, 0.63, 0.5, 0.74, 0.6];
+
+/// The rows standing in for messages on their way.
+///
+/// Each row is a bar indented by the clock-and-sender margin, so it starts
+/// exactly where a message body would, and of a length that varies from row to
+/// row: the shape of a conversation rather than one solid block. A soft band of
+/// light sweeps across the bars, a beat behind on each row below, so the motion
+/// descends in a diagonal -- see [`crate::ui::shimmer`]. The spinner lives in the
+/// pane's title, not here, so the timeline holds one moving thing at most.
+///
+/// With animations off, or on a terminal that does not advertise 24-bit colour,
+/// the bars are fixed: no sweep, no motion at all.
+fn skeleton_lines(
+    app: &App,
+    elapsed: std::time::Duration,
+    available: usize,
+    text_width: usize,
+) -> Vec<Line<'static>> {
+    let (base, peak) = app.styles.skeleton_bounds();
+    let ramp = shimmer::Ramp::new(base, peak);
+    let moving = app.animations && app.truecolor;
+    let block = if app.spinner_unicode {
+        SKELETON_BLOCK
+    } else {
+        SKELETON_BLOCK_ASCII
+    };
+
+    let indent = " ".repeat(PREFIX_COLUMNS);
+    let body_cells = text_width.saturating_sub(PREFIX_COLUMNS).max(1);
+    let rows = available.min(SKELETON_ROWS);
+    let mut lines = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let fraction = SKELETON_LENGTHS[row % SKELETON_LENGTHS.len()];
+        let length = ((body_cells as f32 * fraction).round() as usize).clamp(1, body_cells);
+
+        let mut spans = vec![Span::raw(indent.clone())];
+        if moving {
+            let levels = shimmer::row_levels(elapsed, row, length);
+            spans.extend(shimmer_spans(&ramp, block, &levels));
+        } else {
+            let style = Style::default().fg(ramp.color(shimmer::LEVELS - 1));
+            spans.push(Span::styled(block.repeat(length), style));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// Turns a run of levels into as few styled spans as possible.
+///
+/// Adjacent cells at the same level share one span, so a smooth band of twenty
+/// shades in an eighty-column row is a handful of spans, not eighty.
+fn shimmer_spans(ramp: &shimmer::Ramp, block: &str, levels: &[usize]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < levels.len() {
+        let level = levels[start];
+        let mut end = start + 1;
+        while end < levels.len() && levels[end] == level {
+            end += 1;
+        }
+        let style = Style::default().fg(ramp.color(level));
+        spans.push(Span::styled(block.repeat(end - start), style));
+        start = end;
+    }
+    spans
 }
 
 /// The pick list a reader chooses one of several links from.
@@ -613,7 +810,6 @@ impl LinkCollection {
 #[cfg(test)]
 pub fn render_body_with_links(markdown: &str) -> (Vec<Line<'static>>, Vec<crate::links::Link>) {
     let theme = aura_theme::Theme::default();
-    let styles = crate::style::Styles::new(&theme);
     let mut links = LinkCollection::new(LinkDisplay { domain_hint: true });
     let lines = markdown_to_lines_with_links(markdown, &theme, &links.display(), &mut links.urls);
     (lines, links.take())
@@ -650,6 +846,8 @@ pub(crate) struct RenderOptions {
     pub(crate) reply_glyph: ReplyGlyph,
     /// What colour the reply glyphs are drawn in.
     pub(crate) reply_glyph_colour: ReplyGlyphColour,
+    /// Whether to replace ambiguous-width symbols with ASCII equivalents.
+    pub(crate) ascii_icons: bool,
 }
 
 impl RenderOptions {
@@ -662,6 +860,7 @@ impl RenderOptions {
         reserve_images: false,
         reply_glyph: ReplyGlyph::Box,
         reply_glyph_colour: ReplyGlyphColour::Sender,
+        ascii_icons: false,
     };
 }
 
@@ -784,9 +983,13 @@ pub(crate) fn render_timeline(
         };
 
         let mut body_lines = if !message.decrypted {
+            // Permanent, not a spinner: the daemon never re-delivers a row when
+            // the missing key finally arrives, so a "decrypting..." that would
+            // never resolve would be a lie. Dimmed rather than alarming, because
+            // an undecryptable message is a missing key, not a broken client.
             vec![Line::from(Span::styled(
-                "message could not be decrypted",
-                styles.danger,
+                "message could not be decrypted (missing key)",
+                styles.faint,
             ))]
         } else if message.mxc_uri.is_some() {
             // An attachment shows its name under the theme's accent rather than
@@ -798,7 +1001,8 @@ pub(crate) fn render_timeline(
             // A lone `mxc://` is an address, not prose: keep it out of the way.
             vec![Line::from(Span::styled(message.body.clone(), styles.faint))]
         } else {
-            markdown_to_lines_with_links(&message.body, theme, &links.display(), &mut links.urls)
+            let normalized = normalize_text(&message.body, options.ascii_icons);
+            markdown_to_lines_with_links(&normalized, theme, &links.display(), &mut links.urls)
         };
         if options.width > 0 {
             body_lines = wrap_lines(body_lines, body_width);
@@ -829,7 +1033,7 @@ pub(crate) fn render_timeline(
             };
             // The glyphs take that same colour, quieted toward the background,
             // so the name beside them stays the loudest thing on the line.
-            let author_colour = (!quote.author.is_empty()).then(|| author_style.fg).flatten();
+            let author_colour = (!quote.author.is_empty()).then_some(author_style.fg).flatten();
             let glyph_style = styles.reply_glyph(author_colour, options.reply_glyph_colour);
 
             for row in quote_rows(
@@ -1192,4 +1396,118 @@ pub(crate) fn highlight_query(line: &mut Line, query: &str, style: Style) {
         }
     }
     line.spans = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PREFIX_COLUMNS, SKELETON_LENGTHS, skeleton_lines};
+    use crate::ui::test_util::app_with;
+    use ratatui::style::Color;
+    use ratatui::text::Line;
+    use std::time::Duration;
+
+    const FRAME: Duration = Duration::from_millis(66);
+    const TEXT_WIDTH: usize = 84;
+
+    /// Expands a row into one (glyph, colour) per column, the shape the
+    /// assertions below compare cell by cell.
+    fn cells(line: &Line<'_>) -> Vec<(String, Option<Color>)> {
+        line.spans
+            .iter()
+            .flat_map(|span| {
+                let colour = span.style.fg;
+                span.content.chars().map(move |glyph| (glyph.to_string(), colour))
+            })
+            .collect()
+    }
+
+    /// The columns a bar covers on `row`, so a test can tell the bars from the
+    /// margin they are indented by.
+    fn bar_columns(row: usize) -> std::ops::Range<usize> {
+        let body_cells = TEXT_WIDTH - PREFIX_COLUMNS;
+        let fraction = SKELETON_LENGTHS[row % SKELETON_LENGTHS.len()];
+        let length = ((body_cells as f32 * fraction).round() as usize).clamp(1, body_cells);
+        PREFIX_COLUMNS..PREFIX_COLUMNS + length
+    }
+
+    fn skeleton(moving: bool, at: Duration) -> Vec<Line<'static>> {
+        let mut app = app_with(Vec::new());
+        app.spinner_unicode = true;
+        app.truecolor = true;
+        app.animations = moving;
+        skeleton_lines(&app, at, 8, TEXT_WIDTH)
+    }
+
+    #[test]
+    fn the_bars_shimmer_when_animating() {
+        // Two frames a beat apart, so the band has moved: a moving skeleton is
+        // the whole point of replacing the old whole-pane pulse.
+        let first = skeleton(true, Duration::ZERO);
+        let second = skeleton(true, FRAME * 4);
+        let moved = first.iter().zip(&second).any(|(before, after)| {
+            let before = cells(before);
+            let after = cells(after);
+            before
+                .iter()
+                .zip(&after)
+                .any(|((_, a), (_, b))| a != b && a.is_some())
+        });
+        assert!(moved, "the skeleton drew the same two frames while animating");
+    }
+
+    #[test]
+    fn with_animations_off_the_skeleton_is_fixed() {
+        let first = cells(&skeleton(false, Duration::ZERO)[0]);
+        let later = cells(&skeleton(false, Duration::from_millis(700))[0]);
+        assert_eq!(first, later, "off means no motion at all");
+    }
+
+    #[test]
+    fn a_terminal_without_truecolor_draws_a_fixed_skeleton() {
+        // The shimmer interpolates theme shades, which needs 24-bit colour; a
+        // terminal that cannot show it gets still bars rather than a smear.
+        let mut app = app_with(Vec::new());
+        app.spinner_unicode = true;
+        app.animations = true;
+        app.truecolor = false;
+        let first = skeleton_lines(&app, Duration::ZERO, 8, TEXT_WIDTH);
+        let later = skeleton_lines(&app, FRAME * 4, 8, TEXT_WIDTH);
+        let first: Vec<_> = first.iter().map(cells).collect();
+        let later: Vec<_> = later.iter().map(cells).collect();
+        assert_eq!(first, later, "no truecolor must not animate");
+    }
+
+    #[test]
+    fn the_margin_beside_a_bar_never_moves() {
+        // Only the bar cells change colour. The clock-and-sender indent keeps the
+        // same style every frame, so the shimmer never bleeds into the layout
+        // around it.
+        let first = skeleton(true, Duration::ZERO);
+        let second = skeleton(true, FRAME * 4);
+        for (row, (before, after)) in first.iter().zip(&second).enumerate() {
+            let before = cells(before);
+            let after = cells(after);
+            let bar = bar_columns(row);
+            for column in 0..before.len().min(bar.start) {
+                assert_eq!(
+                    before[column], after[column],
+                    "row {row} column {column} outside the bar changed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_ghost_row_starts_where_a_message_body_would() {
+        let lines = skeleton(true, Duration::ZERO);
+        assert_eq!(lines.len(), 8, "the pane's rows are all drawn");
+        for line in &lines {
+            let cells = cells(line);
+            assert!(cells.len() > PREFIX_COLUMNS, "a row carries a bar");
+            for cell in &cells[..PREFIX_COLUMNS] {
+                assert_eq!(cell.0, " ", "the margin is blank");
+                assert_eq!(cell.1, None, "and unstyled");
+            }
+        }
+    }
 }

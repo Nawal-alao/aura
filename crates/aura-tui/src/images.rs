@@ -406,6 +406,33 @@ mod tests {
         );
     }
 
+    /// An attachment in a format the build does not decode -- AVIF, whose
+    /// encoder is deliberately left out -- has to fail quietly. The fallback is
+    /// the message's own "[image]" caption: the cache must not reserve rows for
+    /// a picture that will never arrive, because a reserved block with no image
+    /// is exactly the blank space (or endless spinner) this guards against.
+    #[test]
+    fn an_unsupported_format_fails_and_reserves_no_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        // The daemon's cache names media `attachment-<hash>`, with no suffix.
+        let path = dir.path().join("attachment-0123456789abcdef");
+        // A real AVIF `ftyp` box: the magic-byte sniffer recognises it, but no
+        // decoder is compiled in, so the load fails rather than half-succeeds.
+        std::fs::write(&path, b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00").unwrap();
+
+        let mut cache = ImageCache::new();
+        assert!(!cache.load("mxc://a/avif", &path), "no decoder, no load");
+        assert!(!cache.has("mxc://a/avif"));
+        assert!(
+            cache.cell_size("mxc://a/avif", 40).is_none(),
+            "a failed image reserves no rows, so nothing waits on a spinner"
+        );
+        assert!(
+            !cache.mark_requested("mxc://a/avif"),
+            "and it is not requested again on every frame"
+        );
+    }
+
     /// The daemon caches media as `attachment-<hash>`, with no file extension.
     /// The format must come from the bytes, not the name: `image::open` reads a
     /// valid PNG as "format could not be determined" and every image silently

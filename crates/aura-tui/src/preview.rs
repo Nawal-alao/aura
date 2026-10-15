@@ -59,6 +59,10 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             last_activity: clock - 45,
             notification_count: 7,
             preview: "je relance le build, ça prend 4 min".to_string(),
+            topic: "Développement d'Aura : le client Matrix TUI, en Rust".to_string(),
+            members: 42,
+            encrypted: true,
+            join_rule: "invite".to_string(),
             is_space: false,
             depth: 1,
             ..Default::default()
@@ -91,6 +95,8 @@ fn rooms(clock: u64) -> Vec<RoomSummary> {
             last_activity: clock - 600,
             notification_count: 2,
             preview: "tu viens au café demain ?".to_string(),
+            members: 2,
+            encrypted: true,
             is_space: false,
             depth: 0,
             ..Default::default()
@@ -271,6 +277,8 @@ pub fn load(app: &mut App) {
         // explicitly not Live: nothing here came from a sync.
         user_id: String::new(),
         phase: aura_core::Phase::Connecting,
+        step: aura_core::SyncStep::Connecting,
+        cached: false,
         warnings: vec!["aperçu : données fictives, aucun daemon connecté".to_string()],
     };
     status.recompute_totals();
@@ -299,6 +307,20 @@ pub fn load(app: &mut App) {
     if let Some(room_id) = first.as_deref() {
         app.select_room(room_id);
     }
+
+    // A room caught mid-load, so the loading skeleton is reachable without a
+    // daemon. The clock is backdated past the delay: a preview has no request in
+    // flight to advance it, and a real start time would sit in the "nothing
+    // yet" window forever. The room is otherwise left without messages, which is
+    // the same thing to everything but the placeholder.
+    app.history_loads.insert(
+        "!aura-demo-random:matrix.org".to_string(),
+        crate::ui::HistoryLoad::Loading {
+            started: std::time::Instant::now()
+                - crate::ui::HISTORY_GHOST_DELAY
+                - std::time::Duration::from_millis(50),
+        },
+    );
 
     app.set_connection(Connection::Preview);
 
@@ -389,6 +411,35 @@ mod tests {
         assert!(
             app.messages("!aura-demo-random:matrix.org").is_none(),
             "the random room is left empty on purpose"
+        );
+    }
+
+    #[test]
+    fn a_preview_shows_a_room_caught_loading() {
+        // The skeleton is otherwise only reachable behind a daemon that is slow
+        // to answer, so the fixture keeps one room mid-load: a reviewer can see
+        // the loading state without waiting on a homeserver.
+        use crate::ui::test_util::buffer_text;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = previewed();
+        app.spinner_unicode = true;
+        assert!(app.select_room("!aura-demo-random:matrix.org"));
+        assert!(!app.has_history("!aura-demo-random:matrix.org"));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains('█'),
+            "the loading room draws its skeleton:\n{rendered}"
+        );
+        assert!(
+            app.is_animating(),
+            "and the open loading room keeps the frame ticking"
         );
     }
 

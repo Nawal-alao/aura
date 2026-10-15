@@ -6,12 +6,15 @@
 //! there is exactly one tree implementation and one set of tests for it.
 
 use crate::ui::compact;
+use crate::ui::panel::{self, Fill};
 use crate::ui::{App, Connection, Pane};
 use aura_core::{RoomKind, RoomSummary};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{List, ListItem, Paragraph};
+
+use super::model::PendingJoin;
 
 /// How deep the sidebar indents. Beyond this the tree still nests in order,
 /// but the indent stops growing: at 28% of the width a name has to stay
@@ -75,27 +78,26 @@ fn vim_number(index: usize) -> &'static str {
 pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
     let focused = app.pane == Pane::Rooms;
-
-    let border = if focused {
-        styles.focus_border
-    } else {
-        styles.normal_border
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(border)
-        .title(Span::styled(" rooms ", styles.muted))
-        .style(styles.surface);
+    let inner = panel::draw(frame, app, area, "rooms", focused, Fill::Surface);
 
     let rooms = app.view_rooms();
-    if rooms.is_empty() {
+    if rooms.is_empty() && app.pending_joins.is_empty() {
         let hint = match &app.connection {
             Connection::Offline(reason) => format!("no rooms\n\n{reason}"),
             _ => "no rooms".to_string(),
         };
-        frame.render_widget(Paragraph::new(hint).block(block).style(styles.faint), area);
+        frame.render_widget(Paragraph::new(hint).style(styles.faint), inner);
         return;
+    }
+
+    // Joins in flight sit above the list, not sorted into it: a room the reader
+    // just asked for has no id yet and no activity to be ordered by, and the top
+    // is where a new row is expected to appear. They are drawn as items so the
+    // block scrolls around them, but never carry the highlight -- `j`/`k` still
+    // walk rooms, and the cursor indexes rooms rather than lines.
+    let mut items: Vec<ListItem> = Vec::with_capacity(rooms.len() + app.pending_joins.len());
+    for join in &app.pending_joins {
+        items.push(joining_row(app, join));
     }
 
     // One item per drawn row: a room, plus a heading in front of every row that
@@ -103,7 +105,6 @@ pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
     // scrolling and highlight apply to them; the row's own position in `items`
     // is what the highlight points at, so the cursor and the vim digits keep
     // counting rooms rather than lines.
-    let mut items: Vec<ListItem> = Vec::with_capacity(rooms.len());
     let mut selected_row = None;
     for (index, room) in rooms.iter().enumerate() {
         if room.opens_block {
@@ -120,7 +121,6 @@ pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let list = List::new(items)
-        .block(block)
         .highlight_style(if focused {
             styles.selection_focused
         } else {
@@ -130,7 +130,7 @@ pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut state = ratatui::widgets::ListState::default();
     state.select(selected_row);
-    frame.render_stateful_widget(list, area, &mut state);
+    frame.render_stateful_widget(list, inner, &mut state);
 }
 
 fn room_item<'a>(app: &App, index: usize, room: &'a RoomSummary) -> ListItem<'a> {
@@ -192,6 +192,25 @@ fn room_item<'a>(app: &App, index: usize, room: &'a RoomSummary) -> ListItem<'a>
     }
 
     ListItem::new(Line::from(spans))
+}
+
+/// The row a join in flight occupies.
+///
+/// Dimmed and indented like a top-level room, with the spinner where a
+/// conversation's glyph would be. Dimmed because it is not yet a room the reader
+/// can open: there is no id behind the name until the homeserver answers.
+fn joining_row(app: &App, join: &PendingJoin) -> ListItem<'static> {
+    let styles = &app.styles;
+    let glyph = if app.animations {
+        crate::ui::spinner::frame(join.elapsed(), app.spinner_unicode)
+    } else {
+        crate::ui::spinner::still(app.spinner_unicode)
+    };
+    ListItem::new(Line::from(vec![
+        Span::styled("  ", styles.faint),
+        Span::styled(format!("{glyph} "), styles.accent),
+        Span::styled(format!("joining {}", join.room_or_alias), styles.faint),
+    ]))
 }
 
 #[cfg(test)]
