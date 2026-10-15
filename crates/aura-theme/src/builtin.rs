@@ -1,16 +1,22 @@
-//! Themes that ship with Aura itself.
+//! Themes compiled into the binary.
 //!
-//! Aura is deeply integrated with Omarchy, but it must be usable on any
-//! machine. On a non-Omarchy system there is no `colors.toml` to read, and the
-//! old behaviour was to fall back to a single hard-coded palette. Instead, Aura
-//! now carries two finished themes of its own -- a dark one and a light one,
-//! both built around burnt orange and terracotta -- so the app has a deliberate
-//! look on a plain install rather than a "default that happens to render".
+//! Aura can follow the active Omarchy theme, but it also has to look finished on
+//! a machine without Omarchy (plain Arch, another distro, CI). The themes here
+//! are that floor. They are not invented palettes: each one is a well-known
+//! colour scheme, copied from its published values, so the picker offers looks a
+//! reader may already know instead of variations on one author's taste. All of
+//! them are permissively licensed and none is bundled beyond these hex codes.
 //!
-//! They are written in the same `colors.toml` dialect Omarchy uses and resolved
-//! through the same [`Palette`] cascade as a live Omarchy theme, so every derived
-//! shade (surfaces, dividers, bright variants) is produced by one code path and
-//! the two sources cannot drift apart.
+//! They are written in `colors.toml` form and resolved through the very same
+//! cascade as a live Omarchy theme, so every derived shade -- surfaces, ANSI
+//! aliases, the muted floor -- is produced exactly the way the bar produces it.
+//!
+//! Where Omarchy ships the same scheme, the palette below is that file copied
+//! verbatim: `catppuccin-mocha` is Omarchy's `catppuccin`, `tokyo-night` its
+//! `tokyo-night`, `gruvbox-dark` its `gruvbox`, `nord` its `nord` and
+//! `catppuccin-latte` its `catppuccin-latte` and `hackerman` its `hackerman`.
+//! A reader who likes how Aura follows Omarchy therefore gets the identical
+//! look from the built-in.
 
 use crate::palette::Palette;
 use crate::theme::Theme;
@@ -29,12 +35,9 @@ pub struct Builtin {
 }
 
 impl Builtin {
-    /// Resolves the theme. The source is a compile-time constant that the tests
-    /// below parse, so a failure here is a programming error rather than
-    /// something a user can trigger.
+    /// Resolves the theme from its own published palette.
     pub fn theme(&self) -> Theme {
-        let palette = Palette::parse(self.source).expect("a built-in theme must parse");
-        Theme::from_palette(&palette)
+        Theme::from_palette(&self.palette())
     }
 
     /// The resolved palette, for callers that want raw keys.
@@ -43,119 +46,266 @@ impl Builtin {
     }
 }
 
-/// The dark theme: warm charcoal, burnt-orange accent, muted terracotta text.
-const BURNT_ORANGE: Builtin = Builtin {
-    slug: "burnt-orange",
-    name: "Burnt Orange",
-    description: "dark terracotta",
+/// Catppuccin Mocha: the soft, low-contrast dark theme used as Aura's default.
+/// Copied verbatim from Omarchy's `catppuccin` theme.
+const CATPPUCCIN_MOCHA: Builtin = Builtin {
+    slug: "catppuccin-mocha",
+    name: "Catppuccin Mocha",
+    description: "soft dark, pastel accents",
     source: r##"
 mode = "dark"
 
-background = "#1A1310"
-foreground = "#F4E4D4"
+accent = "#89b4fa"
+selection = "#45475a"
+muted = "#585b70"
 
-accent = "#E1763A"
-muted = "#8A6A56"
-selection = "#3A281F"
+background = "#1e1e2e"
+dark_background = "#161622"
+darker_background = "#101019"
+lighter_background = "#313244"
 
-red = "#E0614F"
-green = "#A7B565"
-yellow = "#E3A75A"
-blue = "#6FA3A0"
-magenta = "#C87F9B"
-cyan = "#7FB8B1"
+foreground = "#cdd6f4"
+dark_foreground = "#6c7086"
+light_foreground = "#bac2de"
+bright_foreground = "#cdd6f4"
+
+red = "#f38ba8"
+yellow = "#f9e2af"
+orange = "#f6b6ab"
+green = "#a6e3a1"
+cyan = "#94e2d5"
+blue = "#89b4fa"
+magenta = "#f5c2e7"
+brown = "#7b5b55"
+
+bright_red = "#f38ba8"
+bright_yellow = "#f9e2af"
+bright_green = "#a6e3a1"
+bright_cyan = "#94e2d5"
+bright_blue = "#89b4fa"
+bright_magenta = "#f5c2e7"
 "##,
 };
 
-/// The light theme: cream paper, deep terracotta accent, warm brown text.
-const TERRACOTTA: Builtin = Builtin {
-    slug: "terracotta",
-    name: "Terracotta",
-    description: "light cream",
+/// Tokyo Night: deep blue-grey ink with a bright azure accent.
+/// Copied verbatim from Omarchy's `tokyo-night` theme.
+const TOKYO_NIGHT: Builtin = Builtin {
+    slug: "tokyo-night",
+    name: "Tokyo Night",
+    description: "deep blue, azure accent",
+    source: r##"
+mode = "dark"
+
+accent = "#7aa2f7"
+selection = "#292e42"
+muted = "#414868"
+
+background = "#1a1b26"
+dark_background = "#13141c"
+darker_background = "#0e0e14"
+lighter_background = "#24283b"
+
+foreground = "#a9b1d6"
+dark_foreground = "#565f89"
+light_foreground = "#b4bee6"
+bright_foreground = "#c0caf5"
+
+red = "#f7768e"
+yellow = "#e0af68"
+orange = "#eb927b"
+green = "#9ece6a"
+cyan = "#449dab"
+blue = "#7aa2f7"
+magenta = "#ad8ee6"
+brown = "#75493d"
+
+bright_red = "#ff7a93"
+bright_yellow = "#ff9e64"
+bright_green = "#b9f27c"
+bright_cyan = "#0db9d7"
+bright_blue = "#7da6ff"
+bright_magenta = "#bb9af7"
+"##,
+};
+
+/// Gruvbox Dark: warm retro charcoal with a burnt-orange accent.
+/// Copied verbatim from Omarchy's `gruvbox` theme.
+const GRUVBOX_DARK: Builtin = Builtin {
+    slug: "gruvbox-dark",
+    name: "Gruvbox Dark",
+    description: "warm retro, orange accent",
+    source: r##"
+mode = "dark"
+
+accent = "#7daea3"
+selection = "#504945"
+muted = "#665c54"
+
+background = "#282828"
+dark_background = "#1e1e1e"
+darker_background = "#161616"
+lighter_background = "#3c3836"
+
+foreground = "#d4be98"
+dark_foreground = "#7c6f64"
+light_foreground = "#bdae93"
+bright_foreground = "#d4be98"
+
+red = "#ea6962"
+yellow = "#d8a657"
+orange = "#e1875c"
+green = "#a9b665"
+cyan = "#89b482"
+blue = "#7daea3"
+magenta = "#d3869b"
+brown = "#70432e"
+
+bright_red = "#ea6962"
+bright_yellow = "#d8a657"
+bright_green = "#a9b665"
+bright_cyan = "#89b482"
+bright_blue = "#7daea3"
+bright_magenta = "#d3869b"
+"##,
+};
+
+/// Nord: cool arctic blue-grey, muted frost accent.
+/// Copied verbatim from Omarchy's `nord` theme.
+const NORD: Builtin = Builtin {
+    slug: "nord",
+    name: "Nord",
+    description: "cool arctic blues",
+    source: r##"
+mode = "dark"
+
+accent = "#81a1c1"
+selection = "#434c5e"
+muted = "#4c566a"
+
+background = "#2e3440"
+dark_background = "#222730"
+darker_background = "#191c23"
+lighter_background = "#3b4252"
+
+foreground = "#d8dee9"
+dark_foreground = "#667080"
+light_foreground = "#adb5c4"
+bright_foreground = "#d8dee9"
+
+red = "#bf616a"
+yellow = "#ebcb8b"
+orange = "#d5967a"
+green = "#a3be8c"
+cyan = "#88c0d0"
+blue = "#81a1c1"
+magenta = "#b48ead"
+brown = "#6a4b3d"
+
+bright_red = "#bf616a"
+bright_yellow = "#ebcb8b"
+bright_green = "#a3be8c"
+bright_cyan = "#8fbcbb"
+bright_blue = "#81a1c1"
+bright_magenta = "#b48ead"
+"##,
+};
+
+/// Hackerman: near-black ink with a fluorescent green accent.
+/// Copied verbatim from Omarchy's `hackerman` theme.
+const HACKERMAN: Builtin = Builtin {
+    slug: "hackerman",
+    name: "Hackerman",
+    description: "near-black, neon green accent",
+    source: r##"
+mode = "dark"
+
+accent = "#82FB9C"
+selection = "#1f253a"
+muted = "#2d3450"
+
+background = "#0B0C16"
+dark_background = "#080910"
+darker_background = "#06060c"
+lighter_background = "#151828"
+
+foreground = "#ddf7ff"
+dark_foreground = "#6a6e95"
+light_foreground = "#b5c5db"
+bright_foreground = "#ddf7ff"
+
+red = "#50f872"
+yellow = "#50f7d4"
+orange = "#50f7a3"
+green = "#4fe88f"
+cyan = "#7cf8f7"
+blue = "#829dd4"
+magenta = "#86a7df"
+brown = "#287b51"
+
+bright_red = "#85ff9d"
+bright_yellow = "#a4ffec"
+bright_green = "#9cf7c2"
+bright_cyan = "#d1fffe"
+bright_blue = "#c4d2ed"
+bright_magenta = "#cddbf4"
+"##,
+};
+
+/// Catppuccin Latte: the light counterpart to Mocha, same pastel accents on a
+/// cool near-white page. Copied verbatim from Omarchy's `catppuccin-latte`.
+const CATPPUCCIN_LATTE: Builtin = Builtin {
+    slug: "catppuccin-latte",
+    name: "Catppuccin Latte",
+    description: "soft light, pastel accents",
     source: r##"
 mode = "light"
 
-background = "#FBF3EA"
-foreground = "#3A281F"
+accent = "#1e66f5"
+selection = "#ccd0da"
+muted = "#acb0be"
 
-accent = "#B5522A"
-muted = "#8A6A56"
-selection = "#EBD9CB"
+background = "#eff1f5"
+dark_background = "#e3e4e8"
+darker_background = "#d7d8dc"
+lighter_background = "#dce0e8"
 
-red = "#B5453A"
-green = "#6E7A3C"
-yellow = "#A9762A"
-blue = "#3E6B68"
-magenta = "#9A5A78"
-cyan = "#3F7B76"
+foreground = "#4c4f69"
+dark_foreground = "#9ca0b0"
+light_foreground = "#5c5f77"
+bright_foreground = "#4c4f69"
+
+red = "#d20f39"
+yellow = "#df8e1d"
+orange = "#d84e2b"
+green = "#40a02b"
+cyan = "#179299"
+blue = "#1e66f5"
+magenta = "#ea76cb"
+brown = "#6c2715"
+
+bright_red = "#d20f39"
+bright_yellow = "#df8e1d"
+bright_green = "#40a02b"
+bright_cyan = "#179299"
+bright_blue = "#1e66f5"
+bright_magenta = "#ea76cb"
 "##,
 };
 
-/// Deep ink and a mint accent. The palette is the four colours it was built
-/// from: `#212121` ink, `#323232` for recessed panels, `#0D7377` for the
-/// selection band, `#14FFEC` for everything that has to be seen.
-const MINT: Builtin = Builtin {
-    slug: "mint",
-    name: "Mint",
-    description: "dark mint teal",
-    source: r##"
-mode = "dark"
-
-background = "#212121"
-foreground = "#E6FAF5"
-
-accent = "#14FFEC"
-muted = "#7C9A94"
-selection = "#0D7377"
-
-darker_background = "#171717"
-dark_background = "#323232"
-
-red = "#FF7A66"
-green = "#8FE38F"
-yellow = "#EBD75F"
-blue = "#5FB4F0"
-magenta = "#DD8BF0"
-cyan = "#14FFEC"
-"##,
-};
-
-/// Dark blood-red, built from `#3D0000` ink, `#950101` mid and `#FF0000`
-/// accent. Its accent is the saturated `#FF0000`, so it is a look rather than
-/// a working tool: every accent-coloured element -- focus rings, key hints,
-/// the unread badge -- reads at the same intensity, which is the point.
-const CRIMSON: Builtin = Builtin {
-    slug: "crimson",
-    name: "Crimson",
-    description: "dark blood red",
-    source: r##"
-mode = "dark"
-
-background = "#3D0000"
-foreground = "#F7E3E3"
-
-accent = "#FF0000"
-muted = "#B07878"
-selection = "#950101"
-
-darker_background = "#2A0000"
-dark_background = "#520A0A"
-
-red = "#FF0000"
-green = "#9BC76B"
-yellow = "#E8C85A"
-blue = "#6FA8D8"
-magenta = "#DD8BD0"
-cyan = "#6FD8D0"
-"##,
-};
-
-/// Every theme compiled into the binary, in picker order.
-pub const BUILTINS: &[Builtin] = &[BURNT_ORANGE, TERRACOTTA, MINT, CRIMSON];
+/// Every theme compiled into the binary, in picker order: the dark schemes
+/// first, then the light one.
+pub const BUILTINS: &[Builtin] = &[
+    CATPPUCCIN_MOCHA,
+    TOKYO_NIGHT,
+    GRUVBOX_DARK,
+    NORD,
+    HACKERMAN,
+    CATPPUCCIN_LATTE,
+];
 
 /// The theme Aura falls back to when Omarchy is absent and the config asks to
 /// follow the system theme.
-pub const DEFAULT_SLUG: &str = BURNT_ORANGE.slug;
+pub const DEFAULT_SLUG: &str = CATPPUCCIN_MOCHA.slug;
 
 /// Looks up a built-in by slug.
 pub fn builtin(slug: &str) -> Option<&'static Builtin> {
@@ -202,6 +352,35 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_declares_the_full_shared_palette() {
+        // The picker promises the same set of roles on every theme. This guards
+        // against a source that quietly relies on a resolver fallback for a
+        // role another theme spells out.
+        for theme in BUILTINS {
+            let palette = theme.palette();
+            for key in [
+                "background",
+                "darker_background",
+                "foreground",
+                "muted",
+                "accent",
+                "red",
+                "green",
+                "yellow",
+                "blue",
+                "magenta",
+                "cyan",
+            ] {
+                assert!(
+                    palette.lookup(key).is_some(),
+                    "{} is missing {key}",
+                    theme.slug
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_builtin_is_legible_on_its_own_background() {
         for theme in BUILTINS {
             let resolved = theme.theme();
@@ -210,6 +389,12 @@ mod tests {
             assert!(
                 resolved.foreground.contrast_ratio(resolved.background) >= 4.5,
                 "{} body text is not readable",
+                theme.slug
+            );
+            // Secondary text has its own, lower floor, applied by the resolver.
+            assert!(
+                resolved.muted.contrast_ratio(resolved.background) >= 3.0,
+                "{} muted text is not readable",
                 theme.slug
             );
         }

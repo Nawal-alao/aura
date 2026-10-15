@@ -18,6 +18,11 @@ const MUTED_CONTRAST: f32 = 3.5;
 /// that "no rooms" or a clock never disappears into the background.
 const FAINT_CONTRAST: f32 = 2.2;
 
+/// Minimum WCAG contrast for active border (focus ring) against the background.
+/// WCAG AA requires 3:1 for UI components. We use 3.5 to match the muted floor
+/// and ensure borders are always clearly visible.
+const BORDER_CONTRAST: f32 = 3.5;
+
 /// Every colour role the UI references, resolved once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -67,6 +72,10 @@ pub struct Theme {
 
 impl Theme {
     /// Builds roles from a resolved palette.
+    ///
+    /// The theme's own published background is used as-is; the recessed
+    /// surfaces are derived from it so a panel always reads as a step off the
+    /// page rather than a flat mid grey the text cannot sit on.
     pub fn from_palette(palette: &Palette) -> Self {
         let background = palette.color_or("background", "bg", Rgb::new(0x0b, 0x0c, 0x16));
         let foreground = palette.color_or("foreground", "fg", Rgb::new(0xdd, 0xf7, 0xff));
@@ -81,17 +90,21 @@ impl Theme {
             .ensure_contrast(background, foreground, MUTED_CONTRAST);
         let selection = palette.color_or("selection", "muted", Rgb::new(0x1f, 0x25, 0x3a));
 
-        // A recessed surface, one step off the background. In a dark theme that
-        // is `darker_background`, which Omarchy derives by mixing toward black.
-        // In a light theme the same half-way mix collapses the warm background
-        // to a flat mid grey that text cannot sit on, so the recess is a much
-        // smaller step: enough to separate a panel from the page, never enough
-        // to fight the text drawn over it.
-        let surface = if palette.mode().is_light() {
-            background.mix(Rgb::BLACK, 0.08)
-        } else {
-            palette.color_or("darker_background", "dark_background", background)
-        };
+        // A recessed surface, one step off the background. A theme may name it
+        // outright; otherwise a dark theme uses `darker_background`, which
+        // Omarchy derives by mixing toward black. In a light theme the same
+        // half-way mix collapses the warm background to a flat mid grey that
+        // text cannot sit on, so the default recess is a much smaller step:
+        // enough to separate a panel from the page, never enough to fight the
+        // text drawn over it.
+        let surface = palette.lookup("surface").unwrap_or_else(|| {
+            if palette.mode().is_light() {
+                background.mix(Rgb::BLACK, 0.08)
+            } else {
+                palette.color_or("darker_background", "dark_background", background)
+            }
+        });
+        // surface_alt is a deeper recess for the composer and selected rows.
         let surface_alt = palette
             .color_or("dark_background", "muted", background)
             .mix(background, 0.5);
@@ -111,6 +124,8 @@ impl Theme {
         // otherwise get invisible white-on-white text.
         let badge_foreground = badge.readable_on();
 
+        let focus = accent.ensure_contrast(background, foreground, BORDER_CONTRAST);
+
         Self {
             mode: palette.mode(),
             background,
@@ -120,7 +135,7 @@ impl Theme {
             muted,
             faint,
             accent,
-            focus: accent,
+            focus,
             selection,
             selection_foreground: palette.color_or(
                 "selection_foreground",
@@ -156,26 +171,15 @@ impl Theme {
 }
 
 impl Default for Theme {
-    /// The fallback used when Omarchy is not present (plain Arch, other
-    /// distros, CI). Values follow the `hackerman` palette so the default
-    /// matches what the author sees daily.
+    /// The fallback used when nothing else names a theme (no config, no Omarchy
+    /// on the machine, corrupt files). It is Catppuccin Mocha, the same theme
+    /// the picker offers as [`crate::builtin::DEFAULT_SLUG`], so the code path
+    /// that never consults the built-ins still lands on a palette that was
+    /// chosen on purpose rather than an author's private one.
     fn default() -> Self {
-        let palette = Palette::parse(
-            r##"
-mode = "dark"
-accent = "#82FB9C"
-background = "#0B0C16"
-foreground = "#ddf7ff"
-muted = "#2d3450"
-selection = "#1f253a"
-red = "#50f872"
-green = "#4fe88f"
-blue = "#829dd4"
-"##,
-        )
-        .expect("the built-in fallback palette is valid");
-
-        Self::from_palette(&palette)
+        crate::builtin::builtin(crate::builtin::DEFAULT_SLUG)
+            .expect("the default slug names a built-in")
+            .theme()
     }
 }
 
@@ -214,7 +218,7 @@ blue = "#1a1a1a"
                 "mode = \"dark\"\naccent = \"#f0f0a0\"\nbackground = \"#101010\"\nforeground = \"#eeeeee\"\n",
             )
             .unwrap(),
-        );
+            );
         assert_eq!(pale.badge, Rgb::new(0xf0, 0xf0, 0xa0));
         assert_eq!(
             pale.badge_foreground,
@@ -273,7 +277,7 @@ blue = "#1a1a1a"
     fn default_fallback_is_self_consistent() {
         let theme = Theme::default();
         assert!(!theme.is_light());
-        assert_eq!(theme.accent, Rgb::new(0x82, 0xfb, 0x9c));
+        assert_eq!(theme.accent, Rgb::new(0x89, 0xb4, 0xfa));
         // Fallback text must stay readable on the background.
         assert!(theme.foreground.luminance() > theme.background.luminance());
         assert!(theme.muted.luminance() > theme.surface.luminance());

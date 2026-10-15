@@ -39,6 +39,9 @@ impl Mode {
     pub fn is_light(self) -> bool {
         self == Self::Light
     }
+    pub fn is_dark(self) -> bool {
+        self == Self::Dark
+    }
 }
 
 impl Palette {

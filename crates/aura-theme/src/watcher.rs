@@ -446,8 +446,8 @@ mod tests {
     fn choice_resolves_a_builtin_by_slug() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::rooted(dir.path());
-        let loaded = load_choice("burnt-orange", &paths);
-        assert_eq!(loaded.slug.as_deref(), Some("burnt-orange"));
+        let loaded = load_choice("nord", &paths);
+        assert_eq!(loaded.slug.as_deref(), Some("nord"));
         // A dark built-in, resolved to a real background even with no Omarchy.
         assert!(loaded.theme.background.luminance() < 0.5);
         assert!(loaded.palette.is_some());
@@ -551,14 +551,14 @@ mod tests {
         let paths = Paths::rooted(dir.path());
         // Must not panic, must return a usable theme.
         let theme = load(&paths);
-        assert_eq!(theme.accent, Rgb::new(0x82, 0xfb, 0x9c));
+        assert_eq!(theme.accent, Rgb::new(0x89, 0xb4, 0xfa));
     }
 
     #[test]
     fn falls_back_when_colours_are_corrupt() {
         let (_dir, paths) = fixture("broken", "this is not = = toml\n");
         let theme = load(&paths);
-        assert_eq!(theme.background, Rgb::new(0x0b, 0x0c, 0x16));
+        assert_eq!(theme.background, Rgb::new(0x1e, 0x1e, 0x2e));
     }
 
     #[test]
