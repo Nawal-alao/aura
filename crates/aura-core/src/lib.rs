@@ -9,10 +9,10 @@ pub mod ipc;
 pub mod state;
 
 pub use config::{
-    Config, ConfigError, config_path, keymap_path, session_path, socket_path, state_dir,
-    status_path, store_path,
+    Config, ConfigError, config_path, ensure_private_dir, ensure_state_dir, keymap_path,
+    session_path, socket_path, state_dir, status_path, store_path,
 };
 pub use state::{
     Command, CountsByRoom, Event, FocusUpdate, Phase, ReplyQuote, RoomCounts, RoomKind,
-    RoomSummary, Snapshot, Status, TimelineMessage,
+    RoomSummary, Snapshot, Status, SyncStep, TimelineMessage,
 };

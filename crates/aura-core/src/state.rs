@@ -46,6 +46,21 @@ pub struct RoomSummary {
     /// Text for the bar tooltip, pre-truncated so the widget stays cheap.
     #[serde(default)]
     pub preview: String,
+    /// The room's `m.room.topic`, empty when it has none. Pre-truncated by the
+    /// daemon: the info pane wraps what it is given and the bar never reads it.
+    #[serde(default)]
+    pub topic: String,
+    /// Joined member count, as the info pane reports it.
+    #[serde(default)]
+    pub members: u64,
+    /// Whether the room is encrypted, so the pane can say so without a crypto
+    /// lookup the TUI cannot perform.
+    #[serde(default)]
+    pub encrypted: bool,
+    /// Who may join, as a short label (`public`, `invite`, `knock`, ...) the
+    /// daemon resolves once. Empty when the room publishes no join rule.
+    #[serde(default)]
+    pub join_rule: String,
     /// Whether the room is an `m.space` container rather than a place where
     /// people talk.
     ///
@@ -101,6 +116,137 @@ pub enum RoomKind {
     LowPriority,
 }
 
+/// One room in a space's hierarchy, as the browser draws it.
+///
+/// A flat record with a [`SpaceRoom::parent`] link rather than a nested tree:
+/// the browser draws an indented list, and a flat list with a resolved depth is
+/// both what it draws and what survives a room whose parent the reader is not
+/// allowed to see (the parent field drops, and the room reads as a root).
+///
+/// Deliberately not a [`RoomSummary`]: this describes a room the reader may have
+/// no membership in at all, so it has no unread counts, kind or preview -- only
+/// what the hierarchy endpoint and the local store can say before joining.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceRoom {
+    pub room_id: String,
+    /// Display name, the alias, or the id when the room has no name at all.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_alias: Option<String>,
+    #[serde(default)]
+    pub num_joined_members: u64,
+    /// The room this one hangs under, when the hierarchy named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Nesting level: the space itself at `0`. Resolved by the daemon so the
+    /// tree has exactly one implementation, as with [`RoomSummary::depth`].
+    #[serde(default)]
+    pub depth: u8,
+    /// Whether the reader is already in the room.
+    #[serde(default)]
+    pub joined: bool,
+    /// Whether the room is itself a space, so the row draws as a container.
+    #[serde(default)]
+    pub is_space: bool,
+    /// The join rule verbatim (`public`, `restricted`, `knock`, …), for the row
+    /// to say how reachable the room is.
+    #[serde(default)]
+    pub join_rule: String,
+    /// Whether the room may be read without joining, which is the one thing
+    /// that decides if the preview can show messages later.
+    #[serde(default)]
+    pub world_readable: bool,
+}
+
+/// What the daemon can say about a room the reader has not joined.
+///
+/// A preview is asked for from the space browser, where the reader is already
+/// looking at rooms they are not in and wants to know whether one is worth
+/// joining. It is metadata only: the homeserver will describe a room to someone
+/// who has not joined it, but it will not hand over its history unless the
+/// reader is in it (see [`RoomPreview::world_readable`] for the one exception a
+/// server may honour, which this build does not fetch).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPreview {
+    pub room_id: String,
+    /// Display name, the alias, or the id when the room has no name at all.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_alias: Option<String>,
+    #[serde(default)]
+    pub num_joined_members: u64,
+    /// The join rule verbatim, as the browser prints it.
+    #[serde(default)]
+    pub join_rule: String,
+    /// Whether the room is itself a space, so the preview can say so.
+    #[serde(default)]
+    pub is_space: bool,
+    /// Whether the room's history is world-readable. The preview only reports
+    /// it: reading it still takes a join, so the panel says as much rather than
+    /// promising messages it cannot fetch.
+    #[serde(default)]
+    pub world_readable: bool,
+}
+
+/// The fine-grained step of the first synchronization, as the daemon
+/// reports it.
+///
+/// The coarse [`Phase`] answers "is the loop running"; this answers
+/// "what is it doing right now", which is what a first-sync screen
+/// shows. Every variant is a moment the daemon actually reaches in its
+/// own startup -- nothing here is a guess about how long a step takes
+/// or whether it happened.
+///
+/// The order is the order the daemon reaches them in, so a reader
+/// watching a fresh login sees them line up: the connection is opened,
+/// the encryption machinery is prepared, the account's keys are
+/// loaded, and only then do the rooms come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncStep {
+    /// The client is being built and the connection opened.
+    #[default]
+    Connecting,
+    /// The Olm machine is being initialized (the account's own device
+    /// keys and the crypto store).
+    PreparingEncryption,
+    /// The account's cross-signing keys are being loaded or set up.
+    LoadingKeys,
+    /// The first `/sync` is in flight, bringing the room list back.
+    FetchingRooms,
+    /// The first sync has landed; the loop is flowing.
+    Done,
+}
+
+impl SyncStep {
+    /// The one-line label the first-sync screen shows.
+    ///
+    /// Deliberately a method rather than a `Display` impl: the wording
+    /// is a UI concern and belongs beside the screen that draws it, not
+    /// in the protocol every consumer (including `aura status`) sees.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting…",
+            Self::PreparingEncryption => "preparing encryption…",
+            Self::LoadingKeys => "loading keys…",
+            Self::FetchingRooms => "fetching rooms…",
+            Self::Done => "synced",
+        }
+    }
+
+    /// True when the step is the default/connecting state.
+    ///
+    /// Used for `skip_serializing_if` so the field is omitted when it
+    /// carries no additional information beyond `Phase::Connecting`.
+    fn is_connecting(&self) -> bool {
+        matches!(self, Self::Connecting)
+    }
+}
+
 /// Where the daemon is, told by the daemon itself.
 ///
 /// The TUI used to guess: a blank room list with "connecting…" was ambiguous
@@ -136,6 +282,20 @@ pub struct Status {
     /// What the sync loop is doing right now.
     #[serde(default)]
     pub phase: Phase,
+    /// The fine-grained step of the first sync, when one is in flight.
+    ///
+    /// Only meaningful while `phase` is `Syncing` or `Connecting`; otherwise
+    /// the default `Connecting` is used. A reader that does not understand
+    /// this field (an older build) safely falls back to the coarse `Phase`.
+    #[serde(default, skip_serializing_if = "SyncStep::is_connecting")]
+    pub step: SyncStep,
+    /// Whether the local store already had rooms when the daemon started.
+    ///
+    /// A reload with a populated sqlite store is a "launch with cache" and
+    /// should show the cached rooms immediately; an empty store is a
+    /// first sync without cache and deserves the dedicated welcome screen.
+    #[serde(default)]
+    pub cached: bool,
     /// True while a TUI is attached and focused, which suppresses toasts.
     #[serde(default)]
     pub client_attached: bool,
@@ -191,6 +351,11 @@ pub struct Snapshot {
     pub revision: u64,
 }
 
+/// Serde helper: omit a `false` flag so the common request keeps its old bytes.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Commands sent to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -230,6 +395,14 @@ pub enum Command {
         #[serde(default)]
         via: Vec<String>,
     },
+    /// Stop waiting on a join that is still in flight.
+    ///
+    /// The homeserver call cannot be aborted once it is on the wire, so this
+    /// only tells the daemon not to act on the result: a join the reader called
+    /// off must not drag them into the room when it lands. The room is still
+    /// joined -- Matrix has no "un-join this request" -- and appears on the next
+    /// sync; the reader is simply not taken there.
+    CancelJoin { room_or_alias: String },
     /// Trigger a login / re-authentication flow.
     Relogin,
     /// Forget the saved session and stop syncing.
@@ -250,7 +423,29 @@ pub enum Command {
     /// Sent on room switch rather than once at startup: the daemon cannot know
     /// which room the user will read first, and backfilling every room of a
     /// hundred-room account on attach is a lot of traffic nobody asked for.
-    History { room_id: String },
+    History {
+        room_id: String,
+        /// Whether this continues an earlier load instead of starting one.
+        ///
+        /// The initial request loads the newest page; an older request pages
+        /// further back from where the last answer stopped. The daemon keeps the
+        /// pagination token per room, so the TUI only has to say which it wants.
+        #[serde(default, skip_serializing_if = "is_false")]
+        older: bool,
+    },
+    /// Load the hierarchy of a space the reader asked to browse.
+    ///
+    /// Answered with [`Event::SpaceHierarchy`] rather than folded into the
+    /// snapshot: a space's children are a network call of their own, often
+    /// hundreds of rooms, and none of it belongs in the status every client
+    /// parses on attach.
+    SpaceHierarchy { room_id: String },
+    /// Describe a room the reader has not joined, for the space browser.
+    ///
+    /// Answered with [`Event::RoomPreview`]: a room's name, topic, size and
+    /// join rule are a network call of their own, and asking the server about
+    /// one room is not the same traffic as walking a whole space.
+    RoomPreview { room_id: String },
     /// Annotate a message with an emoji.
     ///
     /// `key` is what the reader sees and what gets grouped in the row, so it is
@@ -301,11 +496,19 @@ pub enum Command {
     ///
     /// The TUI cannot fetch media on its own -- the access token lives in the
     /// daemon -- so it names the content and the daemon downloads it (decrypting
-    /// when the media is encrypted) and hands it to xdg-open.
+    /// when the media is encrypted) and hands it to the configured opener.
+    ///
+    /// `force` skips the confirmation step for a file the daemon considers
+    /// risky to open blind (HTML, SVG, an executable, a `.desktop` shortcut). A
+    /// first request with `force = false` comes back as
+    /// [`Event::MediaNeedsConfirmation`] instead of opening; the client asks the
+    /// reader and, if they agree, repeats the command with `force = true`.
     OpenMedia {
         mxc_uri: String,
         #[serde(default)]
         file_name: Option<String>,
+        #[serde(default)]
+        force: bool,
     },
     /// Ask the daemon for an attachment's bytes on disk, for inline display.
     ///
@@ -353,6 +556,29 @@ pub enum Command {
     /// The daemon never stores the key: it is used for this one call and
     /// dropped, so a stolen store is not a stolen recovery key.
     RecoveryRecover { key: String },
+    /// Finish setting up cross-signing, if the homeserver wants proof it is us.
+    ///
+    /// A homeserver that has kept cross-signing keys on record refuses to
+    /// replace them until the user proves their identity (UIA). The daemon
+    /// tries without a password first; when the server demands proof, the
+    /// password given here (if any) completes the exchange. Like the recovery
+    /// key, the password is used for this one call and dropped, never written
+    /// to the store or the log.
+    BootstrapCrossSigning {
+        #[serde(default)]
+        password: Option<String>,
+    },
+    /// Regenerate the cross-signing identity.
+    ///
+    /// A broken or phantom identity (keys the homeserver no longer holds, or a
+    /// local store that thinks it is set up when the server does not) cannot be
+    /// fixed by [`Command::BootstrapCrossSigning`], which no-ops once the store
+    /// believes the identity is complete. This makes a fresh identity: it deletes
+    /// the server-side key backup, uploads new cross-signing keys -- answering
+    /// the homeserver's interactive-auth demand with `password` -- and stores
+    /// them under the account's existing recovery key. Fallout: other sessions
+    /// of this account need to be verified again.
+    ResetIdentity { password: String },
 }
 
 /// The quoted half of a reply, carried on the row that answers it.
@@ -488,6 +714,26 @@ pub enum Event {
     /// same room: two clients disagreeing about which room is open is worse than
     /// a redundant room switch.
     OpenRoom { room_id: String },
+    /// A join the reader asked for is now on its way to the homeserver.
+    ///
+    /// Broadcast rather than answered, so every attached client shows the same
+    /// spinner instead of one screen looking frozen. Carries the alias the
+    /// reader typed, which is the only name the row has until the room resolves
+    /// to an id.
+    Joining { room_or_alias: String },
+    /// A join finished, naming the room it actually reached.
+    ///
+    /// The id, not only the alias: an alias resolves to a room the reader never
+    /// typed, and following them into it is what the join was for.
+    Joined {
+        room_or_alias: String,
+        room_id: String,
+    },
+    /// A join failed, with a line fit to show the reader.
+    JoinFailed {
+        room_or_alias: String,
+        reason: String,
+    },
     /// Sent to a client the moment it attaches, and in reply to
     /// [`Command::Snapshot`]. Carries the full state rather than a delta so a
     /// client never has to reconstruct it from the events it happened to miss.
@@ -562,6 +808,51 @@ pub enum Event {
         room_id: String,
         messages: Vec<TimelineMessage>,
     },
+    /// A history fetch failed, with a line fit to show the reader.
+    ///
+    /// Answered to the client that asked, like [`Event::History`]: the request
+    /// was that reader's room switch, and a failure belongs to the timeline they
+    /// are staring at rather than to every attached window. Without it a failed
+    /// load would leave the skeleton on screen forever, because the socket only
+    /// reports a command error when the session itself is gone.
+    HistoryFailed { room_id: String, reason: String },
+    /// Older messages for one room, oldest first, in reply to an
+    /// [`Command::History`] with `older` set.
+    ///
+    /// Separate from [`Event::History`] because the two are handled very
+    /// differently: the first answer replaces a skeleton and moves the cursor to
+    /// the newest row, while a page is prepended to what is already on screen and
+    /// must leave the reader's place untouched. `more` says whether another
+    /// request from the top of this page would find anything older.
+    HistoryPage {
+        room_id: String,
+        messages: Vec<TimelineMessage>,
+        more: bool,
+    },
+    /// The rooms of a space, answering [`Command::SpaceHierarchy`].
+    ///
+    /// Sent to every attached client rather than only the one that asked, for
+    /// the same reason a join is broadcast: two windows pointed at the same
+    /// space should show the same tree, and the one that did not ask would
+    /// otherwise keep a stale spinner. `room_id` names the space so a client
+    /// browsing a different one can ignore a reply it no longer wants.
+    SpaceHierarchy {
+        room_id: String,
+        rooms: Vec<SpaceRoom>,
+    },
+    /// A hierarchy fetch failed, with a line fit to show the reader.
+    SpaceHierarchyFailed { room_id: String, reason: String },
+    /// A room preview, answering [`Command::RoomPreview`].
+    ///
+    /// Broadcast rather than answered so every window pointed at the same space
+    /// shows the same panel; `room_id` names the room so a client that moved on
+    /// can drop a preview it no longer wants.
+    RoomPreview {
+        room_id: String,
+        preview: RoomPreview,
+    },
+    /// A preview fetch failed, with a line fit to show the reader.
+    RoomPreviewFailed { room_id: String, reason: String },
     /// An attachment asked for with [`Command::FetchMedia`] is on disk.
     ///
     /// The path is on the same machine as the client -- the socket is a Unix
@@ -577,6 +868,22 @@ pub enum Event {
     /// Sent rather than left to time out so the TUI can stop showing a spinner
     /// for an attachment that is never going to arrive.
     MediaFailed { mxc_uri: String, reason: String },
+    /// An attachment is downloaded but was not opened because its type asks for
+    /// confirmation first.
+    ///
+    /// The daemon refuses to hand HTML, SVG, executables and `.desktop`
+    /// shortcuts to the opener without the reader's word, because the opener
+    /// resolves the file through the desktop's MIME database and can end up
+    /// running it. The client shows a confirmation and, if accepted, repeats
+    /// [`Command::OpenMedia`] with `force = true`.
+    MediaNeedsConfirmation {
+        mxc_uri: String,
+        /// The downloaded file, already on disk, so a confirmed open does not
+        /// fetch it a second time.
+        path: String,
+        #[serde(default)]
+        file_name: Option<String>,
+    },
     /// Where key backup and recovery stand, answering [`Command::RecoveryStatus`].
     RecoveryStatus {
         /// Secret storage is set up and this client holds the secrets it needs
@@ -595,6 +902,11 @@ pub enum Event {
     RecoveryDone { message: String },
     /// A recovery action failed, with the reason.
     RecoveryFailed { reason: String },
+    /// Cross-signing is set up (or already was), from
+    /// [`Command::BootstrapCrossSigning`].
+    CrossSigningDone { message: String },
+    /// Cross-signing could not be set up, with the reason.
+    CrossSigningFailed { reason: String },
 }
 
 /// Key used to suppress self-notifications without leaking ids into the log.
@@ -719,6 +1031,138 @@ mod tests {
         let event: Event =
             serde_json::from_str(r##"{"event":"sync-error","message":"boom"}"##).unwrap();
         assert!(matches!(event, Event::SyncError { .. }));
+    }
+
+    /// The join's whole conversation with the TUI is three events and one
+    /// command, and their tags are what the TUI matches on. Written out rather
+    /// than round-tripped so a rename that would silently stop a spinner, or an
+    /// error line, is caught here.
+    #[test]
+    fn the_join_states_are_tagged() {
+        let cancel = serde_json::to_string(&super::Command::CancelJoin {
+            room_or_alias: "#general:example.com".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            cancel,
+            r##"{"cmd":"cancel-join","room_or_alias":"#general:example.com"}"##
+        );
+
+        for (line, tag) in [
+            (
+                r##"{"event":"joining","room_or_alias":"#g:example.com"}"##,
+                "joining",
+            ),
+            (
+                r##"{"event":"joined","room_or_alias":"#g:example.com","room_id":"!r:example.com"}"##,
+                "joined",
+            ),
+            (
+                r##"{"event":"join-failed","room_or_alias":"#g:example.com","reason":"no such room"}"##,
+                "join-failed",
+            ),
+        ] {
+            let event: Event = serde_json::from_str(line).unwrap();
+            let again = serde_json::to_string(&event).unwrap();
+            assert_eq!(again, line, "the {tag} event round-trips unchanged");
+        }
+    }
+
+    /// The space browser's one request and its two answers, tagged so a rename
+    /// that would strand a spinner or drop a tree is caught here.
+    #[test]
+    fn the_space_hierarchy_is_tagged() {
+        let ask = serde_json::to_string(&super::Command::SpaceHierarchy {
+            room_id: "!s:example.com".to_string(),
+        })
+        .unwrap();
+        assert_eq!(ask, r##"{"cmd":"space-hierarchy","room_id":"!s:example.com"}"##);
+
+        let event: Event = serde_json::from_str(
+            r##"{"event":"space-hierarchy","room_id":"!s:example.com","rooms":[]}"##,
+        )
+        .unwrap();
+        assert!(matches!(event, Event::SpaceHierarchy { .. }));
+
+        let failed: Event = serde_json::from_str(
+            r##"{"event":"space-hierarchy-failed","room_id":"!s:example.com","reason":"boom"}"##,
+        )
+        .unwrap();
+        assert!(matches!(failed, Event::SpaceHierarchyFailed { .. }));
+    }
+
+    #[test]
+    fn a_space_room_round_trips_with_its_optional_fields_gone() {
+        // The bar and the daemon disagree about who has a topic, an alias or a
+        // parent; a room without them must still parse rather than fail the
+        // whole tree.
+        let parsed: super::SpaceRoom = serde_json::from_str(
+            r##"{"room_id":"!r:example.com","name":"General","num_joined_members":3}"##,
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "General");
+        assert_eq!(parsed.num_joined_members, 3);
+        assert_eq!(parsed.topic, None);
+        assert_eq!(parsed.parent, None);
+        assert_eq!(parsed.depth, 0);
+        assert!(!parsed.joined);
+        assert!(!parsed.is_space);
+    }
+
+    /// The preview's request and its two answers, tagged so a rename that would
+    /// strand the browser on a spinner is caught here.
+    #[test]
+    fn the_room_preview_is_tagged() {
+        let ask = serde_json::to_string(&super::Command::RoomPreview {
+            room_id: "!r:example.com".to_string(),
+        })
+        .unwrap();
+        assert_eq!(ask, r##"{"cmd":"room-preview","room_id":"!r:example.com"}"##);
+
+        let event: Event = serde_json::from_str(
+            r##"{"event":"room-preview","room_id":"!r:example.com","preview":{"room_id":"!r:example.com","name":"General","num_joined_members":3}}"##,
+        )
+        .unwrap();
+        match event {
+            Event::RoomPreview { room_id, preview } => {
+                assert_eq!(room_id, "!r:example.com");
+                assert_eq!(preview.name, "General");
+                assert_eq!(preview.num_joined_members, 3);
+                assert_eq!(preview.topic, None);
+                assert_eq!(preview.join_rule, "");
+                assert!(!preview.is_space);
+                assert!(!preview.world_readable);
+            }
+            other => panic!("expected a room preview, got {other:?}"),
+        }
+
+        let failed: Event = serde_json::from_str(
+            r##"{"event":"room-preview-failed","room_id":"!r:example.com","reason":"boom"}"##,
+        )
+        .unwrap();
+        assert!(matches!(failed, Event::RoomPreviewFailed { .. }));
+    }
+
+    #[test]
+    fn a_failed_history_fetch_carries_its_reason() {
+        // A history command that fails is answered rather than closing the
+        // session, so the reason has to survive the wire for the timeline to show
+        // it with a retry instead of a skeleton that never stops.
+        let json = serde_json::to_string(&super::Event::HistoryFailed {
+            room_id: "!a:matrix.org".to_string(),
+            reason: "network down".to_string(),
+        })
+        .unwrap();
+        assert!(
+            json.starts_with(r#"{"event":"history-failed","room_id":"!a:matrix.org","reason":"#),
+            "{json}"
+        );
+
+        let Event::HistoryFailed { room_id, reason } = serde_json::from_str(&json).unwrap() else {
+            panic!("expected a history failure");
+        };
+        assert_eq!(room_id, "!a:matrix.org");
+        assert_eq!(reason, "network down");
     }
 
     #[test]

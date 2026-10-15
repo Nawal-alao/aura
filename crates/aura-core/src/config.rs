@@ -1,8 +1,8 @@
 //! Configuration.
 //!
-//! One account, per the project's scope decision: `matrix.org` only. The file
-//! is TOML under `~/.config/aura/config.toml`, but every field has a default so
-//! an empty (or absent) file still runs.
+//! One account at a time. Any Matrix homeserver works; `matrix.org` is only the
+//! default. The file is TOML under `~/.config/aura/config.toml`, but every field
+//! has a default so an empty (or absent) file still runs.
 
 use std::path::{Path, PathBuf};
 
@@ -57,6 +57,28 @@ pub fn store_path() -> PathBuf {
     state_dir().join("store.db")
 }
 
+/// Creates `dir` and its parents, leaving the leaf at mode `0700` on Unix.
+///
+/// The state directory holds device keys and message history, so it is kept
+/// owner-only rather than at the umask default. Existing modes are not widened:
+/// `set_permissions` only ever narrows the leaf, and a directory that is already
+/// `0700` is left as it is. Best effort, because a failure here should surface
+/// from the caller's own I/O, not from a permissions tweak.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Creates the state directory if it is missing.
+pub fn ensure_state_dir() -> std::io::Result<()> {
+    ensure_private_dir(&state_dir())
+}
+
 /// Login tokens, written once by `aura login` and read by the daemon.
 ///
 /// The SDK persists sync state and device keys in the sqlite store, but **not**
@@ -78,31 +100,51 @@ pub fn status_path() -> PathBuf {
     state_dir().join("status.json")
 }
 
-/// Unix socket the TUI connects to.
+/// Unix socket the TUI connects to, and the lock beside it.
+///
+/// `$XDG_RUNTIME_DIR` when it is set: a per-session directory that is already
+/// `0700`. Without one — a daemon started outside a login session — the socket
+/// goes under a private `run/` directory beside the state, which Aura creates
+/// `0700`, rather than a predictable name in the world-writable `/tmp`.
 pub fn socket_path() -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(|| state_dir().join("run"));
     runtime.join("aura.sock")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Only `https://matrix.org` is supported for now.
+    /// The homeserver to log in to. Any Matrix homeserver works; the default is
+    /// `https://matrix.org`.
     pub homeserver: String,
-    /// User id used to offer the right identity on first login.
+    /// The matrix id to offer at login.
+    ///
+    /// `aura login` uses it as the prompt's default when `--user` is absent, and
+    /// the TUI's login screen opens with it filled in. Optional: with none set,
+    /// the prompt starts empty and the TUI prefills from the last account it saw.
     pub username: Option<String>,
     /// Device name shown in the session list of other clients.
     pub device_name: String,
 
-    /// Log only rooms the user is currently in. Reduces notification noise.
+    /// Whether a notification is suppressed while its room is on screen.
+    ///
+    /// Off by default: a reader who is looking at the room has already seen the
+    /// message, and a toast on top of it is noise. Turned on, the daemon still
+    /// notifies unless the room is the one the TUI is focused on.
     pub notify_in_active_room: bool,
-    /// Seconds a desktop toast stays up. `0` means "never expire".
+    /// How long a notification stays on screen, in milliseconds.
+    ///
+    /// `0` means "never expire", which is what the notification server's own
+    /// default asks for. Passed to the notification helper as its expiry.
     pub notify_timeout_ms: i64,
 
-    /// Write `status.json` for the bar widget.
+    /// Whether the daemon writes `status.json` for the Omarchy bar widget.
+    ///
+    /// On by default; turn it off to keep the state directory free of the file
+    /// on a machine that does not run the widget.
     pub publish_status: bool,
 
     /// Show a link's destination domain beside its label.
@@ -121,15 +163,20 @@ pub struct Config {
     #[serde(default = "default_link_opener")]
     pub link_opener: String,
 
-    /// Shell to run for command-mode actions (`:!cmd`).
-    pub shell: String,
+    /// The program that opens attachments (media).
+    ///
+    /// Defaults to `xdg-open`. Some file types (HTML, SVG, executables,
+    /// `.desktop` files) are not opened automatically; they require explicit
+    /// confirmation.
+    #[serde(default = "default_media_opener")]
+    pub media_opener: String,
 
     /// Which theme to draw with.
     ///
     /// `"auto"` (the default) follows the active Omarchy theme and falls back to
     /// Aura's own dark theme on a machine without Omarchy. A built-in slug
-    /// (`"burnt-orange"`, `"terracotta"`) pins that theme regardless of the
-    /// system. `"omarchy"` is an explicit "follow the system".
+    /// (for example `"catppuccin-mocha"`, `"gruvbox-dark"`) pins that theme
+    /// regardless of the system. `"omarchy"` is an explicit "follow the system".
     #[serde(default = "default_theme")]
     pub theme: String,
 
@@ -144,6 +191,54 @@ pub struct Config {
     /// What colour the reply's glyphs take: `"sender"` or `"muted"`.
     #[serde(default = "default_reply_glyph_colour")]
     pub reply_glyph_colour: String,
+
+    /// Whether actions in flight and placeholders animate.
+    ///
+    /// The spinner on a join, the loading skeleton's shimmer and the welcome
+    /// banner's sweep all redraw without new data, so they are what a reader on
+    /// a slow link or a low-power machine might want to hold still. On by
+    /// default: a join is a network call that can take seconds, and a screen
+    /// with no movement on it reads as a key that did nothing.
+    #[serde(default = "default_true")]
+    pub animations: bool,
+
+    /// Whether the first-sync welcome banner is shown.
+    ///
+    /// The banner is the short ASCII art with the sync steps underneath,
+    /// shown only on a fresh login (no local cache). It disappears as soon
+    /// as the first rooms arrive. On by default; turn off for a quieter
+    /// startup on machines where the visual is not wanted.
+    #[serde(default = "default_true")]
+    pub sync_banner: bool,
+
+    /// Timeout for the first sync, in seconds.
+    ///
+    /// If the initial `/sync` takes longer than this, the welcome screen
+    /// replaces the spinner with a clear error message and a retry key.
+    /// Zero means no timeout (the sync runs indefinitely).
+    #[serde(default = "default_sync_timeout")]
+    pub sync_timeout_s: u64,
+
+    /// Replace ambiguous-width symbols with ASCII equivalents.
+    ///
+    /// Some terminals render emoji, variation selectors, zero-width joiners
+    /// and other symbols at inconsistent widths, which shifts the rest of
+    /// the line. When enabled, these are normalized to safe ASCII
+    /// representations before drawing. Off by default: most modern
+    /// terminals handle them correctly, and the replacement changes the
+    /// visual.
+    #[serde(default)]
+    pub ascii_icons: bool,
+
+    /// Draw the body panels without borders.
+    ///
+    /// When enabled the room list, timeline and room info pane drop their
+    /// borders and are told apart by their recessed surface colour, a one-column
+    /// inner margin and a quiet vertical rule where the surfaces do not
+    /// separate on their own. Overlay windows keep their borders. Off by
+    /// default.
+    #[serde(default)]
+    pub frameless: bool,
 }
 
 impl Default for Config {
@@ -157,10 +252,15 @@ impl Default for Config {
             publish_status: true,
             link_domain_hint: true,
             link_opener: default_link_opener(),
-            shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
+            media_opener: default_media_opener(),
             theme: default_theme(),
             reply_glyph: default_reply_glyph(),
             reply_glyph_colour: default_reply_glyph_colour(),
+            animations: true,
+            sync_banner: true,
+            sync_timeout_s: default_sync_timeout(),
+            ascii_icons: false,
+            frameless: false,
         }
     }
 }
@@ -178,6 +278,10 @@ fn default_reply_glyph() -> String {
 
 fn default_reply_glyph_colour() -> String {
     "sender".to_string()
+}
+
+fn default_sync_timeout() -> u64 {
+    60
 }
 
 /// Which glyph opens a quoted message, and the rail that carries a long one
@@ -289,6 +393,33 @@ fn first_locale() -> Option<String> {
         .map(|value| value.trim().to_owned())
 }
 
+/// Whether this terminal's locale can draw UTF-8 glyphs.
+///
+/// The spinner and the reply glyph both need the same answer, and the rule is
+/// subtle enough (three variables, a POSIX default) that it lives in one place
+/// rather than being spelled twice.
+pub fn terminal_is_utf8() -> bool {
+    locale_is_utf8(first_locale().as_deref())
+}
+
+/// True when the terminal advertises 24-bit ("truecolor") support.
+///
+/// The shimmer and every theme colour are drawn as `Color::Rgb`, which needs a
+/// truecolor terminal to land exactly. The check is the conventional one:
+/// `COLORTERM` naming `truecolor` or `24bit`, or a `TERM` that carries the same
+/// words. A terminal that does not advertise it still gets the UI, just without
+/// the moving highlight -- a silent mis-render is worse than a still frame.
+pub fn terminal_is_truecolor() -> bool {
+    let names_truecolor = |value: &std::ffi::OsStr| {
+        let value = value.to_string_lossy().to_ascii_lowercase();
+        value.contains("truecolor") || value.contains("24bit")
+    };
+    if std::env::var_os("COLORTERM").is_some_and(|value| names_truecolor(&value)) {
+        return true;
+    }
+    std::env::var_os("TERM").is_some_and(|value| names_truecolor(&value))
+}
+
 /// True when `locale` names a UTF-8 encoding.
 ///
 /// Matches the spellings a `locale` command actually prints: `en_US.UTF-8`,
@@ -303,6 +434,12 @@ fn locale_is_utf8(locale: Option<&str>) -> bool {
     locale.contains("utf-8") || locale.contains("utf8")
 }
 
+/// Returns the first command from env var, else fallback.
+fn first_command_from_env(var: &str, fallback: &str) -> String {
+    std::env::var(var).unwrap_or_else(|_| fallback.to_string())
+}
+
+
 /// Both link options want to be on unless the reader turned them off, so the
 /// default has to live in a function: `#[serde(default)]` on a `bool` alone
 /// would make an absent key read as `false`, which is the safe-looking answer
@@ -314,7 +451,11 @@ fn default_true() -> bool {
 /// The opener the desktop already uses, falling back to `xdg-open` for a
 /// terminal started outside a session.
 fn default_link_opener() -> String {
-    std::env::var("BROWSER").unwrap_or_else(|_| "xdg-open".to_string())
+    first_command_from_env("BROWSER", "xdg-open")
+}
+
+fn default_media_opener() -> String {
+    first_command_from_env("BROWSER", "xdg-open")
 }
 
 impl Config {
@@ -342,6 +483,11 @@ impl Config {
     /// call site.
     fn sanitised(mut self) -> Self {
         self.notify_timeout_ms = self.notify_timeout_ms.max(0);
+        // A username of only spaces is a key someone set to nothing; treat it as
+        // absent so the prompt default is not a blank-looking prefill.
+        if self.username.as_ref().is_some_and(|name| name.trim().is_empty()) {
+            self.username = None;
+        }
         if self.device_name.trim().is_empty() {
             self.device_name = "aura".to_string();
         }
@@ -350,6 +496,14 @@ impl Config {
         }
         if self.theme.trim().is_empty() {
             self.theme = default_theme();
+        }
+        // A blank opener would make `Command::new("")` fail at the worst moment
+        // (the reader asked to open something); fall back to the desktop default.
+        if self.link_opener.trim().is_empty() {
+            self.link_opener = default_link_opener();
+        }
+        if self.media_opener.trim().is_empty() {
+            self.media_opener = default_media_opener();
         }
         // A typo in either reply key would silently fall back to the default,
         // which is indistinguishable from a reader who never set it. Normalising
@@ -465,13 +619,45 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "device_name = \"aura-tui\"\npublish_status = false\nnotify_timeout_ms = 2500\n",
+            "device_name = \"aura-tui\"\npublish_status = false\nnotify_timeout_ms = 2500\nnotify_in_active_room = true\nusername = \"@ana:matrix.org\"\nlink_opener = \"firefox\"\nmedia_opener = \"mpv\"\n",
         )
         .unwrap();
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.device_name, "aura-tui");
         assert!(!config.publish_status);
         assert_eq!(config.notify_timeout_ms, 2500);
+        assert!(config.notify_in_active_room);
+        assert_eq!(config.username.as_deref(), Some("@ana:matrix.org"));
+        assert_eq!(config.link_opener, "firefox");
+        assert_eq!(config.media_opener, "mpv");
+    }
+
+    #[test]
+    fn a_blank_opener_falls_back_to_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "link_opener = \"  \"\nmedia_opener = \"\"\n").unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert!(!config.link_opener.trim().is_empty());
+        assert!(!config.media_opener.trim().is_empty());
+    }
+
+    #[test]
+    fn a_blank_username_is_treated_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "username = \"   \"\n").unwrap();
+        assert!(Config::load_from(&path).unwrap().username.is_none());
+    }
+
+    /// The `shell` key used to be parsed and never read; a file that still
+    /// carries it is now a loud unknown-key error rather than a silent no-op.
+    #[test]
+    fn the_removed_shell_key_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "shell = \"/bin/bash\"\n").unwrap();
+        assert!(Config::load_from(&path).is_err());
     }
 
     #[test]
@@ -516,6 +702,19 @@ mod tests {
         assert_eq!(config.theme, "auto");
     }
 
+    /// Animations are on unless the reader says otherwise: an absent key is a
+    /// machine that wants the default spinner, and only an explicit `false`
+    /// holds it still.
+    #[test]
+    fn animations_default_to_on_and_can_be_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.toml");
+        assert!(Config::load_from(&absent).unwrap().animations);
+
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "animations = false\n").unwrap();
+        assert!(!Config::load_from(&path).unwrap().animations);
+    }
     #[test]
     fn a_blank_theme_is_repaired_to_the_default() {
         let dir = tempfile::tempdir().unwrap();
