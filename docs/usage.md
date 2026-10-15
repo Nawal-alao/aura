@@ -26,7 +26,8 @@ aura login [--user <mxid>] [--password-stdin] [--homeserver <url>]
 ```
 
 - `--user` / `-u` — the Matrix ID, e.g. `@you:matrix.org` (required if stdin is
-  not a terminal; otherwise prompted).
+  not a terminal; otherwise prompted, prefilled with the configured `username` so
+  a bare Enter accepts it).
 - `--password-stdin` — read the password from stdin instead of prompting. This is
   what makes login scriptable without putting the password in `argv`, where every
   process on the machine could read it out of `/proc`.

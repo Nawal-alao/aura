@@ -43,7 +43,7 @@ frameless = false
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `homeserver` | string | `https://matrix.org` | The homeserver to log in to. Any Matrix homeserver works; `aura login --homeserver <url>` overrides it for one login without editing this file. |
-| `username` | string? | unset | Matrix user id (e.g. `@alice:example.org`). `aura login` prompts for it when `--user` is absent and no default is set; the TUI login screen prefills from the daemon's last account. |
+| `username` | string? | unset | Matrix user id (e.g. `@alice:example.org`). `aura login` prompts for it when `--user` is absent, prefilled with this value so a bare Enter accepts it; the TUI login screen prefills from the daemon's last account. |
 | `device_name` | string | `aura` | The device name other clients see in the session list. |
 | `notify_in_active_room` | bool | `false` | If true, keep sending notifications for the room currently focused by a TUI; otherwise that room is quiet while the TUI is attached. |
 | `notify_timeout_ms` | int | `5000` | How long desktop notifications stay on screen, in ms (0 means never expires). Passed to the helper with a fallback to `notify-send`. |
