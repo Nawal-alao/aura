@@ -69,6 +69,16 @@ pub struct RoomSummary {
     /// rules as any other room. What differs is what the sidebar draws.
     #[serde(default)]
     pub is_space: bool,
+    /// The spaces this room is listed under, best candidate first.
+    ///
+    /// Published rather than derived in the TUI because only the daemon can
+    /// see both edge directions: the room's own verified `m.space.parent`
+    /// events come first, then the fallback filled from the spaces'
+    /// `m.space.child` lists (see `rooms::apply_child_edges`). Only parents
+    /// that survived the room cap are listed, so the info pane agrees with the
+    /// sidebar tree rather than naming a space that was never drawn.
+    #[serde(default)]
+    pub spaces: Vec<String>,
     /// Nesting level in the sidebar tree: `0` is top level, `1` sits directly
     /// under a space, and so on.
     ///
@@ -114,6 +124,66 @@ pub enum RoomKind {
     Direct,
     Group,
     LowPriority,
+}
+
+/// Who may find and join a room, as the create dialog offers it.
+///
+/// Reduced to the two shapes a reader can ask for directly. The homeserver's
+/// other join rules (`knock`, `restricted`) are outcomes of a room's own
+/// configuration and membership, not something `createRoom` is given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoomVisibility {
+    /// `visibility: private` -- invited people only, and the room is not in the
+    /// public directory.
+    #[default]
+    Private,
+    /// `visibility: public` -- listed in the directory, joinable by anyone who
+    /// finds it. Also the only shape an alias is legal for.
+    Public,
+}
+
+/// A room creation, as the create dialog collects it.
+///
+/// A record rather than seven inline fields on [`Command::CreateRoom`] for the
+/// same reason [`FocusUpdate`] is one: the request is built in one layer and
+/// validated in another, and a named type can cross that line without a call
+/// site having to grow.
+///
+/// Not trusted to be well-formed: an empty name, an unparseable invitee, or an
+/// alias on a private room is refused by the daemon rather than sent, because a
+/// half-created room the reader cannot see is worse than a rejection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRoom {
+    /// Display name for `m.room.name`. Required: an unnamed room is a raw id in
+    /// the sidebar, which is exactly what the dialog exists to avoid.
+    pub name: String,
+    /// Create an `m.space` container rather than a conversation room.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub space: bool,
+    /// Invite-only, or listed in the directory.
+    #[serde(default)]
+    pub visibility: RoomVisibility,
+    /// Localpart for `room_alias_name`. Only legal on a public room: the
+    /// daemon refuses it anywhere else rather than creating a room whose alias
+    /// silently never resolves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// `m.room.topic`, when the reader wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Space to file the new room under. Written as an `m.space.child` on the
+    /// parent plus a matching `m.space.parent` on the child, so the nesting
+    /// survives a client that only reads one of the two directions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// People to invite, as user ids.
+    ///
+    /// Malformed ones are refused whole rather than dropped: inviting three of
+    /// four people silently is a surprise the reader cannot undo from the
+    /// dialog.
+    #[serde(default)]
+    pub invitees: Vec<String>,
 }
 
 /// One room in a space's hierarchy, as the browser draws it.
@@ -377,8 +447,34 @@ pub enum Command {
     /// the daemon rather than sent as an empty room message, which some servers
     /// reject and no user ever means.
     Send { room_id: String, body: String },
-    /// Hide rooms from the room list without leaving them.
-    Leave { room_id: String },
+    /// Leave a room, and optionally forget it as well.
+    ///
+    /// Leaving is the membership change; forgetting is what makes the room stop
+    /// existing for this account. The two are chained in one command rather than
+    /// offered separately because the published room list drops left rooms on
+    /// the very next publish (`rooms::summarise` filters them), so a standalone
+    /// forget would have nothing left to target by the time the reader reached
+    /// for it.
+    Leave {
+        room_id: String,
+        /// Also forget the room once the leave has been accepted, so it cannot
+        /// reappear from the user's rooms on the next sync.
+        #[serde(default, skip_serializing_if = "is_false")]
+        forget: bool,
+    },
+    /// Create a room, or an `m.space` container when [`CreateRoom::space`] is
+    /// set.
+    ///
+    /// One command for both because everything else about them is the same
+    /// request: a space is a room whose `m.room.create` carries
+    /// `type: m.space`, and the dialog's only other difference is what it does
+    /// with the result.
+    CreateRoom(CreateRoom),
+    /// Invite someone to a room the reader is in.
+    ///
+    /// The daemon validates the user id rather than trusting the dialog, for
+    /// the same reason [`Command::Join`] does.
+    Invite { room_id: String, user_id: String },
     /// Join a room by its alias or id.
     ///
     /// `room_or_alias` is what the reader typed: `#general:example.com`,
@@ -734,6 +830,24 @@ pub enum Event {
         room_or_alias: String,
         reason: String,
     },
+    /// A room the reader asked for now exists.
+    ///
+    /// Broadcast rather than answered, for the same reason [`Event::Joined`]
+    /// is: every attached TUI should offer the new room, not just the one whose
+    /// dialog happened to be open.
+    Created {
+        room_id: String,
+        /// The name the reader typed, not the server's copy. The sync that
+        /// would carry the real one has not landed yet, and the typed name is
+        /// the only string they recognise.
+        name: String,
+        /// True when an `m.space` was created, so a client can skip opening a
+        /// timeline that will never have anything in it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_space: bool,
+    },
+    /// A create was refused, with a line fit to show the reader.
+    CreateFailed { name: String, reason: String },
     /// Sent to a client the moment it attaches, and in reply to
     /// [`Command::Snapshot`]. Carries the full state rather than a delta so a
     /// client never has to reconstruct it from the events it happened to miss.
@@ -859,10 +973,7 @@ pub enum Event {
     /// socket -- so the bytes are handed over as a path rather than inlined,
     /// keeping a large video out of the IPC line limit and out of memory the
     /// client does not need.
-    MediaReady {
-        mxc_uri: String,
-        path: String,
-    },
+    MediaReady { mxc_uri: String, path: String },
     /// A media fetch failed and will not be retried automatically.
     ///
     /// Sent rather than left to time out so the TUI can stop showing a spinner
@@ -1076,7 +1187,10 @@ mod tests {
             room_id: "!s:example.com".to_string(),
         })
         .unwrap();
-        assert_eq!(ask, r##"{"cmd":"space-hierarchy","room_id":"!s:example.com"}"##);
+        assert_eq!(
+            ask,
+            r##"{"cmd":"space-hierarchy","room_id":"!s:example.com"}"##
+        );
 
         let event: Event = serde_json::from_str(
             r##"{"event":"space-hierarchy","room_id":"!s:example.com","rooms":[]}"##,
@@ -1117,7 +1231,10 @@ mod tests {
             room_id: "!r:example.com".to_string(),
         })
         .unwrap();
-        assert_eq!(ask, r##"{"cmd":"room-preview","room_id":"!r:example.com"}"##);
+        assert_eq!(
+            ask,
+            r##"{"cmd":"room-preview","room_id":"!r:example.com"}"##
+        );
 
         let event: Event = serde_json::from_str(
             r##"{"event":"room-preview","room_id":"!r:example.com","preview":{"room_id":"!r:example.com","name":"General","num_joined_members":3}}"##,
