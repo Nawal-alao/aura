@@ -12,7 +12,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use crate::ui::App;
 use crate::ui::Effect;
@@ -61,7 +61,10 @@ impl Recovery {
                     })
                 }
             }
-            other => Err(format!("unknown recovery action: {other}\n{}", Self::usage())),
+            other => Err(format!(
+                "unknown recovery action: {other}\n{}",
+                Self::usage()
+            )),
         };
         Some(outcome)
     }
@@ -131,8 +134,10 @@ pub fn draw_key(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" recovery key ")
+        .title(Span::styled(" recovery key ", styles.accent))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(styles.focus_border)
         .style(styles.surface);
     frame.render_widget(block, popup);
 
@@ -169,7 +174,10 @@ mod tests {
     #[test]
     fn status_enable_and_recover_are_understood() {
         let mut recovery = Recovery::default();
-        assert_eq!(run(&mut recovery, ":recovery status"), Ok(Effect::RecoveryStatus));
+        assert_eq!(
+            run(&mut recovery, ":recovery status"),
+            Ok(Effect::RecoveryStatus)
+        );
         assert_eq!(
             run(&mut recovery, ":recovery enable"),
             Ok(Effect::RecoveryEnable { passphrase: None })

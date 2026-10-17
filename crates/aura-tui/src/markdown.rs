@@ -4,6 +4,7 @@ use aura_theme::{Rgb, Theme};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 /// Converts an aura_theme Rgb to ratatui Color.
 fn rgb(value: Rgb) -> Color {
@@ -25,7 +26,9 @@ const MAX_BARE_URL_CELLS: usize = 60;
 /// This handles:
 /// - Bold (**text**), Italic (*text*), Bold+Italic (***text***)
 /// - Inline code (`code`)
-/// - Code blocks (```lang\ncode\n```), with the fence's language as a label
+/// - Code blocks (```lang\ncode\n```) in a panel of their own, the fence's
+///   language on the top edge and the code coloured to whichever language it
+///   names
 /// - Links ([text](url)) as the label, underlined, with the destination's
 ///   domain beside it when the label does not already say it -- never the
 ///   address twice, and never a literal `[link:...]`
@@ -37,7 +40,7 @@ const MAX_BARE_URL_CELLS: usize = 60;
 /// - Strikethrough (~~text~~)
 pub fn markdown_to_lines(markdown: &str, theme: &Theme) -> Vec<Line<'static>> {
     let mut discarded = Vec::new();
-    markdown_to_lines_with_links(markdown, theme, &LinkDisplay::default(), &mut discarded)
+    markdown_to_lines_with_links(markdown, theme, &LinkDisplay::default(), 0, &mut discarded)
 }
 
 /// How a link's destination is spelled out beside its label.
@@ -60,10 +63,16 @@ impl Default for LinkDisplay {
 /// come back alongside the lines, in the order they appear. `links` is the
 /// caller's accumulator, exactly as `ids` is the registry that keeps a link's
 /// marker stable across a redraw.
+///
+/// `width` is the columns the body has to live in, which only the code blocks
+/// use: they are the one construct that has to know how wide the room is
+/// before it can decide how to draw itself. `0` means the caller has no width
+/// to offer, and a block then takes exactly the width its content needs.
 pub fn markdown_to_lines_with_links(
     markdown: &str,
     theme: &Theme,
     display: &LinkDisplay,
+    width: usize,
     links: &mut Vec<crate::links::Link>,
 ) -> Vec<Line<'static>> {
     let mut options = Options::empty();
@@ -112,12 +121,10 @@ pub fn markdown_to_lines_with_links(
         .add_modifier(Modifier::UNDERLINED);
     // The domain beside a link is drawn quieter than the label: the reader
     // needs it, and it must not compete with the words they are reading.
-    let link_domain_style = Style::default().fg(rgb(
-        theme
-            .accent
-            .mix(theme.faint, DOMAIN_MIX)
-            .ensure_contrast(theme.background, theme.foreground, DOMAIN_CONTRAST),
-    ));
+    let link_domain_style = Style::default().fg(rgb(theme
+        .accent
+        .mix(theme.faint, DOMAIN_MIX)
+        .ensure_contrast(theme.background, theme.foreground, DOMAIN_CONTRAST)));
     let heading_style = Style::default()
         .fg(rgb(theme.accent))
         .add_modifier(Modifier::BOLD);
@@ -263,27 +270,12 @@ pub fn markdown_to_lines_with_links(
                     }
                     TagEnd::CodeBlock => {
                         in_code_block = false;
-                        // The fence's language, when the sender bothered to
-                        // name one: it is the only hint a reader has for what
-                        // the blob below is supposed to be.
-                        if !code_block_lang.is_empty() {
-                            lines.push(Line::from(vec![Span::styled(
-                                format!("  {code_block_lang}"),
-                                Style::default()
-                                    .fg(rgb(theme.muted))
-                                    .add_modifier(Modifier::BOLD),
-                            )]));
-                        }
-                        // Render code block lines - clone to owned strings for 'static lifetime
-                        for code_line in code_block_content.lines() {
-                            let owned_line = code_line.to_string();
-                            lines.push(Line::from(vec![
-                                Span::styled("  ", code_style),
-                                Span::styled(owned_line, code_style),
-                            ]));
-                        }
-                        // Empty line after code block
-                        lines.push(Line::from(""));
+                        lines.extend(code_block_lines(
+                            &code_block_lang,
+                            &code_block_content,
+                            theme,
+                            width,
+                        ));
                         code_block_content.clear();
                         code_block_lang.clear();
                     }
@@ -371,9 +363,7 @@ pub fn markdown_to_lines_with_links(
                                 // wrote `Docs.RS` has named the host as plainly
                                 // as one who wrote `docs.rs`.
                                 if !domain.is_empty()
-                                    && !shown
-                                        .to_lowercase()
-                                        .contains(&domain.to_lowercase())
+                                    && !shown.to_lowercase().contains(&domain.to_lowercase())
                                 {
                                     current_line.push(Span::styled(
                                         format!(" ({domain})"),
@@ -433,10 +423,7 @@ pub fn markdown_to_lines_with_links(
                             crate::links::Piece::Url(url) => {
                                 links.push(crate::links::Link {
                                     url: url.clone(),
-                                    label: crate::links::shorten(
-                                        &url,
-                                        MAX_BARE_URL_CELLS,
-                                    ),
+                                    label: crate::links::shorten(&url, MAX_BARE_URL_CELLS),
                                 });
                                 // The span's own styling is kept, so a URL
                                 // inside a heading or a code span reads as one.
@@ -509,6 +496,144 @@ pub fn markdown_to_lines_with_links(
     }
 
     lines
+}
+
+/// Columns a code box spends on its frame: `│ ` before the content and ` │`
+/// after it.
+const BOX_GUTTER: usize = 4;
+
+/// Draws one fenced code block as a panel of its own: the language set into the
+/// top edge, the code inside it coloured to that language, and the whole thing
+/// on the block background so it reads as something quoted rather than as
+/// another line of the message.
+///
+/// `width` is the room the block has. `0` means the caller offered no width --
+/// a preview, a test seam -- and the box then takes exactly the width its
+/// content needs. A block with no room to frame is drawn indented instead,
+/// because two columns of border holding nothing would be worse than the plain
+/// text they replaced.
+fn code_block_lines(lang: &str, content: &str, theme: &Theme, width: usize) -> Vec<Line<'static>> {
+    if width > 0 && width <= BOX_GUTTER {
+        return unboxed_code_block(lang, content, theme);
+    }
+
+    let border = Style::default()
+        .fg(rgb(theme.muted))
+        .bg(rgb(theme.surface_alt));
+    let title = Style::default()
+        .fg(rgb(theme.accent))
+        .bg(rgb(theme.surface_alt))
+        .add_modifier(Modifier::BOLD);
+
+    let code: Vec<Line<'static>> = crate::highlight::highlight_lines(lang, content, theme)
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    let content_width = code
+        .iter()
+        .map(|line| span_width(&line.spans))
+        .max()
+        .unwrap_or(0);
+    let title_width = if lang.is_empty() {
+        0
+    } else {
+        UnicodeWidthStr::width(format!(" {lang} ").as_str())
+    };
+    let natural = content_width.max(title_width);
+
+    // A block that already fits is drawn at the width it asked for; a wider one
+    // is wrapped to the room it has.
+    let inner = if width == 0 {
+        natural
+    } else {
+        natural.min(width - BOX_GUTTER)
+    };
+
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    for line in code {
+        for wrapped in crate::wrap::wrap_lines(vec![line], inner) {
+            rows.push(wrapped.spans);
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+
+    let box_width = inner + BOX_GUTTER;
+    let mut lines = Vec::with_capacity(rows.len() + 3);
+    lines.push(top_edge(lang, box_width, border, title));
+    for row in rows {
+        let padding = inner.saturating_sub(span_width(&row));
+        let mut spans = Vec::with_capacity(row.len() + 3);
+        spans.push(Span::styled("│ ", border));
+        spans.extend(row);
+        spans.push(Span::styled(" ".repeat(padding), border));
+        spans.push(Span::styled(" │", border));
+        lines.push(Line::from(spans));
+    }
+    // The edges run the full box width, not just the content width: the two
+    // columns the sides spend on `│ ` and ` │` are bordered too.
+    let edge = box_width - 2;
+    lines.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(edge)),
+        border,
+    )));
+    // A blank line after the block, as after every other block.
+    lines.push(Line::from(""));
+    lines
+}
+/// The top edge of a code box, the language resting in the middle of it when
+/// there is room for a dash on either side, and a plain edge when there is not.
+fn top_edge(lang: &str, box_width: usize, border: Style, title: Style) -> Line<'static> {
+    let inner = box_width.saturating_sub(2);
+    if lang.is_empty() {
+        return Line::from(Span::styled(format!("╭{}╮", "─".repeat(inner)), border));
+    }
+    let label = format!(" {lang} ");
+    let label_width = UnicodeWidthStr::width(label.as_str());
+    if inner < label_width + 1 {
+        return Line::from(Span::styled(format!("╭{}╮", "─".repeat(inner)), border));
+    }
+    let dashes = inner - label_width;
+    let left = dashes / 2;
+    let right = dashes - left;
+    Line::from(vec![
+        Span::styled(format!("╭{}", "─".repeat(left)), border),
+        Span::styled(label, title),
+        Span::styled(format!("{}╮", "─".repeat(right)), border),
+    ])
+}
+
+/// A code block with no room to be framed: the language as a quiet label, then
+/// the code indented under it, on the block background.
+fn unboxed_code_block(lang: &str, content: &str, theme: &Theme) -> Vec<Line<'static>> {
+    let background = Style::default()
+        .fg(rgb(theme.foreground))
+        .bg(rgb(theme.surface_alt));
+    let mut lines = Vec::new();
+    if !lang.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("  {lang}"),
+            Style::default()
+                .fg(rgb(theme.muted))
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    for code_line in crate::highlight::highlight_lines(lang, content, theme) {
+        let mut spans = Vec::with_capacity(code_line.len() + 1);
+        spans.push(Span::styled("  ", background));
+        spans.extend(code_line);
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// The display width of a row, in terminal columns.
+fn span_width(spans: &[Span<'static>]) -> usize {
+    spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum()
 }
 
 /// The first line of `markdown`, as plain text with every formatting marker
@@ -706,7 +831,7 @@ mod tests {
     ) -> (Vec<Line<'static>>, Vec<crate::links::Link>) {
         let theme = test_theme();
         let mut links = Vec::new();
-        let lines = markdown_to_lines_with_links(markdown, &theme, &display, &mut links);
+        let lines = markdown_to_lines_with_links(markdown, &theme, &display, 0, &mut links);
         (lines, links)
     }
 
@@ -799,25 +924,110 @@ mod tests {
         );
     }
 
+    /// The fence's language is set into the box's top edge; an unnamed fence
+    /// gets a plain edge and no label.
     #[test]
     fn a_code_block_carries_the_fence_language() {
         let theme = test_theme();
         let lines = line_texts(&markdown_to_lines("```rust\nfn main() {}\n```", &theme));
         assert_eq!(
             lines.first().map(String::as_str),
-            Some("  rust"),
-            "the fence's language sits above the code, at its indent"
+            Some("╭──── rust ────╮"),
+            "the fence's language sits in the top edge"
         );
         assert!(
-            lines.iter().any(|line| line.contains("fn main()")),
-            "the code itself is still there: {lines:?}"
+            lines.iter().any(|line| line.contains("│ fn main() {} │")),
+            "the code is drawn inside the box: {lines:?}"
         );
 
         let lines = line_texts(&markdown_to_lines("```\nplain\n```", &theme));
         assert_eq!(
             lines.first().map(String::as_str),
-            Some("  plain"),
-            "an unnamed fence gets no label, just the code"
+            Some("╭───────╮"),
+            "an unnamed fence gets a plain edge"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("│ plain │")),
+            "and the code still inside: {lines:?}"
+        );
+    }
+
+    /// A box wider than the room it was offered is wrapped to it, never drawn
+    /// past it, and never truncated.
+    #[test]
+    fn a_code_box_stays_within_its_width() {
+        let theme = test_theme();
+        let source = format!("```rust\nlet x = \"{}\";\n```", "a".repeat(60));
+        let mut links = Vec::new();
+        let lines =
+            markdown_to_lines_with_links(&source, &theme, &LinkDisplay::default(), 24, &mut links);
+        assert!(
+            lines.iter().all(|line| span_width(&line.spans) <= 24),
+            "every row fits the width: {:?}",
+            line_texts(&lines)
+        );
+        let text = line_texts(&lines).join("");
+        assert_eq!(
+            text.matches('a').count(),
+            60,
+            "the content is wrapped, not truncated"
+        );
+    }
+
+    /// The frame's four sides line up: the top and bottom edges are the same
+    /// width, and each of them is as wide as the side borders they meet.
+    #[test]
+    fn a_code_box_frame_lines_up() {
+        let theme = test_theme();
+        let lines = markdown_to_lines("```toml\ntheme = \"auto\"\nname = \"a\"\n```", &theme);
+        let widths: Vec<usize> = lines
+            .iter()
+            .filter(|line| {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                text.starts_with(['╭', '╰', '│'])
+            })
+            .map(|line| span_width(&line.spans))
+            .collect();
+        assert!(
+            widths.len() >= 4,
+            "a top edge, two sides and a bottom: {widths:?}"
+        );
+        assert!(
+            widths.iter().all(|width| *width == widths[0]),
+            "every part of the frame is the same width: {widths:?}"
+        );
+    }
+
+    /// A known language is coloured, and by more than one colour, so a reader
+    /// can tell a keyword from a string from a comment at a glance.
+    #[test]
+    fn a_known_language_is_coloured_in_several_colours() {
+        let theme = test_theme();
+        let lines = markdown_to_lines("```rust\nlet n = 42; // four\nlet s = \"x\";\n```", &theme);
+        let colours: std::collections::BTreeSet<String> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| !span.content.trim().is_empty())
+            .map(|span| format!("{:?}", span.style.fg))
+            .collect();
+        assert!(
+            colours.len() >= 3,
+            "expected several colours, got {colours:?}"
+        );
+    }
+
+    /// A language Aura does not know is left as it was written: the code is one
+    /// unbroken span, not a guess dressed up as highlighting.
+    #[test]
+    fn an_unrecognised_language_is_left_plain() {
+        let theme = test_theme();
+        let lines = markdown_to_lines("```brainfuck\n+[-][>]\n```", &theme);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.spans.iter().any(|span| span.content == "+[-][>]")),
+            "the code stays whole between the borders: {:?}",
+            line_texts(&lines)
         );
     }
 }

@@ -18,21 +18,22 @@ use crate::style::Styles;
 use crate::ui::App;
 use crate::ui::model::{PreviewPane, SpaceBrowser};
 
-/// How wide the popup may grow, in columns. Wider than the theme picker because
-/// a room line carries a name and a member count, but still a popup rather than
-/// a pane: the room list is what the reader keeps looking at around it.
-const MAX_WIDTH: u16 = 72;
-
-/// Draws the browser over the body, if the reader opened one.
+/// Draws the browser over the frame, if the reader opened one.
 pub(super) fn draw_space_browser(frame: &mut Frame, app: &App, area: Rect) {
     let Some(browser) = app.space_browser.as_ref() else {
         return;
     };
     let styles = &app.styles;
 
-    let width = area.width.saturating_sub(4).clamp(20, MAX_WIDTH);
-    let height = area.height.saturating_sub(2).max(3);
-    let popup = centered(area, width, height);
+    // The same fixed surface as the keymap palette: same width, same capped
+    // height, centred on the same frame. A space with three rooms gets the box a
+    // space with thirty gets, and the list scrolls under its legend rather than
+    // stretching the popup.
+    let popup = super::centered_rect(
+        area,
+        super::popup_width(area),
+        super::popup_max_height(area),
+    );
 
     // A preview reuses the popup: the room's own name heads it while it is up,
     // and the tree's name heads the list.
@@ -44,6 +45,7 @@ pub(super) fn draw_space_browser(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(styles.focus_border)
         .title(Span::styled(format!(" {title} "), styles.accent))
         .style(styles.surface);
@@ -270,16 +272,4 @@ fn truncate(text: &str, max: usize) -> String {
     }
     out.push('…');
     out
-}
-
-/// A rectangle of the given size, centred in `area`.
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.min(area.width);
-    let height = height.min(area.height);
-    Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    }
 }

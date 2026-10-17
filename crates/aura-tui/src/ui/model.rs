@@ -10,7 +10,7 @@ use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use aura_core::state::{RoomPreview, SpaceRoom};
-use aura_core::{Phase, RoomSummary, Snapshot, Status};
+use aura_core::{CreateRoom, Phase, RoomSummary, RoomVisibility, Snapshot, Status};
 use aura_theme::{Choice, Theme};
 
 use crate::autocomplete::{Autocomplete, MatchOn, Suggestion};
@@ -223,6 +223,238 @@ impl PreviewPane {
     }
 }
 
+/// Which field of the create dialog takes keystrokes.
+///
+/// The dialog is a small form rather than a single prompt: a room needs a name,
+/// and a good room needs a topic, a visibility, a home space and the people to
+/// invite. Tab walks the fields top to bottom; the two that are not text are
+/// still steps in the walk, so the order never surprises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateFocus {
+    Name,
+    Topic,
+    Visibility,
+    Alias,
+    Parent,
+    Invite,
+}
+
+impl CreateFocus {
+    /// The Tab order, top to bottom.
+    pub const ORDER: [Self; 6] = [
+        Self::Name,
+        Self::Topic,
+        Self::Visibility,
+        Self::Alias,
+        Self::Parent,
+        Self::Invite,
+    ];
+
+    /// The field Tab advances to, wrapping at the end.
+    pub fn next(self) -> Self {
+        let index = Self::ORDER
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ORDER[(index + 1) % Self::ORDER.len()]
+    }
+
+    /// The field Shift-Tab goes back to, wrapping at the top.
+    pub fn prev(self) -> Self {
+        let index = Self::ORDER
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ORDER[(index + Self::ORDER.len() - 1) % Self::ORDER.len()]
+    }
+
+    /// Whether this field is a text buffer (the others are a toggle and a
+    /// picker, and take no caret).
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::Name | Self::Topic | Self::Alias | Self::Invite)
+    }
+
+    /// The label drawn beside the field.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Topic => "Topic",
+            Self::Visibility => "Visible",
+            Self::Alias => "Alias",
+            Self::Parent => "Space",
+            Self::Invite => "Invite",
+        }
+    }
+}
+
+/// A leave waiting for `:yes`, and whether it should also forget the room.
+#[derive(Debug, Clone)]
+pub struct PendingLeave {
+    pub room_id: String,
+    pub name: String,
+    /// Also forget the room once the leave is accepted.
+    pub forget: bool,
+}
+
+/// The little form the create dialog edits.
+///
+/// Kept whole in one struct -- fields, carets, the chosen parent and the error
+/// line -- so the dialog is one `Option<CreateForm>` on [`App`] and the event
+/// loop cannot see half of it. The buffer/caret pairs are byte indices, exactly
+/// as the composer and the login form use them.
+#[derive(Debug, Clone)]
+pub struct CreateForm {
+    /// The dialog creates an `m.space` rather than a room.
+    pub space: bool,
+    pub name: String,
+    pub name_cursor: usize,
+    pub topic: String,
+    pub topic_cursor: usize,
+    /// Listed in the directory; toggled in place, not typed.
+    pub public: bool,
+    pub alias: String,
+    pub alias_cursor: usize,
+    /// Invitees as one line, split on whitespace and commas when sent.
+    pub invite: String,
+    pub invite_cursor: usize,
+    /// The chosen parent space, as `(room_id, name)`.
+    pub parent: Option<(String, String)>,
+    pub focus: CreateFocus,
+    /// The space picker over the parent field, when the reader opened it.
+    pub picker: Option<ParentPicker>,
+    /// A refusal from the last submit, shown in the dialog.
+    pub error: Option<String>,
+}
+
+impl CreateForm {
+    pub fn new(space: bool, name: String) -> Self {
+        Self {
+            space,
+            name_cursor: name.len(),
+            name,
+            topic: String::new(),
+            topic_cursor: 0,
+            public: false,
+            alias: String::new(),
+            alias_cursor: 0,
+            invite: String::new(),
+            invite_cursor: 0,
+            parent: None,
+            focus: CreateFocus::Name,
+            picker: None,
+            error: None,
+        }
+    }
+
+    /// The dialog's border title, which names what is being made.
+    pub fn title(&self) -> &'static str {
+        if self.space {
+            " new space "
+        } else {
+            " new room "
+        }
+    }
+
+    /// The editable text and its caret for a focused field, or `None` for the
+    /// toggle and the picker, which take no keystrokes.
+    pub fn text_mut(&mut self, focus: CreateFocus) -> Option<(&mut String, &mut usize)> {
+        match focus {
+            CreateFocus::Name => Some((&mut self.name, &mut self.name_cursor)),
+            CreateFocus::Topic => Some((&mut self.topic, &mut self.topic_cursor)),
+            CreateFocus::Alias => Some((&mut self.alias, &mut self.alias_cursor)),
+            CreateFocus::Invite => Some((&mut self.invite, &mut self.invite_cursor)),
+            CreateFocus::Visibility | CreateFocus::Parent => None,
+        }
+    }
+
+    /// Moves focus one field forward (Tab) or back (Shift-Tab), landing the
+    /// caret at the end of the field it arrives on -- what a form does, and what
+    /// makes Tab feel like moving *into* the field.
+    pub fn move_focus(&mut self, forward: bool) {
+        self.focus = if forward {
+            self.focus.next()
+        } else {
+            self.focus.prev()
+        };
+        let focus = self.focus;
+        if let Some((text, cursor)) = self.text_mut(focus) {
+            *cursor = text.len();
+        }
+    }
+
+    /// Flips the visibility toggle.
+    pub fn toggle_visibility(&mut self) {
+        self.public = !self.public;
+    }
+
+    /// Turns the edited form into the request the daemon takes.
+    ///
+    /// The split on whitespace *and* commas lets `@ana:example.com, @bo:…` read
+    /// the way people paste a list; the daemon parses and refuses, so anything
+    /// that is not a user id is caught there.
+    pub fn build(&self) -> CreateRoom {
+        let invitees = self
+            .invite
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        CreateRoom {
+            name: self.name.trim().to_string(),
+            space: self.space,
+            visibility: if self.public {
+                RoomVisibility::Public
+            } else {
+                RoomVisibility::Private
+            },
+            alias: self
+                .public
+                .then(|| self.alias.trim().to_string())
+                .filter(|alias| !alias.is_empty()),
+            topic: (!self.topic.trim().is_empty()).then(|| self.topic.trim().to_string()),
+            parent: self.parent.as_ref().map(|(room_id, _)| room_id.clone()),
+            invitees,
+        }
+    }
+}
+
+/// The list of spaces the create dialog files a new room under.
+///
+/// Local, not a hierarchy fetch: it is the account's own joined spaces, and the
+/// reader is choosing among places they can actually put a room. The first row
+/// is always "no space", with an empty id, so backing out of nesting is a pick
+/// rather than a missing option.
+#[derive(Debug, Clone)]
+pub struct ParentPicker {
+    /// `(room_id, name)`; the first entry is the "no space" choice.
+    pub options: Vec<(String, String)>,
+    pub selected: usize,
+}
+
+impl ParentPicker {
+    pub fn new(current: Option<&str>, spaces: Vec<(String, String)>) -> Self {
+        let mut options = vec![(String::new(), "(no space)".to_string())];
+        options.extend(spaces);
+        let selected = current
+            .and_then(|id| options.iter().position(|(room_id, _)| room_id == id))
+            .unwrap_or(0);
+        Self { options, selected }
+    }
+
+    pub fn selected(&self) -> Option<&(String, String)> {
+        self.options.get(self.selected)
+    }
+
+    /// Moves the cursor, clamped to the list.
+    pub fn move_by(&mut self, delta: isize) {
+        let last = self.options.len().saturating_sub(1);
+        let next = self.selected as isize + delta;
+        self.selected = next.clamp(0, last as isize) as usize;
+    }
+}
+
 /// What kind of one-line message is on the bottom bar, which is also how it is
 /// drawn: see [`Styles`](crate::style::Styles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -261,7 +493,6 @@ pub enum Divider {
     Info,
 }
 
-
 /// How many messages are kept per room.
 ///
 /// A bounded window, not a full history: this is a live client whose job is to
@@ -299,6 +530,14 @@ pub(crate) const PENDING_REACTIONS: usize = 500;
 /// arrives for every joined room while only one is open, so a table that grew
 /// with the account would outlive whatever it was waiting for.
 pub(crate) const PENDING_EDITS: usize = 500;
+
+/// How many composer states Ctrl-r can walk back through.
+///
+/// A bound rather than a limit anyone reaches in a draft: one snapshot is taken
+/// per edit, and the stack exists so a stray `Ctrl-u` or a bad paste can be
+/// taken back, not to keep a whole session's keystrokes. Sixty-four is far past
+/// the point where undo has stopped being "the last thing I did".
+pub(crate) const COMPOSER_UNDO: usize = 64;
 
 /// The reaction `r` sends and toggles.
 ///
@@ -349,6 +588,20 @@ pub struct Edit {
     /// that failed to decrypt has to clear that row's placeholder, or the new
     /// text is written and never shown.
     pub decrypted: bool,
+}
+
+/// One row of the help palette: a binding and the mode(s) it answers in.
+///
+/// The palette lists both the Normal and the composer (Insert) keys, because a
+/// reader looking up "how do I paste" wants the key that works wherever they
+/// are, not only the one for the mode the popup happened to open in. `modes` is
+/// every mode that binds this exact key to this action, so a chord live in both
+/// (Ctrl-r undo) is one row rather than two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpEntry {
+    pub key: crate::keymap::Key,
+    pub action: Action,
+    pub modes: Vec<Mode>,
 }
 
 /// One rendered line in the timeline.
@@ -527,13 +780,17 @@ pub struct App {
     pub link_picker: Option<LinkPicker>,
     /// The space hierarchy the reader opened with `S`, when one is up.
     pub space_browser: Option<SpaceBrowser>,
-    /// A leave waiting for confirmation, as `(room_id, name)`.
+    /// A leave waiting for confirmation.
     ///
     /// Held rather than sent immediately because leaving is irreversible for the
     /// room: `:leave` typed a key away from something else is one keystroke, and
     /// the confirmation is a second, different word. Anything other than `:yes`
-    /// cancels it, so a reader who changes their mind is not stuck.
-    pub pending_leave: Option<(String, String)>,
+    /// cancels it, so a reader who changes their mind is not stuck. A `:forget`
+    /// reuses this, carrying `forget: true` so the same `:yes` also erases the
+    /// room.
+    pub pending_leave: Option<PendingLeave>,
+    /// The create dialog, when one is up.
+    pub create: Option<CreateForm>,
     /// An attachment the daemon would not open without a word, as
     /// `(mxc_uri, file_name)`. Set when [`Event::MediaNeedsConfirmation`]
     /// arrives; `:yes` re-asks the daemon to open it against its own advice,
@@ -570,6 +827,12 @@ pub struct App {
     pub cursor_pinned: bool,
     pub composer: String,
     pub composer_cursor: usize,
+    /// Composer states Ctrl-r walks back through, newest last.
+    ///
+    /// One snapshot per edit, taken *before* the edit, so the top of the stack
+    /// is always the draft as it was one edit ago. Bounded by [`COMPOSER_UNDO`]
+    /// and emptied on send: undo takes back typing, never a message.
+    pub composer_undo: Vec<(String, usize)>,
     /// What the composer is doing, when it is more than a plain new message.
     pub composer_note: Option<ComposerNote>,
     pub command_line: Option<String>,
@@ -786,6 +1049,13 @@ pub struct App {
     pub read_only: bool,
     /// Whether the read-only notice has already replaced the status line.
     pub read_only_warned: bool,
+    /// Whether the first landing has been resolved.
+    ///
+    /// One shot: a snapshot arrives on every change, but the room a fresh attach
+    /// lands on is chosen once. Without the flag a later snapshot would re-ask
+    /// for the same room, and a room that answered empty would be re-requested on
+    /// every event.
+    pub landing_done: bool,
     pub login_user: String,
     pub login_pass: String,
     pub login_user_cursor: usize,
@@ -831,6 +1101,7 @@ impl App {
             link_picker: None,
             space_browser: None,
             pending_leave: None,
+            create: None,
             pending_media_open: None,
             scrollback: 0,
             view_follows_cursor: false,
@@ -843,6 +1114,7 @@ impl App {
             last_reported_focus: None,
             composer: String::new(),
             composer_cursor: 0,
+            composer_undo: Vec::new(),
             composer_note: None,
             command_line: None,
             command_cursor: 0,
@@ -900,6 +1172,7 @@ impl App {
             should_quit: false,
             read_only: false,
             read_only_warned: false,
+            landing_done: false,
             images_enabled: crate::images::supported(),
 
             // First-sync welcome screen state.
@@ -1217,7 +1490,10 @@ impl App {
         };
         if elapsed >= SLOW_JOIN {
             Some((
-                format!("{glyph} joining {alias} — {}s, Esc to cancel", elapsed.as_secs()),
+                format!(
+                    "{glyph} joining {alias} — {}s, Esc to cancel",
+                    elapsed.as_secs()
+                ),
                 Tone::Ask,
             ))
         } else {
@@ -1311,21 +1587,49 @@ impl App {
         let entries = self.help_matches();
         entries
             .get(self.help_selected.min(entries.len().saturating_sub(1)))
-            .map(|(_, action)| *action)
+            .map(|entry| entry.action)
     }
 
     /// Every binding the palette can offer, in display order.
+    ///
+    /// Both Normal and Insert bindings are listed, each tagged with the mode it
+    /// answers in, so the composer's chords are discoverable from the same list
+    /// as the timeline's. A key bound to the same action in both modes (Ctrl-r
+    /// undo) folds into one row carrying both tags; a key bound to *different*
+    /// actions (Backtab) stays two rows, since they are genuinely two commands.
     ///
     /// Contextual filtering lives here: an action whose moment has not come is
     /// left out rather than offered and then silently ignored. `J` (join the
     /// previewed room) is the one such action today -- it only means something
     /// while a room preview is on screen.
-    pub fn help_entries(&self) -> Vec<(crate::keymap::Key, Action)> {
-        self.keymap
-            .bindings(self.mode)
-            .into_iter()
-            .filter(|(_, action)| self.help_action_applies(*action))
-            .collect()
+    pub fn help_entries(&self) -> Vec<HelpEntry> {
+        let mut entries: Vec<HelpEntry> = Vec::new();
+        for mode in [Mode::Normal, Mode::Insert] {
+            for (key, action) in self.keymap.bindings(mode) {
+                if !self.help_action_applies(action) {
+                    continue;
+                }
+                match entries
+                    .iter_mut()
+                    .find(|entry| entry.key == key && entry.action == action)
+                {
+                    Some(entry) => {
+                        if !entry.modes.contains(&mode) {
+                            entry.modes.push(mode);
+                        }
+                    }
+                    None => entries.push(HelpEntry {
+                        key,
+                        action,
+                        modes: vec![mode],
+                    }),
+                }
+            }
+        }
+        // The per-mode lists come sorted by description; sorting the folded
+        // list once keeps that order across the seam where the modes meet.
+        entries.sort_by_key(|entry| entry.action.describe());
+        entries
     }
 
     /// Whether an action makes sense right now, for the palette to include it.
@@ -1345,28 +1649,28 @@ impl App {
     /// one, a fuzzy subsequence match over `key description` keeps the list
     /// short and ranks a match near the start of the description above one
     /// buried at the end.
-    pub fn help_matches(&self) -> Vec<(crate::keymap::Key, Action)> {
+    pub fn help_matches(&self) -> Vec<HelpEntry> {
         let needle = self.help_filter.trim().to_lowercase();
         if needle.is_empty() {
             return self.help_entries();
         }
-        let mut scored: Vec<(u32, crate::keymap::Key, Action)> = self
+        let mut scored: Vec<(u32, HelpEntry)> = self
             .help_entries()
             .into_iter()
-            .filter_map(|(key, action)| {
+            .filter_map(|entry| {
                 let hay = format!(
                     "{} {}",
-                    crate::ui::help::render_key(&key),
-                    action.describe()
+                    crate::ui::help::render_key(&entry.key),
+                    entry.action.describe()
                 )
                 .to_lowercase();
-                fuzzy_score(&hay, &needle).map(|score| (score, key, action))
+                fuzzy_score(&hay, &needle).map(|score| (score, entry))
             })
             .collect();
         // Higher score first; the stable sort keeps the natural order on ties so
         // equal matches do not shuffle between frames.
         scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        scored.into_iter().map(|(_, key, action)| (key, action)).collect()
+        scored.into_iter().map(|(_, entry)| entry).collect()
     }
 
     /// The keys that mean something while the space browser is up.
@@ -1412,10 +1716,13 @@ impl App {
             return Effect::None;
         };
         match action {
-            Action::Down => browser.selected = (browser.selected + 1).min(browser.rooms.len().saturating_sub(1)),
+            Action::Down => {
+                browser.selected = (browser.selected + 1).min(browser.rooms.len().saturating_sub(1))
+            }
             Action::Up => browser.selected = browser.selected.saturating_sub(1),
             Action::PageDown => {
-                browser.selected = (browser.selected + PAGE as usize).min(browser.rooms.len().saturating_sub(1));
+                browser.selected =
+                    (browser.selected + PAGE as usize).min(browser.rooms.len().saturating_sub(1));
             }
             Action::PageUp => browser.selected = browser.selected.saturating_sub(PAGE as usize),
             Action::Top => browser.selected = 0,
@@ -1641,7 +1948,10 @@ impl App {
     /// Returns whether it was, so the caller can tell a preview for the room on
     /// screen from one the reader has already backed out of.
     pub fn room_preview(&mut self, room_id: &str, preview: RoomPreview) -> bool {
-        let Some(pane) = self.space_browser.as_mut().and_then(|browser| browser.preview.as_mut())
+        let Some(pane) = self
+            .space_browser
+            .as_mut()
+            .and_then(|browser| browser.preview.as_mut())
         else {
             return false;
         };
@@ -1657,7 +1967,10 @@ impl App {
     /// Shows a preview fetch's failure in the open panel, if it is the one that
     /// asked. Returns whether the panel consumed it.
     pub fn room_preview_failed(&mut self, room_id: &str, reason: String) -> bool {
-        let Some(pane) = self.space_browser.as_mut().and_then(|browser| browser.preview.as_mut())
+        let Some(pane) = self
+            .space_browser
+            .as_mut()
+            .and_then(|browser| browser.preview.as_mut())
         else {
             return false;
         };
@@ -1717,6 +2030,74 @@ impl App {
         self.login_pass_cursor = 0;
         self.login_focus = LoginFocus::User;
         self.dirty = true;
+    }
+
+    /// Opens the create dialog, pre-focused on the name.
+    ///
+    /// A room typed on the command line (`:create project room`) prefills the
+    /// name so the reader who already said it does not say it twice. The rest of
+    /// the form -- topic, visibility, home space, invitees -- is answered in the
+    /// dialog, which is why the command opens a popup instead of creating.
+    pub fn open_create(&mut self, space: bool, name: String) {
+        self.create = Some(CreateForm::new(space, name));
+        self.mode = Mode::Create;
+        self.show_help = false;
+        self.space_browser = None;
+        self.dirty = true;
+    }
+
+    /// Opens the space picker over the parent field, listing the account's own
+    /// joined spaces plus a "no space" row.
+    pub fn open_parent_picker(&mut self) {
+        let spaces = self
+            .status
+            .rooms
+            .iter()
+            .filter(|room| room.is_space)
+            .map(|room| (room.room_id.clone(), room.name.clone()))
+            .collect();
+        let Some(form) = self.create.as_mut() else {
+            return;
+        };
+        let current = form.parent.as_ref().map(|(room_id, _)| room_id.as_str());
+        form.picker = Some(ParentPicker::new(current, spaces));
+        self.dirty = true;
+    }
+
+    /// Takes the picked row as the parent (or clears it) and closes the picker.
+    pub fn choose_parent(&mut self) {
+        let Some(form) = self.create.as_mut() else {
+            return;
+        };
+        let Some(picker) = form.picker.as_ref() else {
+            return;
+        };
+        form.parent = picker
+            .selected()
+            .filter(|(room_id, _)| !room_id.is_empty())
+            .map(|(room_id, name)| (room_id.clone(), name.clone()));
+        form.picker = None;
+        self.dirty = true;
+    }
+
+    /// Validates the form and closes it, returning the request to send.
+    ///
+    /// Returns `None` and fills the dialog's error line when it cannot be sent
+    /// (an empty name), so the popup stays up with the reason rather than
+    /// vanishing and leaving the reader to guess. The daemon re-checks every
+    /// field it parses; this only catches what the reader can fix in place.
+    pub fn submit_create(&mut self) -> Option<CreateRoom> {
+        let form = self.create.as_mut()?;
+        if form.name.trim().is_empty() {
+            form.error = Some("a name is required".to_string());
+            self.dirty = true;
+            return None;
+        }
+        let request = form.build();
+        self.create = None;
+        self.mode = Mode::Normal;
+        self.dirty = true;
+        Some(request)
     }
 
     pub fn set_status(&mut self, mut status: Status) {
@@ -1881,6 +2262,33 @@ impl App {
     /// The room id comes back because the caller needs it to decide whether to
     /// report focus, and looking it up twice would be wasteful on the hot path.
     pub fn push_message(&mut self, mut message: Message, room_id: &str) {
+        // The daemon shows a message the moment it is sent, and the same event
+        // comes back in the next `/sync`; the second copy is that message, not a
+        // new one. Delivery is not ordered, so the guard is the event id rather
+        // than "the last row". A row with no id yet (a locally built one) is
+        // never a duplicate.
+        if !message.event_id.is_empty()
+            && let Some(existing) = self.timelines.get_mut(room_id).and_then(|timeline| {
+                timeline
+                    .iter_mut()
+                    .find(|row| row.event_id == message.event_id)
+            })
+        {
+            // A message that could not be decrypted is re-delivered once its key
+            // arrives: the same event, now readable. Replace the row in place --
+            // keeping the reactions it already collected -- rather than dropping
+            // the copy, which would leave the placeholder on screen forever, or
+            // appending a second line for one event. A duplicate that is no more
+            // readable than what is already there is still just a duplicate.
+            if message.decrypted && !existing.decrypted {
+                let reactions = std::mem::take(&mut existing.reactions);
+                *existing = message;
+                existing.reactions = reactions;
+                self.dirty = true;
+            }
+            return;
+        }
+
         self.attach_waiting_reactions(&mut message);
         self.attach_waiting_edits(&mut message);
 
@@ -2071,6 +2479,55 @@ impl App {
         self.timelines
             .get(room_id)
             .is_some_and(|timeline| !timeline.is_empty())
+    }
+
+    /// The room a fresh attach lands on, when its history must be fetched.
+    ///
+    /// A snapshot carries the room list and not the conversation, so the room the
+    /// app opens on arrives empty. The daemon clears its focus when the last
+    /// client disconnects, so after a TUI restart `active_room` is gone and the
+    /// first row -- often a space heading -- would otherwise be shown with nothing
+    /// under it. Landing therefore prefers the room a snapshot restored, and
+    /// failing that the first real room with something to read: a space has no
+    /// conversation, so a heading is never a landing.
+    ///
+    /// Returns `None` once there is nothing to do -- already landed, focused by a
+    /// click, read-only, no rooms yet, or the room already on screen -- and never
+    /// asks twice. `j`/`k` after the landing only preview; `Enter` opens.
+    pub fn take_landing_load(&mut self) -> Option<String> {
+        if self.landing_done
+            || self.focused_room.is_some()
+            || self.read_only
+            || self.status.rooms.is_empty()
+        {
+            return None;
+        }
+        self.landing_done = true;
+
+        let (index, room_id) = {
+            let rooms = self.view_rooms();
+            // The selection a snapshot restored wins, when it names a real room.
+            let restored = rooms
+                .get(self.selected_room)
+                .is_some_and(|room| !room.is_space);
+            let index = if restored {
+                Some(self.selected_room)
+            } else {
+                rooms
+                    .iter()
+                    .position(|room| !room.is_space && !room.preview.is_empty())
+                    .or_else(|| rooms.iter().position(|room| !room.is_space))
+            }?;
+            (index, rooms[index].room_id.clone())
+        };
+
+        self.selected_room = index;
+        self.dirty = true;
+        if self.has_history(&room_id) {
+            return None;
+        }
+        self.begin_history_load(&room_id);
+        Some(room_id)
     }
 
     /// Merges a backfill batch into a room, oldest first.
@@ -2510,10 +2967,15 @@ impl App {
             }
             "logout" => Effect::Logout,
             "yes" => {
-                // The second half of a `:leave` or a risky attachment open.
-                // Anything else cancels, so the confirmation is not a trap.
+                // The second half of a `:leave`, a `:forget` or a risky
+                // attachment open. Anything else cancels, so the confirmation is
+                // not a trap.
                 match self.pending_leave.take() {
-                    Some((room_id, name)) => Effect::Leave { room_id, name },
+                    Some(pending) => Effect::Leave {
+                        room_id: pending.room_id,
+                        name: pending.name,
+                        forget: pending.forget,
+                    },
                     None => match self.pending_media_open.take() {
                         Some((mxc_uri, file_name)) => Effect::OpenMedia {
                             mxc_uri,
@@ -2563,9 +3025,64 @@ impl App {
                 // Confirmed before it is sent, not after: leaving is
                 // irreversible for the room, and a command line is not the place
                 // to spend the reader's data on a slip.
-                self.pending_leave = Some((room_id, name));
+                self.pending_leave = Some(PendingLeave {
+                    room_id,
+                    name,
+                    forget: false,
+                });
                 self.ask("leave? type :yes to confirm".to_string());
                 self.dirty = true;
+                Effect::None
+            }
+            "forget" => {
+                // Leaving *and* forgetting, the permanent version of `:leave`.
+                // The same confirmation carries it: the reader who typed
+                // `:forget` still has to answer `:yes`.
+                let Some(room) = self.selected() else {
+                    self.complain("no room selected".to_string());
+                    self.dirty = true;
+                    return Effect::None;
+                };
+                let room_id = room.room_id.clone();
+                let name = room.name.clone();
+                self.pending_leave = Some(PendingLeave {
+                    room_id,
+                    name,
+                    forget: true,
+                });
+                self.ask("forget? type :yes to leave and erase it".to_string());
+                self.dirty = true;
+                Effect::None
+            }
+            "invite" => {
+                // The open room, like `:leave`: the daemon invites to the room
+                // the reader is in, and refuses a malformed id with a line.
+                let rest = command_args(&line).trim().to_string();
+                if rest.is_empty() {
+                    self.complain("usage: :invite @user:server".to_string());
+                    self.dirty = true;
+                    return Effect::None;
+                }
+                let Some(room) = self.selected() else {
+                    self.complain("no room selected".to_string());
+                    self.dirty = true;
+                    return Effect::None;
+                };
+                Effect::Invite {
+                    room_id: room.room_id.clone(),
+                    user_id: rest,
+                }
+            }
+            "create" => {
+                // Opens the dialog rather than creating from the line: a room is
+                // named, described and filed in it, and answering with one field
+                // on the command line would hide the rest. A name on the line
+                // prefills the first field.
+                self.open_create(false, command_args(&line));
+                Effect::None
+            }
+            "createspace" => {
+                self.open_create(true, command_args(&line));
                 Effect::None
             }
             "markread" => match self.selected() {
@@ -2717,6 +3234,7 @@ impl App {
                 // reader can type and this is how they reach it. Sending stays
                 // on Enter from Normal mode, and `:send` from the command line.
                 if self.pane == Pane::Composer {
+                    self.note_composer_edit();
                     let cursor = self.composer_cursor.min(self.composer.len());
                     self.composer.insert(cursor, '\n');
                     self.composer_cursor = cursor + 1;
@@ -2993,6 +3511,18 @@ impl App {
                 self.open_login_screen();
                 Effect::None
             }
+            // `C` and `ctrl-n` open the create dialog rather than creating
+            // anything outright: the rest of a room (topic, visibility, home
+            // space, invites) is answered in the form, and the command line has
+            // only room for a name.
+            Action::NewRoom => {
+                self.open_create(false, String::new());
+                Effect::None
+            }
+            Action::NewSpace => {
+                self.open_create(true, String::new());
+                Effect::None
+            }
             // scrollback counts lines *away* from the newest message, so
             // PageUp (towards the present) has to subtract. The cursor rides
             // along on a page hop, so the selection never points at thin air
@@ -3035,6 +3565,15 @@ impl App {
             Action::ReplyInThread => self.reply_to_cursor_message(true),
             Action::OpenAttachment => self.open_cursor_attachment(),
             Action::ReactToMessage => self.react_to_cursor_message(),
+            // The same toggle as `r`, reachable while typing; `Backtab` is not
+            // a character, so it is not eaten by text entry in Insert mode.
+            Action::ToggleReaction => self.react_to_cursor_message(),
+            Action::Yank => self.yank_cursor_message(),
+            Action::Paste => Effect::PasteClipboard,
+            Action::KillLine => self.kill_composer_line(),
+            Action::DeleteWord => self.delete_previous_word(),
+            Action::DeleteLine => self.clear_composer_line(),
+            Action::Undo => self.undo_composer(),
             Action::Redraw => {
                 self.force_timeline_redraw = true;
                 self.dirty = true;
@@ -3192,14 +3731,11 @@ impl App {
     /// The daemon held an attachment back because its type is risky to open
     /// blind. Shows the question on the status line and remembers it for a
     /// `:yes`.
-    pub(crate) fn media_needs_confirmation(
-        &mut self,
-        mxc_uri: String,
-        file_name: Option<String>,
-    ) {
-        let label = file_name
-            .as_deref()
-            .map_or_else(|| "this attachment".to_string(), |name| format!("\"{name}\""));
+    pub(crate) fn media_needs_confirmation(&mut self, mxc_uri: String, file_name: Option<String>) {
+        let label = file_name.as_deref().map_or_else(
+            || "this attachment".to_string(),
+            |name| format!("\"{name}\""),
+        );
         self.pending_media_open = Some((mxc_uri, file_name));
         self.ask(format!(
             "{label} can run or render as a document — type :yes to open it anyway"
@@ -3219,6 +3755,199 @@ impl App {
             Some(ComposerNote::Reply { sender, .. }) => Some(format!("reply to {sender}: ")),
             None => None,
         }
+    }
+
+    /// Pushes the current draft onto the undo stack before an edit.
+    ///
+    /// A no-op when the stack's top already holds this exact state, so an edit
+    /// that lands where the last one left off does not fill the stack with
+    /// duplicates. Bounded by [`COMPOSER_UNDO`], so a long typing session
+    /// cannot grow it without limit.
+    pub(crate) fn note_composer_edit(&mut self) {
+        let state = (self.composer.clone(), self.composer_cursor);
+        if self.composer_undo.last() == Some(&state) {
+            return;
+        }
+        self.composer_undo.push(state);
+        if self.composer_undo.len() > COMPOSER_UNDO {
+            self.composer_undo.remove(0);
+        }
+    }
+
+    /// Makes the composer the thing being typed into, returning the effect that
+    /// moves the terminal cursor with it.
+    ///
+    /// A composer edit that ran with the composer closed would be invisible:
+    /// `D`, `p` and Ctrl-r are reachable in Normal mode, and the composer row
+    /// is only drawn while it is focused. The edits that can run outside Insert
+    /// mode therefore put the reader back in the composer first.
+    fn enter_composer(&mut self) -> Effect {
+        let already = self.pane == Pane::Composer && self.mode == Mode::Insert;
+        self.pane = Pane::Composer;
+        self.mode = Mode::Insert;
+        if already {
+            Effect::None
+        } else {
+            Effect::FocusComposer
+        }
+    }
+
+    /// The byte index where the composer line holding the cursor begins.
+    fn composer_line_start(&self) -> usize {
+        let cursor = self.composer_cursor.min(self.composer.len());
+        self.composer[..cursor].rfind('\n').map_or(0, |at| at + 1)
+    }
+
+    /// The byte index where the composer line holding the cursor ends, its
+    /// newline excluded.
+    fn composer_line_end(&self) -> usize {
+        let cursor = self.composer_cursor.min(self.composer.len());
+        self.composer[cursor..]
+            .find('\n')
+            .map_or(self.composer.len(), |at| cursor + at)
+    }
+
+    /// Erases from the cursor back to the start of its line (Ctrl-u).
+    ///
+    /// The newline is left in place: killing a line is not joining two of them,
+    /// and the draft's shape is the reader's. A cursor already at the start of
+    /// its line has nothing to do and says nothing, the way the same key does
+    /// in a shell.
+    pub(crate) fn kill_composer_line(&mut self) -> Effect {
+        let start = self.composer_line_start();
+        let cursor = self.composer_cursor.min(self.composer.len());
+        if start == cursor {
+            return Effect::None;
+        }
+        self.note_composer_edit();
+        self.composer.replace_range(start..cursor, "");
+        self.composer_cursor = start;
+        self.enter_composer()
+    }
+
+    /// Erases the word before the cursor, stopping at the whitespace that ends
+    /// it (Ctrl-w).
+    ///
+    /// One press per word: the word in front of the cursor goes, and the blanks
+    /// that were already between it and the cursor go with the next press, so
+    /// "foo  bar" loses "bar", then "foo  ". A newline ends the search, so the
+    /// key never joins two composer lines by eating into the one above.
+    pub(crate) fn delete_previous_word(&mut self) -> Effect {
+        let cursor = self.composer_cursor.min(self.composer.len());
+        let mut start = cursor;
+        let mut chars = self.composer[..cursor].char_indices().rev().peekable();
+        // Skip the run of blanks the cursor sits after, but stop at a newline.
+        while let Some(&(index, ch)) = chars.peek() {
+            if ch == ' ' || ch == '\t' {
+                start = index;
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        // Then the word itself, up to the blank or newline in front of it.
+        while let Some(&(index, ch)) = chars.peek() {
+            if ch == ' ' || ch == '\t' || ch == '\n' {
+                break;
+            }
+            start = index;
+            chars.next();
+        }
+        if start == cursor {
+            return Effect::None;
+        }
+        self.note_composer_edit();
+        self.composer.replace_range(start..cursor, "");
+        self.composer_cursor = start;
+        self.enter_composer()
+    }
+
+    /// Empties the composer line the cursor is on (`D`).
+    ///
+    /// The line goes, not the newline at its end: this is "empty this line",
+    /// not "join the next one up". The composer is focused first, because `D`
+    /// is a Normal-mode key and a cleared line the reader cannot see would read
+    /// as the key having done nothing.
+    pub(crate) fn clear_composer_line(&mut self) -> Effect {
+        let start = self.composer_line_start();
+        let end = self.composer_line_end();
+        if start == end {
+            self.complain("nothing to clear on this line".to_string());
+            return Effect::None;
+        }
+        self.note_composer_edit();
+        self.composer.replace_range(start..end, "");
+        self.composer_cursor = start;
+        self.say("line cleared");
+        self.enter_composer()
+    }
+
+    /// Takes back the last composer edit (Ctrl-r).
+    ///
+    /// Only the draft is undone. A sent message is gone from here the moment
+    /// Enter is pressed -- [`App::send_composer`] empties the stack -- and a
+    /// message deleted on the server is not something a draft can restore;
+    /// undo puts back typing, never a message. The composer is opened so the
+    /// restored draft is on screen.
+    pub(crate) fn undo_composer(&mut self) -> Effect {
+        let Some((text, cursor)) = self.composer_undo.pop() else {
+            self.complain("nothing left to undo".to_string());
+            return Effect::None;
+        };
+        self.composer = text;
+        self.composer_cursor = cursor.min(self.composer.len());
+        self.say("undone");
+        self.enter_composer()
+    }
+
+    /// Copies the text of the message under the cursor (`y`).
+    ///
+    /// Through an effect, like the link verbs: the copy is a terminal-side
+    /// action and the model does not touch the clipboard. A row with no text --
+    /// an attachment with no caption, say -- says so rather than copying an
+    /// empty string over whatever was there.
+    pub(crate) fn yank_cursor_message(&mut self) -> Effect {
+        let Some((_, message)) = self.cursor_message() else {
+            self.status_line =
+                Some("no message selected — point at one with j/k, then press y".to_string());
+            self.dirty = true;
+            return Effect::None;
+        };
+        let sender = message.sender.clone();
+        let body = message.body.clone();
+        if body.is_empty() {
+            self.complain("nothing to copy on this row".to_string());
+            return Effect::None;
+        }
+        // Name what was copied. The row under the cursor is what `y` takes, but
+        // in the composer the cursor cannot be moved and the highlight is quiet,
+        // so the status line is the only place the target is spelled out.
+        self.say(format!("copied {sender}: {}", yank_snippet(&body)));
+        Effect::CopyText(body)
+    }
+
+    /// Puts `text` into the composer at the cursor, opening it.
+    ///
+    /// The destination of `p` and of a bracketed-paste event. Newlines are
+    /// kept: the composer is multi-line, and a pasted address list or code
+    /// block should arrive shaped the way it was copied. The whole insertion is
+    /// one undo step, not one per character, and the composer is focused so the
+    /// paste is visible.
+    pub fn insert_pasted(&mut self, text: &str) -> Effect {
+        if text.is_empty() {
+            self.complain("the clipboard is empty".to_string());
+            return Effect::None;
+        }
+        self.note_composer_edit();
+        let cursor = self.composer_cursor.min(self.composer.len());
+        self.composer.insert_str(cursor, text);
+        self.composer_cursor = cursor + text.len();
+        let count = text.chars().count();
+        self.say(format!(
+            "pasted {count} character{}",
+            if count == 1 { "" } else { "s" }
+        ));
+        self.enter_composer()
     }
 
     /// Emits a send effect for whatever is in the composer.
@@ -3243,6 +3972,9 @@ impl App {
         if body.trim().is_empty() {
             return Effect::None;
         }
+        // Undo takes back typing, never a message: once the draft is on its way
+        // to the daemon the stack has nothing left to restore it from.
+        self.composer_undo.clear();
 
         // Back to Normal on a real send only: the user is done typing and
         // leaving the cursor in the composer would invite a second message.
@@ -3397,6 +4129,24 @@ fn fuzzy_score(hay: &str, needle: &str) -> Option<u32> {
     Some(score.saturating_add(16).saturating_sub(start_penalty / 3))
 }
 
+/// A one-line taste of a copied message, for the status bar.
+///
+/// Whitespace is flattened -- a multi-line body would otherwise smear across
+/// the bottom line -- and the text is cut on a character boundary with an
+/// ellipsis, so the reader can tell which message `y` took without the row
+/// being on screen.
+fn yank_snippet(body: &str) -> String {
+    const MAX: usize = 40;
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let head: String = chars.by_ref().take(MAX).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 pub(crate) fn command_args(line: &str) -> String {
     line.trim_start()
         .split_once(char::is_whitespace)
@@ -3421,6 +4171,7 @@ impl App {
             Mode::Insert => "insert",
             Mode::Command => "command",
             Mode::Login => "login",
+            Mode::Create => "create",
         }
     }
 }

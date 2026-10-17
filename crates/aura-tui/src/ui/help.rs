@@ -18,11 +18,6 @@ const HELP_KEY_COLUMN: usize = 12;
 /// How far a binding is indented under its section header.
 const HELP_INDENT: usize = 2;
 
-/// A single column reads best narrow; letting it stretch to the window would
-/// defeat the point of the centered popup.
-const HELP_MAX_WIDTH: u16 = 56;
-const HELP_MIN_WIDTH: u16 = 24;
-
 /// The key as a user would write it, for the help popup and `aura keymap`.
 pub fn render_key(key: &crate::keymap::Key) -> String {
     match key {
@@ -42,7 +37,7 @@ pub fn render_key(key: &crate::keymap::Key) -> String {
 /// palette, and a header a filter could hide would only be in the way. The
 /// category survives as a trailing tag so the grouping is still legible.
 fn palette_lines(
-    entries: &[(crate::keymap::Key, crate::keymap::Action)],
+    entries: &[crate::ui::HelpEntry],
     selected: usize,
     styles: &Styles,
 ) -> Vec<Line<'static>> {
@@ -56,37 +51,48 @@ fn palette_lines(
     entries
         .iter()
         .enumerate()
-        .map(|(index, (key, action))| {
+        .map(|(index, entry)| {
             let chosen = index == selected;
-            let implemented = action.is_implemented();
             let marker = if chosen { "▸" } else { " " };
-            let key_style = if chosen { styles.accent } else { styles.help_key };
+            let key_style = if chosen {
+                styles.accent
+            } else {
+                styles.help_key
+            };
             let text_style = if chosen {
                 styles.selection_focused
-            } else if implemented {
+            } else {
                 styles.help_text
-            } else {
-                styles.faint
             };
-            // A declared action with no reducer arm is dimmed and tagged rather
-            // than hidden: the key is real and rebindable, it just does nothing
-            // yet, and a reader should see that instead of assuming a bug.
-            let tag = if implemented {
-                format!("  · {}", action.category().label())
-            } else {
-                format!("  · {} · not yet", action.category().label())
-            };
+            // The category and the mode(s) survive as trailing tags so the
+            // grouping and the "where does this key work" are both legible
+            // without a header a filter could hide.
+            let tag = format!(
+                "  · {} · {}",
+                entry.action.category().label(),
+                mode_tag(&entry.modes)
+            );
             Line::from(vec![
                 Span::styled(format!(" {marker} "), key_style),
                 Span::styled(
-                    format!("{:<key$}", render_key(key), key = HELP_KEY_COLUMN),
+                    format!("{:<key$}", render_key(&entry.key), key = HELP_KEY_COLUMN),
                     key_style,
                 ),
-                Span::styled(action.describe().to_string(), text_style),
+                Span::styled(entry.action.describe().to_string(), text_style),
                 Span::styled(tag, styles.faint),
             ])
         })
         .collect()
+}
+
+/// The modes an entry answers in, lowercased to match the hint bar's mode
+/// label, joined when a key is live in more than one.
+fn mode_tag(modes: &[crate::keymap::Mode]) -> String {
+    modes
+        .iter()
+        .map(|mode| mode.label().to_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -94,14 +100,11 @@ pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     let entries = app.help_matches();
     let content = entries.len().max(1) as u16;
 
-    let width = area
-        .width
-        .saturating_sub(4)
-        .clamp(HELP_MIN_WIDTH, HELP_MAX_WIDTH)
-        .min(area.width);
+    let width = super::popup_width(area);
     // The border eats two rows; keep a margin so the popup never touches the
-    // window edges.
-    let max_height = area.height.saturating_sub(4).max(5);
+    // window edges, and cap the height so a longer keymap scrolls rather than
+    // growing the popup.
+    let max_height = super::popup_max_height(area);
     let height = (content + 2).min(max_height);
 
     // The popup shows fewer rows than it has when the list is longer than the
@@ -122,17 +125,15 @@ pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     app.help_scroll = scroll;
     app.help_max_scroll = max_scroll;
 
-    let popup = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
+    let popup = super::centered_rect(area, width, height);
 
     let title = if app.help_filter_mode {
         format!(" filter: {}▏· enter run · esc clear ", app.help_filter)
     } else {
-        format!(" {} mode · / filter · enter run · ? close ", app.mode_label())
+        format!(
+            " {} mode · / filter · enter run · ? close ",
+            app.mode_label()
+        )
     };
 
     // Clear so the popup does not show the room list through its own background,
@@ -229,10 +230,7 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
     // than the confirmation it started as.
     let (message, tone) = match app.join_notice() {
         Some((text, tone)) => (text, tone),
-        None => (
-            app.status_line.clone().unwrap_or_default(),
-            app.status_tone,
-        ),
+        None => (app.status_line.clone().unwrap_or_default(), app.status_tone),
     };
     let message = if message.is_empty() {
         String::new()
@@ -350,7 +348,7 @@ mod tests {
         assert!(rendered.contains("/ filter"), "the title hints the filter");
         // One line per action: the highlighted row's description is drawn, not
         // a fragment.
-        let first = app.help_matches()[0].1.describe();
+        let first = app.help_matches()[0].action.describe();
         assert!(
             rendered.contains(first),
             "expected {first:?} in the popup: {rendered}"
@@ -361,21 +359,99 @@ mod tests {
     fn the_palette_tags_every_action_with_its_category() {
         let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
         app.show_help = true;
+
+        // Every category that has at least one binding survives into the list,
+        // so filtering and reordering did not throw the grouping away. The list
+        // scrolls now, so this is checked against the entries rather than only
+        // the rows the popup happens to show.
+        let present: Vec<_> = app
+            .help_entries()
+            .into_iter()
+            .map(|entry| entry.action.category())
+            .collect();
+        for category in crate::keymap::Category::all() {
+            assert!(
+                present.contains(&category),
+                "help should still carry the {} group",
+                category.label()
+            );
+        }
+
+        // And the tag is drawn on the rows the popup does show: the top of the
+        // list is navigation, and its label rides at the end of each row.
         let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains(crate::keymap::Category::Navigation.label()),
+            "a category tag should reach the screen: {rendered}"
+        );
+    }
 
-        // Every category that has at least one binding is legible as a tag, so
-        // filtering and reordering did not throw the grouping away.
-        for category in crate::keymap::Category::all() {
-            assert!(
-                rendered.contains(category.label()),
-                "help should tag the {} group",
-                category.label()
-            );
-        }
+    /// The palette lists both the Normal and the composer keys, each tagged
+    /// with where it works, so paste and the Alt verbs are discoverable from the
+    /// same list as the timeline's keys.
+    #[test]
+    fn the_palette_labels_each_binding_with_its_mode() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.show_help = true;
+        let entries = app.help_entries();
+
+        // The composer's chords are on the list as their own insert rows, next
+        // to the normal-mode key that shares the action.
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.action == crate::keymap::Action::Paste
+                    && e.modes == vec![crate::keymap::Mode::Insert]),
+            "ctrl-p is listed as an insert binding: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.action == crate::keymap::Action::Yank
+                    && e.modes == vec![crate::keymap::Mode::Insert]),
+            "alt-y is listed as an insert binding"
+        );
+        // A chord live in both modes folds into one row carrying both tags.
+        let undo = entries
+            .iter()
+            .find(|entry| entry.action == crate::keymap::Action::Undo)
+            .expect("undo is listed");
+        assert_eq!(
+            undo.modes,
+            vec![crate::keymap::Mode::Normal, crate::keymap::Mode::Insert],
+            "undo folds its two modes into one row"
+        );
+
+        // The tag reaches the screen: alt-y sits near the top of the list.
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("alt-y") && rendered.contains("insert"),
+            "the copy chord and its mode tag should be listed: {rendered}"
+        );
+    }
+
+    /// The popup does not grow with the keymap: on a tall terminal the full
+    /// list is still taller than the fixed popup, so it scrolls.
+    #[test]
+    fn the_palette_keeps_a_fixed_height_on_a_tall_terminal() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.help_max_scroll > 0,
+            "the capped popup scrolls even with room to spare"
+        );
     }
 
     #[test]
@@ -408,7 +484,10 @@ mod tests {
         // It fits: unchanged.
         assert_eq!(fit_words("copied", 20), "copied");
         // The last whole word goes, not the last letters of it.
-        assert_eq!(fit_words("aperçu : rien n'est envoyé", 20), "aperçu : rien…");
+        assert_eq!(
+            fit_words("aperçu : rien n'est envoyé", 20),
+            "aperçu : rien…"
+        );
         // A budget of one column buys the ellipsis and nothing else, and a
         // budget of none buys nothing at all rather than an overflow.
         assert_eq!(fit_words("copied", 1), "…");

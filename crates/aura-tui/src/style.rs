@@ -9,6 +9,8 @@ use std::hash::{Hash, Hasher};
 
 use aura_core::config::ReplyGlyphColour;
 use aura_theme::{Mode, Rgb, Theme};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
 /// How many distinct sender colours are handed out.
@@ -96,6 +98,14 @@ const BANNER_MIX: f32 = 0.45;
 /// "quieter", not "harder".
 const QUOTE_CONTRAST: f32 = 4.5;
 
+/// How far everything behind a modal popup is pulled toward the window
+/// background, from 0 (untouched) to 1 (the background itself).
+///
+/// Past halfway: the backdrop reads as furniture behind the popup rather than
+/// as a second thing to read, without vanishing so completely that the reader
+/// loses the shape of the window.
+pub(crate) const SCRIM_MIX: f32 = 0.55;
+
 /// Converts a palette colour to a ratatui colour.
 ///
 /// Truecolor rather than indexed: Omarchy themes carry full 24-bit values, and
@@ -103,6 +113,18 @@ const QUOTE_CONTRAST: f32 = 4.5;
 /// terminal to advertise truecolor, which every Omarchy terminal does.
 fn rgb(value: Rgb) -> Color {
     Color::Rgb(value.r, value.g, value.b)
+}
+
+/// Pulls a resolved palette colour toward the scrim background.
+///
+/// `None` when the colour is not one this client resolved -- the terminal
+/// default, or an indexed ANSI entry -- so the caller falls back to the
+/// terminal's own dim attribute.
+fn scrim(color: Color, background: Rgb) -> Option<Color> {
+    match color {
+        Color::Rgb(r, g, b) => Some(rgb(Rgb::new(r, g, b).mix(background, SCRIM_MIX))),
+        _ => None,
+    }
 }
 
 /// Pre-computed styles, so the draw loop never recomputes a blend.
@@ -198,11 +220,11 @@ impl Styles {
         // A reply keeps its own hue (cyan, distinct from the accent that draws
         // borders and the hashed sender colours) so the quoted line is visibly a
         // reply even before you read it.
-        let reply = Style::default().fg(rgb(
-            theme
-                .cyan
-                .ensure_contrast(theme.background, theme.foreground, REPLY_CONTRAST),
-        ));
+        let reply = Style::default().fg(rgb(theme.cyan.ensure_contrast(
+            theme.background,
+            theme.foreground,
+            REPLY_CONTRAST,
+        )));
 
         // The quoted text sits between the clock's dim grey and the body's own
         // foreground: readable at a glance, never competing with the answer. It
@@ -223,10 +245,11 @@ impl Styles {
         let link = theme
             .accent
             .ensure_contrast(theme.background, theme.foreground, LINK_CONTRAST);
-        let link_domain = theme
-            .accent
-            .mix(theme.faint, DOMAIN_MIX)
-            .ensure_contrast(theme.background, theme.foreground, DOMAIN_CONTRAST);
+        let link_domain = theme.accent.mix(theme.faint, DOMAIN_MIX).ensure_contrast(
+            theme.background,
+            theme.foreground,
+            DOMAIN_CONTRAST,
+        );
 
         let mode_insert = Style::default()
             .fg(rgb(theme.accent))
@@ -285,6 +308,36 @@ impl Styles {
 
             sender_colors: sender_colors(theme),
             theme: *theme,
+        }
+    }
+
+    /// Dims everything behind a modal popup.
+    ///
+    /// Called once, after the body is drawn and before the popup: every cell in
+    /// `area` is pulled toward the window background, so the popup is the one
+    /// surface left at full strength. The popup's own `Clear` then resets its
+    /// rectangle and repaints it, so the popup is never dimmed by this.
+    ///
+    /// A colour this client resolved itself (truecolor, from the palette) is
+    /// mixed numerically toward the background. The foreground of anything else
+    /// -- the terminal default, an indexed ANSI entry -- carries no value we
+    /// could mix, so it is pulled back with the terminal's dim attribute, the
+    /// closest honest equivalent. An unmixed background is already the page and
+    /// is left alone.
+    pub fn dim_backdrop(&self, buffer: &mut Buffer, area: Rect) {
+        let background = self.theme.background;
+        for row in area.y..area.bottom() {
+            for column in area.x..area.right() {
+                let cell = &mut buffer[(column, row)];
+                cell.fg = match scrim(cell.fg, background) {
+                    Some(color) => color,
+                    None => {
+                        cell.modifier |= Modifier::DIM;
+                        cell.fg
+                    }
+                };
+                cell.bg = scrim(cell.bg, background).unwrap_or(cell.bg);
+            }
         }
     }
 
@@ -367,7 +420,7 @@ impl Styles {
             crate::keymap::Mode::Normal => self.mode_normal,
             crate::keymap::Mode::Insert => self.mode_insert,
             crate::keymap::Mode::Command => self.mode_command,
-            crate::keymap::Mode::Login => self.mode_insert,
+            crate::keymap::Mode::Login | crate::keymap::Mode::Create => self.mode_insert,
         }
     }
 }
@@ -442,6 +495,8 @@ fn lift(color: Rgb, theme: &Theme, minimum: f32) -> Rgb {
 mod tests {
     use super::Styles;
     use aura_theme::{Rgb, Theme};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
 
     fn styles(theme: &Theme) -> Styles {
@@ -519,6 +574,41 @@ mod tests {
         );
     }
 
+    /// The modal scrim pulls a resolved colour toward the theme background by
+    /// exactly [`super::SCRIM_MIX`], and a colour this client did not resolve
+    /// (the terminal default) falls back to the dim attribute because it cannot
+    /// be mixed.
+    #[test]
+    fn the_scrim_pulls_the_backdrop_toward_the_background() {
+        let theme = Theme::default();
+        let styles = styles(&theme);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        buffer[(0, 0)].set_fg(super::rgb(theme.foreground));
+        buffer[(0, 0)].set_bg(super::rgb(theme.surface));
+        buffer[(1, 0)].set_fg(Color::Reset);
+
+        styles.dim_backdrop(&mut buffer, Rect::new(0, 0, 2, 1));
+
+        assert_eq!(
+            buffer[(0, 0)].fg,
+            super::rgb(theme.foreground.mix(theme.background, super::SCRIM_MIX)),
+            "a palette colour is mixed toward the background"
+        );
+        assert_eq!(
+            buffer[(0, 0)].bg,
+            super::rgb(theme.surface.mix(theme.background, super::SCRIM_MIX)),
+            "the surface behind the popup is mixed too"
+        );
+        assert!(
+            !buffer[(0, 0)].modifier.contains(Modifier::DIM),
+            "a mixed colour is not also dimmed, or it would double back"
+        );
+        assert!(
+            buffer[(1, 0)].modifier.contains(Modifier::DIM),
+            "an unmixable colour takes the dim attribute instead"
+        );
+    }
+
     #[test]
     fn the_reply_colour_is_readable_and_set_apart_from_quiet_text() {
         let theme = Theme::default();
@@ -527,9 +617,7 @@ mod tests {
         let Some(Color::Rgb(r, g, b)) = styles.reply.fg else {
             panic!("reply has no colour")
         };
-        assert!(
-            Rgb::new(r, g, b).contrast_ratio(theme.background) >= super::REPLY_CONTRAST - 0.01
-        );
+        assert!(Rgb::new(r, g, b).contrast_ratio(theme.background) >= super::REPLY_CONTRAST - 0.01);
         // ...and clearly not just another shade of the quiet text it replaces.
         assert_ne!(styles.reply.fg, styles.muted.fg);
         assert_ne!(styles.reply.fg, styles.faint.fg);
@@ -666,7 +754,9 @@ cyan = "#FF0000"
         let styles = styles(&theme);
         let author = Color::Rgb(theme.accent.r, theme.accent.g, theme.accent.b);
 
-        let quieted = theme.accent.mix(theme.background, super::GLYPH_BACKGROUND_MIX);
+        let quieted = theme
+            .accent
+            .mix(theme.background, super::GLYPH_BACKGROUND_MIX);
         let glyph = styles.reply_glyph(Some(author), super::ReplyGlyphColour::Sender);
         assert_eq!(
             glyph.fg,
@@ -680,12 +770,21 @@ cyan = "#FF0000"
         // sender route.
         let muted = styles.reply_glyph(Some(author), super::ReplyGlyphColour::Muted);
         let expected_muted = super::lift(
-            theme.muted.mix(theme.background, super::GLYPH_BACKGROUND_MIX),
+            theme
+                .muted
+                .mix(theme.background, super::GLYPH_BACKGROUND_MIX),
             &theme,
             super::GLYPH_CONTRAST,
         );
-        assert_eq!(muted.fg, Some(super::rgb(expected_muted)), "the muted grey, quieted");
-        assert_ne!(muted.fg, glyph.fg, "and a different colour from the author's");
+        assert_eq!(
+            muted.fg,
+            Some(super::rgb(expected_muted)),
+            "the muted grey, quieted"
+        );
+        assert_ne!(
+            muted.fg, glyph.fg,
+            "and a different colour from the author's"
+        );
     }
 
     /// "35% background" is invisible on a low-contrast theme, and on a light

@@ -28,7 +28,9 @@ const LABEL_COLUMNS: usize = 10;
 /// Columns a value may occupy before it is elided: the pane's inner width minus
 /// the label column and the spaces that pad it.
 fn value_columns() -> usize {
-    (WIDTH as usize).saturating_sub(2).saturating_sub(LABEL_COLUMNS + 2)
+    (WIDTH as usize)
+        .saturating_sub(2)
+        .saturating_sub(LABEL_COLUMNS + 2)
 }
 
 pub(super) fn draw_room_info(frame: &mut Frame, app: &App, area: Rect) {
@@ -82,6 +84,9 @@ fn fields(room: &RoomSummary, now: u64, styles: &Styles) -> Vec<Line<'static>> {
             styles,
         ),
     ];
+    if !room.spaces.is_empty() {
+        lines.push(field("space", &room.spaces.join(", "), styles));
+    }
     if !room.join_rule.is_empty() {
         lines.push(field("access", &room.join_rule, styles));
     }
@@ -248,7 +253,10 @@ mod tests {
             wrapped.iter().all(|line| line.chars().count() <= 12),
             "no line overflows: {wrapped:?}"
         );
-        assert_eq!(wrapped.concat().replace(' ', ""), "hellotherethisisalongertopic");
+        assert_eq!(
+            wrapped.concat().replace(' ', ""),
+            "hellotherethisisalongertopic"
+        );
     }
 
     #[test]
@@ -266,9 +274,43 @@ mod tests {
             .draw(|frame| super::draw_room_info(frame, &app, area))
             .unwrap();
         let rendered = buffer_text(&terminal);
-        for needle in ["members", "12", "encrypted", "yes", "access", "invite", "topic"] {
+        for needle in [
+            "members",
+            "12",
+            "encrypted",
+            "yes",
+            "access",
+            "invite",
+            "topic",
+        ] {
             assert!(rendered.contains(needle), "missing {needle:?}: {rendered}");
         }
+    }
+
+    #[test]
+    fn the_pane_names_the_space_a_room_sits_under() {
+        let mut selected = room("!a:matrix.org", "Ana", 0, 0);
+        selected.spaces = vec!["Café".to_string(), "Projets".to_string()];
+        let mut app = app_with(vec![selected]);
+        app.show_room_info = true;
+        let area = Rect::new(0, 0, 40, 24);
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        terminal
+            .draw(|frame| super::draw_room_info(frame, &app, area))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("space"),
+            "the field is labelled: {rendered}"
+        );
+        assert!(
+            rendered.contains("Café"),
+            "the parent space is named: {rendered}"
+        );
+        assert!(
+            rendered.contains("Projets"),
+            "and so is the second one: {rendered}"
+        );
     }
 
     #[test]

@@ -433,8 +433,10 @@ pub(super) fn draw_suggestions(frame: &mut Frame, app: &App, area: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use crate::keymap::Action;
+    use crate::keymap::{Action, Mode};
+    use crate::ui::model::COMPOSER_UNDO;
     use crate::ui::test_util::*;
+    use crate::ui::{Effect, Pane};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -627,5 +629,194 @@ mod tests {
         let shown = buffer_text(&terminal);
         assert!(shown.contains("delta"), "the caret's own row is on screen");
         assert!(!shown.contains("alpha"), "the head has scrolled off");
+    }
+
+    /// Ctrl-u takes back the caret's line, from the caret to the line start.
+    /// The newline in front is left where it is, so killing a line never joins
+    /// it to the one above, and the caret lands on a character boundary even
+    /// when the line held an emoji.
+    #[test]
+    fn kill_line_erases_to_the_start_of_the_caret_line() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer = "première ligne\ndeuxième".into();
+        app.composer_cursor = app.composer.len();
+        app.act(Action::KillLine);
+        assert_eq!(app.composer, "première ligne\n", "the caret's line is gone");
+        assert_eq!(app.composer_cursor, "première ligne\n".len());
+
+        // From the middle of a line only the head goes; the tail is kept.
+        app.composer = "abcdef".into();
+        app.composer_cursor = 4;
+        app.act(Action::KillLine);
+        assert_eq!(app.composer, "ef");
+        assert_eq!(app.composer_cursor, 0);
+
+        // An emoji is several bytes but one caret step: the kill lands on a
+        // boundary, not in the middle of the glyph.
+        app.composer = "a👍b".into();
+        app.composer_cursor = "a👍".len();
+        app.act(Action::KillLine);
+        assert_eq!(app.composer, "b");
+        assert_eq!(app.composer_cursor, 0);
+    }
+
+    #[test]
+    fn kill_line_at_the_line_start_changes_nothing() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer = "\nxyz".into();
+        app.composer_cursor = 1; // the start of the second line
+        assert_eq!(app.act(Action::KillLine), Effect::None);
+        assert_eq!(app.composer, "\nxyz", "the line above is untouched");
+        assert!(app.composer_undo.is_empty(), "and no undo step was spent");
+    }
+
+    /// Ctrl-w takes back one word and stops at the spaces: the word first, the
+    /// blanks in front of it on the next press. A newline stops it too, so it
+    /// never eats into the line above.
+    #[test]
+    fn delete_word_stops_at_the_spaces() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+
+        app.composer = "foo  bar".into();
+        app.composer_cursor = app.composer.len();
+        app.act(Action::DeleteWord);
+        assert_eq!(app.composer, "foo  ", "the word goes, the blanks stay");
+        assert_eq!(app.composer_cursor, 5);
+
+        app.act(Action::DeleteWord);
+        assert_eq!(
+            app.composer, "",
+            "the next press takes the blanks and the word"
+        );
+
+        // A word with accents goes whole: the step back counts characters.
+        app.composer = "héllo wörld".into();
+        app.composer_cursor = app.composer.len();
+        app.act(Action::DeleteWord);
+        assert_eq!(app.composer, "héllo ");
+    }
+
+    #[test]
+    fn delete_word_at_the_line_start_cannot_join_lines() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer = "above\nword".into();
+        app.composer_cursor = "above\n".len();
+        assert_eq!(app.act(Action::DeleteWord), Effect::None);
+        assert_eq!(app.composer, "above\nword", "nothing on this line to take");
+    }
+
+    /// `D` empties the caret's line in a multi-line draft, leaving the newline
+    /// so the lines below do not come up. It opens the composer, because the
+    /// key lives in Normal mode and a cleared line nobody can see reads as the
+    /// key having done nothing.
+    #[test]
+    fn clear_line_empties_one_line_and_keeps_the_break() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.composer = "alpha\nbravo\ncharlie".into();
+        app.composer_cursor = "alpha\nbr".len(); // inside "bravo"
+        let effect = app.act(Action::DeleteLine);
+        assert_eq!(
+            app.composer, "alpha\n\ncharlie",
+            "only the middle line went"
+        );
+        assert_eq!(app.composer_cursor, "alpha\n".len());
+        assert_eq!(effect, Effect::FocusComposer, "and the composer is opened");
+        assert_eq!(app.pane, Pane::Composer);
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn clear_line_on_an_empty_composer_says_so() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        assert_eq!(app.act(Action::DeleteLine), Effect::None);
+        assert!(
+            app.status_line
+                .as_deref()
+                .unwrap_or_default()
+                .contains("nothing to clear"),
+            "{:?}",
+            app.status_line
+        );
+    }
+
+    /// Ctrl-r walks the draft back one edit at a time, and a paste is one edit:
+    /// it comes back in one press, not one per character.
+    #[test]
+    fn undo_walks_back_one_edit_at_a_time() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+
+        app.insert_pasted("un");
+        app.insert_pasted(" deux");
+        assert_eq!(app.composer, "un deux");
+
+        app.act(Action::Undo);
+        assert_eq!(app.composer, "un", "one paste back");
+        app.act(Action::Undo);
+        assert_eq!(app.composer, "", "and the other");
+        assert_eq!(app.act(Action::Undo), Effect::None, "nothing left");
+        assert!(
+            app.status_line
+                .as_deref()
+                .unwrap_or_default()
+                .contains("nothing left to undo")
+        );
+    }
+
+    /// Send leaves nothing to undo: undo takes back typing, not a message that
+    /// is already on its way to the daemon.
+    #[test]
+    fn sending_empties_the_undo_stack() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.insert_pasted("hello");
+        assert!(!app.composer_undo.is_empty());
+
+        app.act(Action::Send);
+        assert!(app.composer.is_empty(), "the draft was sent");
+        assert!(app.composer_undo.is_empty(), "and cannot be un-sent");
+    }
+
+    #[test]
+    fn the_undo_stack_is_bounded() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        for index in 0..(COMPOSER_UNDO + 10) {
+            app.composer = format!("draft {index}");
+            app.composer_cursor = app.composer.len();
+            app.note_composer_edit();
+        }
+        assert_eq!(app.composer_undo.len(), COMPOSER_UNDO);
+    }
+
+    /// A paste keeps its newlines and is one undo step; an empty paste is
+    /// refused rather than recorded.
+    #[test]
+    fn paste_keeps_newlines_and_is_one_step() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.insert_pasted("première\ndeuxième");
+        assert_eq!(
+            app.composer, "première\ndeuxième",
+            "newlines survive a paste"
+        );
+        assert_eq!(app.composer_cursor, app.composer.len());
+        assert_eq!(app.composer_undo.len(), 1, "one edit, one step");
+
+        let before = app.composer.clone();
+        assert_eq!(app.insert_pasted(""), Effect::None);
+        assert_eq!(app.composer, before, "an empty paste changes nothing");
+        assert_eq!(app.composer_undo.len(), 1, "and adds no step");
+    }
+
+    /// `p` is a request the event loop answers: the model hands back the effect
+    /// and never touches the clipboard itself.
+    #[test]
+    fn p_asks_the_event_loop_for_the_clipboard() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        assert_eq!(app.act(Action::Paste), Effect::PasteClipboard);
     }
 }

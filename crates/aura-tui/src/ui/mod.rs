@@ -8,6 +8,7 @@
 //! Aura's state only changes on those events.
 
 mod composer;
+mod create;
 mod help;
 mod login;
 mod model;
@@ -17,16 +18,17 @@ mod room_info;
 mod shimmer;
 mod sidebar;
 mod space;
+pub(crate) mod spinner;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod theme;
 mod timeline;
-pub(crate) mod spinner;
 mod verification;
 
 pub use login::LoginFocus;
-pub use model::{App, Connection, Divider, Edit, Message, Reaction, Tone};
-pub(crate) use model::{HistoryLoad, HISTORY_GHOST_DELAY};
+pub(crate) use model::CreateFocus;
+pub use model::{App, Connection, Divider, Edit, HelpEntry, Message, Reaction, Tone};
+pub(crate) use model::{HISTORY_GHOST_DELAY, HistoryLoad};
 pub use recovery::Recovery;
 pub use theme::ThemePicker;
 pub(crate) use theme::handle_key as theme_picker_key;
@@ -40,6 +42,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
+
+use aura_core::CreateRoom;
 
 use crate::keymap::Mode;
 #[cfg(test)]
@@ -123,10 +127,24 @@ pub enum Effect {
     /// Leave the room the reader is reading.
     ///
     /// `name` rides along so the confirmation can name it; the daemon acts on
-    /// the id.
+    /// the id. `forget` leaves *and* erases the room, the permanent half of the
+    /// pair the dialog and `:forget` both reach.
     Leave {
         room_id: String,
         name: String,
+        forget: bool,
+    },
+    /// Create a room or a space from the dialog.
+    ///
+    /// The whole form travels as one request rather than field by field: the
+    /// daemon validates and shapes it (preset, visibility, space type, the
+    /// `m.space.child` link), and a half-built room is never a state either side
+    /// can be in.
+    CreateRoom(CreateRoom),
+    /// Invite a user to a room.
+    Invite {
+        room_id: String,
+        user_id: String,
     },
     /// Open or copy a link the reader pointed at.
     ///
@@ -139,6 +157,18 @@ pub enum Effect {
         domain: String,
         copy: bool,
     },
+    /// Put a row's text on the system clipboard.
+    ///
+    /// The text is carried rather than an index into the message: the row can
+    /// still be redacted or edited before the copy runs, and what the reader
+    /// asked to copy is what was on screen.
+    CopyText(String),
+    /// Put the system clipboard into the composer.
+    ///
+    /// A request rather than a payload: only the event loop may spawn a
+    /// clipboard helper, and reading can fail where neither `wl-paste` nor
+    /// `xclip` is installed.
+    PasteClipboard,
     /// Annotate the message the cursor points at.
     React {
         room_id: String,
@@ -205,25 +235,74 @@ pub enum Effect {
     /// Ask the daemon where key backup and recovery stand.
     RecoveryStatus,
     /// Create a recovery key (and a key backup if there is none).
-    RecoveryEnable { passphrase: Option<String> },
+    RecoveryEnable {
+        passphrase: Option<String>,
+    },
     /// Unlock the account's secrets with a recovery key.
-    RecoveryRecover { key: String },
+    RecoveryRecover {
+        key: String,
+    },
     /// Finish the cross-signing setup, asking the daemon for the one
     /// password-assisted exchange when the homeserver demands interactive auth.
     ///
     /// The password crosses the socket once and is dropped; it is never stored
     /// or logged, so entering it on the `:` line is as safe as the recovery key
     /// already is.
-    BootstrapCrossSigning { password: Option<String> },
+    BootstrapCrossSigning {
+        password: Option<String>,
+    },
     /// Regenerate the cross-signing identity, proving it with the password.
     ///
     /// Irreversible for other sessions (they fall back to unverified), which is
     /// why the password is required here: the reader cannot reset identity by
     /// accident. It crosses the socket once and is dropped.
-    ResetIdentity { password: String },
+    ResetIdentity {
+        password: String,
+    },
     /// Move the terminal cursor into the composer, so typing feels immediate
     /// instead of having to infer the insertion point from the highlight.
     FocusComposer,
+}
+
+/// The surface a modal popup takes, shared by the keymap palette and the space
+/// browser so the two are the same box rather than two that merely resemble
+/// each other. A popup is at most 68 columns and 50 rows and is centred on the
+/// frame; it never grows or shrinks once its content reaches the ceiling, and
+/// both scroll a list longer than they can show.
+const POPUP_MAX_WIDTH: u16 = 68;
+const POPUP_MIN_WIDTH: u16 = 24;
+const POPUP_MAX_HEIGHT: u16 = 50;
+const POPUP_MIN_HEIGHT: u16 = 5;
+
+/// The width a popup takes in `area`: a margin off each edge, capped so a wide
+/// window does not stretch it into a pane.
+fn popup_width(area: Rect) -> u16 {
+    area.width
+        .saturating_sub(4)
+        .clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH)
+        .min(area.width)
+}
+
+/// The tallest a popup may stand in `area`: a single row of margin top and
+/// bottom so the popup fills the window, capped so a tall one is still a box
+/// rather than a full-height pane.
+fn popup_max_height(area: Rect) -> u16 {
+    area.height
+        .saturating_sub(2)
+        .clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
+        .min(area.height)
+}
+
+/// A `width` by `height` box centred in `area`.
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -285,6 +364,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         login::draw_login(frame, app, area);
         return;
     }
+
+    // A popup owns the window: everything behind it recedes toward the theme's
+    // background so the popup is the one surface left at full strength and its
+    // accent border reads as the live thing. Applied once, before the first
+    // overlay -- each popup clears its own rectangle afterwards and so is never
+    // dimmed. Login is its own screen and returned above.
+    let popup_open = app.show_help
+        || app.link_picker.is_some()
+        || app.space_browser.is_some()
+        || app.theme_picker.is_some()
+        || app.recovery.key().is_some()
+        || app.create.is_some();
+    if popup_open {
+        app.styles.dim_backdrop(frame.buffer_mut(), area);
+    }
+
     if app.show_help {
         app.image_placements.clear();
         help::draw_help(frame, app, area);
@@ -297,10 +392,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     // The space browser sits over the timeline too: it is a detour to somewhere
-    // else, taken without losing the room behind it.
+    // else, taken without losing the room behind it. It is given the whole frame
+    // so it is the same fixed surface, in the same place, as the keymap palette.
     if app.space_browser.is_some() {
         app.image_placements.clear();
-        space::draw_space_browser(frame, app, rows[1]);
+        space::draw_space_browser(frame, app, area);
     }
 
     // Drawn last: the theme picker is a choice about the whole window, so it
@@ -315,6 +411,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.recovery.key().is_some() {
         app.image_placements.clear();
         recovery::draw_key(frame, app, area);
+    }
+
+    // The create dialog is modal and last: it is the reader's active work, so
+    // nothing draws over it.
+    if app.create.is_some() {
+        app.image_placements.clear();
+        create::draw_create(frame, app, area);
     }
 }
 
@@ -405,17 +508,10 @@ fn draw_first_sync_screen(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
     let is_utf8 = app.spinner_unicode;
 
-    // Short ASCII banner.
+    // The wordmark is shared with the CLI's install prompt (aura-core), so a
+    // change lands in both places at once.
     let banner = if is_utf8 {
-        r#"   ▄████████ ███    █▄     ▄████████    ▄████████
-  ███    ███ ███    ███   ███    ███   ███    ███
-  ███    ███ ███    ███   ███    ███   ███    ███
-  ███    ███ ███    ███  ▄███▄▄▄▄██▀   ███    ███
-▀███████████ ███    ███ ▀▀███▀▀▀▀▀   ▀███████████
-  ███    ███ ███    ███ ▀███████████   ███    ███
-  ███    ███ ███    ███   ███    ███   ███    ███
-  ███    █▀  ████████▀    ███    ███   ███    █▀
-                          ███    ███"#
+        aura_core::WORDMARK
     } else {
         "  +------------------------------+\n  |  Aura — first sync             |\n  +------------------------------+"
     };
@@ -423,7 +519,11 @@ fn draw_first_sync_screen(frame: &mut Frame, app: &App, area: Rect) {
     // Current step with spinner.
     let step_label = app.first_sync_step.label();
     let spinner = if app.animations {
-        crate::ui::spinner::frame(app.first_sync_started.map_or(std::time::Duration::ZERO, |s| s.elapsed()), is_utf8)
+        crate::ui::spinner::frame(
+            app.first_sync_started
+                .map_or(std::time::Duration::ZERO, |s| s.elapsed()),
+            is_utf8,
+        )
     } else {
         crate::ui::spinner::still(is_utf8)
     };
@@ -486,7 +586,10 @@ fn draw_first_sync_screen(frame: &mut Frame, app: &App, area: Rect) {
                 .into_iter()
                 .zip(levels)
                 .map(|(glyph, level)| {
-                    Span::styled(glyph.to_string(), Style::default().fg(banner_ramp.color(level)))
+                    Span::styled(
+                        glyph.to_string(),
+                        Style::default().fg(banner_ramp.color(level)),
+                    )
                 })
                 .collect::<Vec<_>>();
             lines.push(Line::from(spans));
@@ -503,7 +606,11 @@ fn draw_first_sync_screen(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(Span::styled(elapsed, styles.muted)));
     }
     for err_line in error_lines {
-        let style = if err_line.starts_with("  error:") { styles.danger } else { styles.muted };
+        let style = if err_line.starts_with("  error:") {
+            styles.danger
+        } else {
+            styles.muted
+        };
         lines.push(Line::from(Span::styled(err_line, style)));
     }
 
@@ -599,8 +706,8 @@ mod tests {
     use crate::ui::model::{HISTORY, PAGE, PENDING_EDITS, PENDING_REACTIONS, REACTION_KEY};
     use crate::ui::test_util::*;
     use crate::ui::timeline::{
-        LinkCollection, RenderOptions, ReplyQuote, query_ranges, quote_rows,
-        render_messages, render_timeline,
+        LinkCollection, RenderOptions, ReplyQuote, query_ranges, quote_rows, render_messages,
+        render_timeline,
     };
     use aura_core::config::{ReplyGlyph, ReplyGlyphColour};
     use aura_core::state::{RoomPreview, SpaceRoom};
@@ -608,6 +715,7 @@ mod tests {
     use aura_theme::{Rgb, Theme};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
     use ratatui::style::{Color, Style};
     use ratatui::text::Line;
     use std::collections::VecDeque;
@@ -672,7 +780,11 @@ mod tests {
         assert_eq!(app.pending_joins.len(), 1);
 
         app.begin_join("#autre:example.com");
-        assert_eq!(app.pending_joins.len(), 2, "a different alias is its own row");
+        assert_eq!(
+            app.pending_joins.len(),
+            2,
+            "a different alias is its own row"
+        );
     }
 
     /// Esc calls the wait off: the rows go, and the effect carries every alias
@@ -1015,6 +1127,37 @@ mod tests {
         );
     }
 
+    /// The daemon shows a sent message the moment it goes out, and the same
+    /// event comes back in the next `/sync`: the second copy is the first, not a
+    /// new message. Before the guard the sender saw everything they wrote twice.
+    #[test]
+    fn the_sync_echo_of_a_sent_message_is_not_a_second_row() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.push_message(row("$m1", 1, "salut"), "!a");
+
+        assert_eq!(
+            app.messages("!a").map(VecDeque::len),
+            Some(1),
+            "the echo of an event already on screen is dropped"
+        );
+
+        // A genuine second message with its own id still lands.
+        app.push_message(row("$m2", 2, "encore"), "!a");
+        assert_eq!(app.messages("!a").map(VecDeque::len), Some(2));
+    }
+
+    /// A row with no event id yet is never treated as a duplicate of another
+    /// id-less row, so a locally built placeholder is not swallowed.
+    #[test]
+    fn rows_without_an_event_id_are_not_deduplicated() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("", 1, "un"), "!a");
+        app.push_message(row("", 2, "deux"), "!a");
+
+        assert_eq!(app.messages("!a").map(VecDeque::len), Some(2));
+    }
+
     /// A message arriving in the selected room when the cursor pinned itself
     /// stays put: the user is reading that spot, not chasing the tail.
     #[test]
@@ -1097,6 +1240,110 @@ mod tests {
                 key: REACTION_KEY.into(),
             }
         );
+    }
+
+    /// `Backtab` is the same toggle as `r`, reachable while typing: react when
+    /// nothing of ours is on the row, redact our own annotation when there is.
+    #[test]
+    fn backtab_toggles_the_reaction_on_the_cursor_message() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.select_room("!a");
+
+        assert_eq!(
+            app.act(Action::ToggleReaction),
+            Effect::React {
+                room_id: "!a".into(),
+                target_event_id: "$m1".into(),
+                key: REACTION_KEY.into(),
+            },
+            "with nothing of ours on the row, it reacts"
+        );
+
+        // With our own 👍 already attached, the same key takes it back through a
+        // redaction -- the only way to unpublish one of your own events.
+        app.apply_reaction("$m1", reaction("$r1", "@me:matrix.org", REACTION_KEY, true));
+        assert_eq!(
+            app.act(Action::ToggleReaction),
+            Effect::Redact {
+                room_id: "!a".into(),
+                event_id: "$r1".into(),
+            }
+        );
+    }
+
+    /// `y` copies the message under the cursor, and the copy runs in the event
+    /// loop rather than in the model: the model names the text, the loop owns
+    /// the terminal.
+    #[test]
+    fn y_copies_the_cursor_message() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::Yank), Effect::CopyText("salut".into()));
+    }
+
+    /// The status names what was taken, so a copy made from the composer -- where
+    /// the cursor cannot be moved and the highlight is quiet -- is not a mystery.
+    #[test]
+    fn y_names_the_message_it_copied() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, "salut"), "!a");
+        app.select_room("!a");
+
+        app.act(Action::Yank);
+        let status = app.status_line.as_deref().unwrap_or_default();
+        assert!(
+            status.contains("@ana:matrix.org") && status.contains("salut"),
+            "the status names the sender and the body: {status}"
+        );
+        assert_eq!(app.status_tone, Tone::Info, "a copy is an outcome");
+    }
+
+    /// A long, multi-line body is flattened and cut for the status, but the
+    /// clipboard still gets every character.
+    #[test]
+    fn y_flattens_a_long_message_but_copies_all_of_it() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let body = format!("premier\nsecond {}", "mot ".repeat(30));
+        app.push_message(row("$m1", 1, &body), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::Yank), Effect::CopyText(body.clone()));
+        let status = app.status_line.as_deref().unwrap_or_default();
+        assert!(status.contains('…'), "a long body is cut: {status}");
+        assert!(
+            !status.contains('\n'),
+            "the status stays one line: {status:?}"
+        );
+    }
+
+    #[test]
+    fn y_without_a_message_to_copy_says_so() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        assert_eq!(app.act(Action::Yank), Effect::None);
+        assert!(
+            app.status_line
+                .as_deref()
+                .unwrap_or_default()
+                .contains("then press y"),
+            "a key that cannot act names the fix: {:?}",
+            app.status_line
+        );
+    }
+
+    /// A row with no text -- an attachment with no caption -- refuses rather
+    /// than copying an empty string over whatever was on the clipboard.
+    #[test]
+    fn y_on_an_empty_row_refuses() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.push_message(row("$m1", 1, ""), "!a");
+        app.select_room("!a");
+
+        assert_eq!(app.act(Action::Yank), Effect::None);
+        assert_eq!(app.status_tone, Tone::Error);
+        assert!(app.composer.is_empty(), "and the clipboard was left alone");
     }
 
     /// `G` and `g` point the cursor at the newest and oldest message, and pin
@@ -1986,7 +2233,10 @@ mod tests {
 
         let quote_line = line_text(&lines[2]);
         assert!(
-            quote_line.contains(&format!("{} you: \"je fais les courses\"", ReplyGlyph::Box.glyph())),
+            quote_line.contains(&format!(
+                "{} you: \"je fais les courses\"",
+                ReplyGlyph::Box.glyph()
+            )),
             "got: {quote_line}"
         );
     }
@@ -2265,10 +2515,7 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         let slow = buffer_text(&terminal);
-        assert!(
-            slow.contains('█'),
-            "a skeleton past the delay:\n{slow}"
-        );
+        assert!(slow.contains('█'), "a skeleton past the delay:\n{slow}");
 
         // The answer clears it: the row is up and nothing is animating.
         app.merge_history("!a", vec![row("$m", 1, "voilà")]);
@@ -2277,10 +2524,7 @@ mod tests {
             .unwrap();
         let landed = buffer_text(&terminal);
         assert!(landed.contains("voilà"), "the message is up:\n{landed}");
-        assert!(
-            !landed.contains('█'),
-            "and the skeleton is gone:\n{landed}"
-        );
+        assert!(!landed.contains('█'), "and the skeleton is gone:\n{landed}");
         assert!(!app.is_animating(), "a settled room does not animate");
     }
 
@@ -2467,6 +2711,55 @@ mod tests {
     }
 
     #[test]
+    fn an_undecryptable_row_upgrades_in_place_once_the_key_arrives() {
+        // A late key must not leave "cannot decrypt" on screen for the life of
+        // the window. The same event comes back readable, and that has to replace
+        // the row rather than add a second line for one message.
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let mut hidden = message("@b", "", false);
+        hidden.event_id = "$m1".into();
+        app.push_message(hidden, "!a");
+        app.apply_reaction("$m1", reaction("$r1", "@c", "👍", false));
+
+        let mut readable = message("@b", "bonjour", true);
+        readable.event_id = "$m1".into();
+        app.push_message(readable, "!a");
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), 1, "one event is one row");
+        assert!(timeline[0].decrypted, "the placeholder is gone");
+        assert_eq!(timeline[0].body, "bonjour");
+        assert_eq!(timeline[0].reactions.len(), 1, "reactions survive the swap");
+    }
+
+    #[test]
+    fn a_readable_row_is_not_downgraded_by_a_late_undecryptable_copy() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let mut readable = message("@b", "bonjour", true);
+        readable.event_id = "$m1".into();
+        app.push_message(readable, "!a");
+
+        let mut hidden = message("@b", "", false);
+        hidden.event_id = "$m1".into();
+        app.push_message(hidden, "!a");
+
+        let timeline = app.messages("!a").expect("timeline");
+        assert_eq!(timeline.len(), 1);
+        assert!(timeline[0].decrypted);
+        assert_eq!(timeline[0].body, "bonjour");
+    }
+
+    #[test]
+    fn an_undecryptable_duplicate_is_still_ignored() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        let mut hidden = message("@b", "", false);
+        hidden.event_id = "$m1".into();
+        app.push_message(hidden.clone(), "!a");
+        app.push_message(hidden, "!a");
+        assert_eq!(app.messages("!a").expect("timeline").len(), 1);
+    }
+
+    #[test]
     fn scrollback_clamping_survives_a_content_change() {
         // Scrolled to the top of a long room, a new message arrives. The window
         // has to stay inside the content instead of panicking on an underflow.
@@ -2547,6 +2840,100 @@ mod tests {
         assert_eq!(app.selected_room, 0);
         assert!(app.selected().is_none());
         assert_eq!(app.act(Action::OpenRoom), Effect::None);
+    }
+
+    #[test]
+    fn a_fresh_attach_lands_on_the_first_room_with_a_conversation() {
+        // A snapshot carries the room list and not the messages, so the room the
+        // app opens on would be blank. It lands on the first real room with
+        // something to read, skipping the space heading above it.
+        let mut space = room("!space:matrix.org", "Space", 0, 0);
+        space.is_space = true;
+        let empty = room("!empty:matrix.org", "Empty", 0, 0);
+        let mut chat = room("!chat:matrix.org", "Chat", 0, 0);
+        chat.preview = "@ana: hello".into();
+        let mut app = app_with(vec![space, empty, chat]);
+
+        assert_eq!(
+            app.take_landing_load(),
+            Some("!chat:matrix.org".to_string()),
+            "the first real room with a preview"
+        );
+        assert_eq!(
+            app.selected().map(|room| room.room_id.as_str()),
+            Some("!chat:matrix.org"),
+            "the sidebar follows the room it opened"
+        );
+        assert!(
+            app.history_load("!chat:matrix.org").is_some(),
+            "a fetch is in flight"
+        );
+        assert_eq!(app.take_landing_load(), None, "the landing is one shot");
+    }
+
+    #[test]
+    fn a_fresh_attach_with_no_previews_still_opens_a_room() {
+        let mut space = room("!space:matrix.org", "Space", 0, 0);
+        space.is_space = true;
+        let empty = room("!empty:matrix.org", "Empty", 0, 0);
+        let mut app = app_with(vec![space, empty]);
+
+        assert_eq!(
+            app.take_landing_load(),
+            Some("!empty:matrix.org".to_string()),
+            "a room with no preview still beats a space"
+        );
+    }
+
+    #[test]
+    fn a_restored_selection_is_honoured_on_landing() {
+        let mut first = room("!first:matrix.org", "First", 0, 0);
+        first.preview = "@ana: hi".into();
+        let second = room("!second:matrix.org", "Second", 0, 0);
+        let mut app = app_with(vec![first, second]);
+        // What `apply_snapshot` does when the daemon still holds a focus.
+        app.selected_room = 1;
+
+        assert_eq!(
+            app.take_landing_load(),
+            Some("!second:matrix.org".to_string()),
+            "the room a snapshot restored wins over the first with a preview"
+        );
+    }
+
+    #[test]
+    fn a_click_before_the_landing_keeps_its_room() {
+        // A bar click lands on a room and reports focus; the landing must not
+        // then drag the reader to some other room.
+        let mut app = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        app.set_focused_room(Some("!a:matrix.org".into()));
+        assert_eq!(app.take_landing_load(), None);
+    }
+
+    #[test]
+    fn a_preview_never_fetches_on_landing() {
+        let mut app = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        app.read_only = true;
+        assert_eq!(app.take_landing_load(), None);
+    }
+
+    #[test]
+    fn landing_on_only_spaces_fetches_nothing() {
+        let mut space = room("!space:matrix.org", "Space", 0, 0);
+        space.is_space = true;
+        let mut app = app_with(vec![space]);
+        assert_eq!(app.take_landing_load(), None);
+    }
+
+    #[test]
+    fn a_room_already_on_screen_is_not_refetched_on_landing() {
+        let mut app = app_with(vec![room("!a:matrix.org", "Ana", 0, 0)]);
+        app.push_message(message("@ana:matrix.org", "hi", true), "!a:matrix.org");
+        assert_eq!(app.take_landing_load(), None);
+        assert!(
+            app.history_load("!a:matrix.org").is_none(),
+            "rows already on screen need no skeleton"
+        );
     }
 
     #[test]
@@ -3204,8 +3591,143 @@ mod tests {
                     .is_none_or(|s| !s.starts_with("unknown command")),
                 "the menu offers `{command}` but run_command says: {reported:?}"
             );
-            assert_eq!(app.mode, Mode::Normal, "`{command}` closed the prompt");
+            // `create` and `createspace` close the prompt into the create
+            // dialog rather than back to Normal: they open a form, and the form
+            // is the thing the reader is in now.
+            let opened_form = matches!(*command, "create" | "createspace");
+            assert_eq!(
+                app.mode,
+                if opened_form {
+                    Mode::Create
+                } else {
+                    Mode::Normal
+                },
+                "`{command}` closed the prompt"
+            );
             assert!(app.command_line.is_none(), "`{command}` consumed the line");
+        }
+    }
+
+    // ---- the create dialog ----
+
+    /// `:create` opens a form, not a room: the rest of a room is answered in
+    /// the dialog, and a name typed on the line is not said twice.
+    #[test]
+    fn the_create_command_opens_a_form_prefilled_with_the_name() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "create My Room");
+        app.act(Action::Accept);
+
+        assert_eq!(app.mode, Mode::Create);
+        let form = app.create.as_ref().expect("the dialog is open");
+        assert_eq!(form.name, "My Room");
+        assert!(!form.space, "`create` makes a room");
+        assert_eq!(form.name_cursor, form.name.len());
+    }
+
+    #[test]
+    fn the_createspace_command_opens_a_space_form() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "createspace");
+        app.act(Action::Accept);
+
+        let form = app.create.as_ref().expect("the dialog is open");
+        assert!(form.space, "`createspace` makes a space");
+        assert_eq!(app.mode, Mode::Create);
+    }
+
+    /// A filled form becomes exactly the request the daemon takes: trimmed, the
+    /// visibility mapped, the invitees split, the parent reduced to its id.
+    #[test]
+    fn a_filled_form_becomes_the_request_the_daemon_takes() {
+        use crate::ui::model::CreateForm;
+        use aura_core::RoomVisibility;
+
+        let mut form = CreateForm::new(false, "Projet".to_string());
+        form.topic = "  on y cause  ".to_string();
+        form.toggle_visibility();
+        form.alias = "projet".to_string();
+        form.parent = Some(("!s:matrix.org".to_string(), "Café".to_string()));
+        form.invite = "@ana:example.com, @bo:example.com @cy:example.com".to_string();
+
+        let request = form.build();
+        assert_eq!(request.name, "Projet");
+        assert!(!request.space);
+        assert_eq!(request.visibility, RoomVisibility::Public);
+        assert_eq!(request.topic.as_deref(), Some("on y cause"));
+        assert_eq!(request.alias.as_deref(), Some("projet"));
+        assert_eq!(request.parent.as_deref(), Some("!s:matrix.org"));
+        assert_eq!(
+            request.invitees,
+            vec!["@ana:example.com", "@bo:example.com", "@cy:example.com"]
+        );
+    }
+
+    /// A private room has no public alias to claim, so one typed in the field is
+    /// dropped rather than sent and refused.
+    #[test]
+    fn a_private_room_drops_the_alias() {
+        use crate::ui::model::CreateForm;
+
+        let mut form = CreateForm::new(false, "Projet".to_string());
+        form.alias = "projet".to_string();
+        assert!(
+            form.build().alias.is_none(),
+            "a private room has no public alias"
+        );
+        form.toggle_visibility();
+        assert_eq!(form.build().alias.as_deref(), Some("projet"));
+    }
+
+    /// The picker opens on the parent the room already has, or on "no space"
+    /// when there is none.
+    #[test]
+    fn the_parent_picker_starts_on_the_current_parent() {
+        use crate::ui::model::ParentPicker;
+
+        let spaces = vec![
+            ("!a:matrix.org".to_string(), "A".to_string()),
+            ("!b:matrix.org".to_string(), "B".to_string()),
+        ];
+        let picker = ParentPicker::new(Some("!b:matrix.org"), spaces.clone());
+        assert_eq!(picker.options[0].0, "", "the first row is no space");
+        assert_eq!(picker.selected, 2, "it opens on the current parent");
+        assert_eq!(ParentPicker::new(None, spaces).selected, 0);
+    }
+
+    /// An unnamed room cannot be made; the dialog stays up with the reason
+    /// instead of closing and leaving the reader to guess.
+    #[test]
+    fn an_unnamed_room_is_refused_in_the_dialog() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.open_create(false, String::new());
+
+        assert!(app.submit_create().is_none(), "no name, no room");
+        assert_eq!(app.mode, Mode::Create, "the dialog stays up");
+        assert!(app.create.as_ref().unwrap().error.is_some());
+
+        app.create.as_mut().unwrap().name = "Projet".to_string();
+        let request = app.submit_create().expect("a named room submits");
+        assert_eq!(request.name, "Projet");
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.create.is_none(), "the dialog closes on success");
+    }
+
+    /// The dialog draws its fields and its name, over the frame it opened on.
+    #[test]
+    fn the_create_dialog_draws_its_fields() {
+        let mut app = app_with(vec![]);
+        app.open_create(false, "Projet".to_string());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        for needle in ["new room", "Name", "Projet", "Visible", "Space", "Invite"] {
+            assert!(rendered.contains(needle), "missing {needle:?}: {rendered}");
         }
     }
 
@@ -4557,7 +5079,8 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let mut attachment = row("$img", index as u64 + 1, "[image]");
+            let event_id = format!("$img{index}");
+            let mut attachment = row(&event_id, index as u64 + 1, "[image]");
             attachment.mxc_uri = Some(mxc.to_string());
             attachment.file_name = Some(name.to_string());
             app.push_message(attachment, "!a");
@@ -4692,7 +5215,10 @@ mod tests {
         // A key the palette does not use is swallowed, so it cannot move the
         // room selection or open a pane behind the popup.
         app.act(Action::ToggleRoomInfo);
-        assert!(app.show_help && !app.show_room_info, "swallowed while help is up");
+        assert!(
+            app.show_help && !app.show_room_info,
+            "swallowed while help is up"
+        );
 
         // `q` closes the popup rather than quitting.
         app.act(Action::Quit);
@@ -4726,7 +5252,11 @@ mod tests {
     #[test]
     fn the_help_palette_hides_join_without_a_preview() {
         let app = app_with(vec![room("!a", "a", 0, 0)]);
-        let actions: Vec<Action> = app.help_entries().into_iter().map(|(_, a)| a).collect();
+        let actions: Vec<Action> = app
+            .help_entries()
+            .into_iter()
+            .map(|entry| entry.action)
+            .collect();
         assert!(
             !actions.contains(&Action::JoinFromPreview),
             "J is offered only while a room is being previewed"
@@ -4798,7 +5328,10 @@ mod tests {
         assert_eq!(effect, Effect::None);
         assert!(plain.space_browser.is_none());
         assert!(
-            plain.status_line.as_deref().is_some_and(|line| line.contains("not a space")),
+            plain
+                .status_line
+                .as_deref()
+                .is_some_and(|line| line.contains("not a space")),
             "and it says why: {:?}",
             plain.status_line
         );
@@ -4811,12 +5344,21 @@ mod tests {
     fn a_hierarchy_fills_only_the_browser_that_asked() {
         let mut app = App::new(Theme::default(), Status::default());
         app.open_space_browser("!s:matrix.org", "Café");
-        assert!(!app.space_hierarchy("!other:matrix.org", vec![]), "wrong space");
-        assert!(app.space_hierarchy("!s:matrix.org", vec![space_room("!r:matrix.org", "Salon", 1, true)]));
+        assert!(
+            !app.space_hierarchy("!other:matrix.org", vec![]),
+            "wrong space"
+        );
+        assert!(app.space_hierarchy(
+            "!s:matrix.org",
+            vec![space_room("!r:matrix.org", "Salon", 1, true)]
+        ));
         let browser = app.space_browser.as_ref().unwrap();
         assert!(!browser.loading);
         assert_eq!(browser.rooms.len(), 1);
-        assert_eq!(browser.selected(), Some(&space_room("!r:matrix.org", "Salon", 1, true)));
+        assert_eq!(
+            browser.selected(),
+            Some(&space_room("!r:matrix.org", "Salon", 1, true))
+        );
     }
 
     /// j/k and the page keys walk the list and clamp at both ends, and Enter on
@@ -4835,10 +5377,18 @@ mod tests {
 
         app.act(Action::Down);
         app.act(Action::Down);
-        assert_eq!(app.space_browser.as_ref().unwrap().selected, 1, "clamped at the last");
+        assert_eq!(
+            app.space_browser.as_ref().unwrap().selected,
+            1,
+            "clamped at the last"
+        );
         app.act(Action::Up);
         app.act(Action::Up);
-        assert_eq!(app.space_browser.as_ref().unwrap().selected, 0, "clamped at the first");
+        assert_eq!(
+            app.space_browser.as_ref().unwrap().selected,
+            0,
+            "clamped at the first"
+        );
         app.act(Action::Bottom);
         assert_eq!(app.space_browser.as_ref().unwrap().selected, 1);
 
@@ -4847,13 +5397,19 @@ mod tests {
         let effect = app.act(Action::OpenRoom);
         assert_eq!(effect, Effect::RoomPreview("!b:matrix.org".to_string()));
         assert!(
-            app.space_browser.as_ref().is_some_and(|b| b.preview.is_some()),
+            app.space_browser
+                .as_ref()
+                .is_some_and(|b| b.preview.is_some()),
             "the preview panel is up"
         );
 
         // Esc backs out of the preview to the tree, not out of the browser.
         app.act(Action::Esc);
-        assert!(app.space_browser.as_ref().is_some_and(|b| b.preview.is_none()));
+        assert!(
+            app.space_browser
+                .as_ref()
+                .is_some_and(|b| b.preview.is_none())
+        );
         assert!(app.space_browser.is_some(), "still browsing");
 
         // The first row is joined: Enter opens it and takes the popup down.
@@ -4869,7 +5425,10 @@ mod tests {
     fn the_browser_is_modal_and_esc_closes_it() {
         let mut app = App::new(Theme::default(), Status::default());
         app.open_space_browser("!s:matrix.org", "Café");
-        app.space_hierarchy("!s:matrix.org", vec![space_room("!a:matrix.org", "A", 0, true)]);
+        app.space_hierarchy(
+            "!s:matrix.org",
+            vec![space_room("!a:matrix.org", "A", 0, true)],
+        );
 
         app.act(Action::ToggleRoomInfo);
         assert!(app.space_browser.is_some(), "a stray key is swallowed");
@@ -4909,11 +5468,144 @@ mod tests {
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
         let rendered = buffer_text(&terminal);
 
-        assert!(rendered.contains("Café"), "titled with the space:\n{rendered}");
+        assert!(
+            rendered.contains("Café"),
+            "titled with the space:\n{rendered}"
+        );
         assert!(rendered.contains("Salon"), "lists a room:\n{rendered}");
         assert!(rendered.contains("42 members"), "and its size:\n{rendered}");
-        assert!(rendered.contains("+ Annexe"), "a joinable child is marked:\n{rendered}");
-        assert!(rendered.contains("Enter: open"), "with a key legend:\n{rendered}");
+        assert!(
+            rendered.contains("+ Annexe"),
+            "a joinable child is marked:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Enter: open"),
+            "with a key legend:\n{rendered}"
+        );
+    }
+
+    /// The bounding box of the cells that differ from an empty-popup baseline,
+    /// which for a bordered, cleared popup is exactly the popup's rectangle.
+    fn popup_bounds(
+        baseline: &Terminal<TestBackend>,
+        popped: &Terminal<TestBackend>,
+    ) -> Option<(u16, u16, u16, u16)> {
+        let base = baseline.backend().buffer();
+        let other = popped.backend().buffer();
+        let mut bounds: Option<(u16, u16, u16, u16)> = None;
+        for row in 0..other.area.height {
+            for column in 0..other.area.width {
+                if base[(column, row)].symbol() != other[(column, row)].symbol() {
+                    bounds = Some(match bounds {
+                        None => (row, column, row, column),
+                        Some((top, left, bottom, right)) => (
+                            top.min(row),
+                            left.min(column),
+                            bottom.max(row),
+                            right.max(column),
+                        ),
+                    });
+                }
+            }
+        }
+        bounds
+    }
+
+    /// The space browser is the same fixed surface as the keymap palette: on a
+    /// frame both call home, the two popups land on the same rectangle, so one
+    /// does not grow with its list while the other stays put.
+    #[test]
+    fn the_space_browser_matches_the_keymap_palette() {
+        fn render(popup: Option<&str>) -> Terminal<TestBackend> {
+            let mut space = room("!s:matrix.org", "Café", 0, 0);
+            space.is_space = true;
+            let mut app = app_with(vec![space]);
+            match popup {
+                Some("help") => app.show_help = true,
+                Some("space") => {
+                    app.open_space_browser("!s:matrix.org", "Café");
+                    app.space_hierarchy(
+                        "!s:matrix.org",
+                        vec![space_room("!a:matrix.org", "Salon", 0, true)],
+                    );
+                }
+                _ => {}
+            }
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            terminal
+        }
+
+        let baseline = render(None);
+        let help = popup_bounds(&baseline, &render(Some("help"))).expect("the palette draws");
+        let space = popup_bounds(&baseline, &render(Some("space"))).expect("the browser draws");
+        assert_eq!(
+            help, space,
+            "the space browser and the keymap palette must occupy the same rect"
+        );
+    }
+
+    /// A popup owns the window: the sidebar behind it is pulled toward the theme
+    /// background, while the popup's own accent border stays at full strength.
+    #[test]
+    fn a_popup_dims_the_backdrop_but_not_its_border() {
+        let theme = Theme::default();
+        let build = || {
+            let mut space = room("!s:matrix.org", "Café", 0, 0);
+            space.is_space = true;
+            app_with_theme(theme, vec![space])
+        };
+
+        let area = Rect::new(0, 0, 120, 30);
+        let popup = super::centered_rect(
+            area,
+            super::popup_width(area),
+            super::popup_max_height(area),
+        );
+        // The sidebar cell to the left of and below the popup's title, clear of
+        // the centred box.
+        let col = 5;
+        let row = popup.y + popup.height / 2;
+        let surface = Color::Rgb(theme.surface.r, theme.surface.g, theme.surface.b);
+        let scrimmed = {
+            let mixed = theme.surface.mix(theme.background, crate::style::SCRIM_MIX);
+            Color::Rgb(mixed.r, mixed.g, mixed.b)
+        };
+
+        let mut plain = build();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| super::draw(frame, &mut plain))
+            .unwrap();
+        assert_eq!(
+            bg_at(&terminal, col, row),
+            Some(surface),
+            "with no popup the sidebar wears the theme surface"
+        );
+
+        let mut opened = build();
+        opened.open_space_browser("!s:matrix.org", "Café");
+        opened.space_hierarchy(
+            "!s:matrix.org",
+            vec![space_room("!a:matrix.org", "Salon", 0, true)],
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| super::draw(frame, &mut opened))
+            .unwrap();
+        assert_eq!(
+            bg_at(&terminal, col, row),
+            Some(scrimmed),
+            "with a popup the sidebar is pulled toward the background"
+        );
+        // The popup's bottom border, nowhere near the title, keeps the accent.
+        let bottom = popup.y + popup.height - 1;
+        let middle = popup.x + popup.width / 2;
+        assert_eq!(
+            fg_at(&terminal, middle, bottom),
+            Some(Color::Rgb(theme.focus.r, theme.focus.g, theme.focus.b)),
+            "the popup border stays the live accent colour"
+        );
     }
 
     /// A fetch with nothing to show yet says so rather than drawing an empty
@@ -4931,7 +5623,10 @@ mod tests {
         app.space_hierarchy_failed("!s:matrix.org", "M_FORBIDDEN".to_string());
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
         let rendered = buffer_text(&terminal);
-        assert!(rendered.contains("M_FORBIDDEN"), "the reason, not a stuck spinner:\n{rendered}");
+        assert!(
+            rendered.contains("M_FORBIDDEN"),
+            "the reason, not a stuck spinner:\n{rendered}"
+        );
     }
 
     // -- the room preview ------------------------------------------------
@@ -4961,7 +5656,13 @@ mod tests {
 
         assert!(!app.room_preview("!other:matrix.org", room_preview("!other:matrix.org", "X")));
         assert!(app.room_preview("!b:matrix.org", room_preview("!b:matrix.org", "B")));
-        let pane = app.space_browser.as_ref().unwrap().preview.as_ref().unwrap();
+        let pane = app
+            .space_browser
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap();
         assert!(!pane.is_loading());
         assert_eq!(pane.preview.as_ref().unwrap().num_joined_members, 7);
     }
@@ -4977,11 +5678,18 @@ mod tests {
             vec![space_room("!b:matrix.org", "B", 0, false)],
         );
         app.act(Action::OpenRoom);
-        assert!(app.space_browser.as_ref().is_some_and(|b| b.preview.is_some()));
+        assert!(
+            app.space_browser
+                .as_ref()
+                .is_some_and(|b| b.preview.is_some())
+        );
 
         let effect = app.act(Action::JoinFromPreview);
         assert_eq!(effect, Effect::Join("!b:matrix.org".to_string()));
-        assert!(app.space_browser.is_none(), "the browser steps aside for the join");
+        assert!(
+            app.space_browser.is_none(),
+            "the browser steps aside for the join"
+        );
     }
 
     /// A stray list key while the preview is up is swallowed: `j` must not walk
@@ -5027,12 +5735,27 @@ mod tests {
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
         let rendered = buffer_text(&terminal);
 
-        assert!(rendered.contains("Annexe"), "titled with the room:\n{rendered}");
+        assert!(
+            rendered.contains("Annexe"),
+            "titled with the room:\n{rendered}"
+        );
         assert!(rendered.contains("7 members"), "and its size:\n{rendered}");
-        assert!(rendered.contains("public"), "and its join rule:\n{rendered}");
-        assert!(rendered.contains("Le débarras"), "and its topic:\n{rendered}");
-        assert!(rendered.contains("history is members-only"), "and its history:\n{rendered}");
-        assert!(rendered.contains("J: join"), "with a join legend:\n{rendered}");
+        assert!(
+            rendered.contains("public"),
+            "and its join rule:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Le débarras"),
+            "and its topic:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("history is members-only"),
+            "and its history:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("J: join"),
+            "with a join legend:\n{rendered}"
+        );
     }
 
     /// A failed preview shows the reason in the panel rather than spinning.

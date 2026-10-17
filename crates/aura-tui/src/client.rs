@@ -35,7 +35,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use aura_core::{Command, Event, FocusUpdate};
+use aura_core::{Command, CreateRoom, Event, FocusUpdate};
 
 /// How long to wait between attempts to reach a daemon that is not there yet.
 const RETRY: Duration = Duration::from_millis(250);
@@ -187,10 +187,29 @@ impl Client {
         })
     }
 
-    /// Leaves a room, by id.
-    pub fn leave_room(&self, room_id: &str) -> bool {
+    /// Leaves a room, by id; `forget` also erases it once the leave lands.
+    pub fn leave_room(&self, room_id: &str, forget: bool) -> bool {
         self.send(Command::Leave {
             room_id: room_id.to_string(),
+            forget,
+        })
+    }
+
+    /// Creates a room or a space from the dialog's request.
+    ///
+    /// The answer comes back as a broadcast [`Event::Created`] once the daemon
+    /// has made the room and linked it under its parent space, so this does not
+    /// open anything locally: a space has no room to land in, and the room's id
+    /// is the daemon's to report.
+    pub fn create_room(&self, request: &CreateRoom) -> bool {
+        self.send(Command::CreateRoom(request.clone()))
+    }
+
+    /// Invites a user, by id, to a room the account is in.
+    pub fn invite(&self, room_id: &str, user_id: &str) -> bool {
+        self.send(Command::Invite {
+            room_id: room_id.to_string(),
+            user_id: user_id.to_string(),
         })
     }
 

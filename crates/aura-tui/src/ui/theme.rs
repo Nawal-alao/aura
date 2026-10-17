@@ -11,7 +11,7 @@ use aura_theme::Choice;
 use ratatui::Frame;
 use ratatui::layout::{Margin, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use crate::keymap::Key;
 use crate::ui::App;
@@ -49,7 +49,9 @@ impl ThemePicker {
     }
 
     pub fn selected_slug(&self) -> Option<&str> {
-        self.entries.get(self.selected).map(|choice| choice.slug.as_str())
+        self.entries
+            .get(self.selected)
+            .map(|choice| choice.slug.as_str())
     }
 
     pub fn is_current(&self, index: usize) -> bool {
@@ -134,8 +136,10 @@ pub fn draw_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
 
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" theme ")
+        .title(Span::styled(" theme ", styles.accent))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(styles.focus_border)
         .style(styles.surface);
     frame.render_widget(block, popup);
 
@@ -181,7 +185,11 @@ mod tests {
     #[test]
     fn opens_on_the_current_choice() {
         let picker = ThemePicker::new(
-            vec![choice("burnt-orange"), choice("terracotta"), choice("omarchy")],
+            vec![
+                choice("burnt-orange"),
+                choice("terracotta"),
+                choice("omarchy"),
+            ],
             "terracotta",
         );
         assert_eq!(picker.selected_index(), 1);

@@ -6,6 +6,7 @@
 
 mod autocomplete;
 mod client;
+mod highlight;
 mod images;
 mod keymap;
 mod links;
@@ -14,6 +15,7 @@ mod preview;
 mod search;
 mod style;
 mod ui;
+mod wrap;
 
 use std::io::{self, Stdout};
 use std::time::Duration;
@@ -23,12 +25,15 @@ use aura_core::config::ReplyGlyphColour;
 use aura_core::{Event, Status, config::keymap_path, socket_path};
 use aura_theme::{Paths, ThemeWatcher, choices, load_choice};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -146,16 +151,16 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> anyhow::Result<Options>
 /// discarding them rather than corrupting the display. `RUST_LOG` still selects
 /// the level.
 fn init_tracing() {
-    let writer: Box<dyn std::io::Write + Send> = match aura_core::ensure_state_dir()
-        .and_then(|()| {
+    let writer: Box<dyn std::io::Write + Send> =
+        match aura_core::ensure_state_dir().and_then(|()| {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(aura_core::state_dir().join("tui.log"))
         }) {
-        Ok(file) => Box::new(file),
-        Err(_) => Box::new(std::io::sink()),
-    };
+            Ok(file) => Box::new(file),
+            Err(_) => Box::new(std::io::sink()),
+        };
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -173,31 +178,59 @@ fn main() -> anyhow::Result<()> {
 
     let paths = Paths::omarchy();
 
-    let mut terminal = setup()?;
+    let (mut terminal, enhanced) = setup()?;
     // Restore before propagating: a panic inside `run` would otherwise leave the
     // terminal in raw mode with no visible cursor.
     let result = run(&mut terminal, paths, options);
-    restore(&mut terminal)?;
+    restore(&mut terminal, enhanced)?;
 
     result
 }
 
-fn setup() -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
+fn setup() -> anyhow::Result<(Terminal<CrosstermBackend<Stdout>>, bool)> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     // Mouse capture is what lets a divider be dragged. The trade is that the
     // terminal's own click-drag text selection is taken over; most terminals
     // hand it back while Shift is held.
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    Ok(Terminal::new(CrosstermBackend::new(stdout))?)
+    //
+    // Bracketed paste is what keeps a pasted block one event instead of a
+    // stream of keystrokes: without it a three-line paste into the composer
+    // arrives as three Enters, and each one sends. With it the terminal marks
+    // the block and crossterm delivers it whole.
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
+    // Ask the terminal to report modifiers on keys that are otherwise
+    // indistinguishable, so Shift-Enter arrives as its own key rather than as a
+    // bare Enter that would send. Not every terminal speaks the protocol; when
+    // it does not, the push is skipped and Shift-Enter falls back to Enter.
+    let enhanced = matches!(supports_keyboard_enhancement(), Ok(true));
+    if enhanced {
+        execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    Ok((Terminal::new(CrosstermBackend::new(stdout))?, enhanced))
 }
 
-fn restore(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Result<()> {
+fn restore(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    enhanced: bool,
+) -> anyhow::Result<()> {
     disable_raw_mode()?;
+    if enhanced {
+        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+    }
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
     Ok(())
@@ -356,6 +389,7 @@ fn run(
                 TermEvent::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(&mut app, key);
                 }
+                TermEvent::Paste(text) => handle_paste(&mut app, &text),
                 TermEvent::Resize(_, _) => {
                     app.dirty = true;
                     app.force_timeline_redraw = true;
@@ -576,6 +610,28 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             app.complain(format!("could not join {room_or_alias}: {reason}"));
             app.invalidate();
         }
+        // A room the reader asked for now exists. Following them into it is the
+        // same landing as a join, but a space has no timeline to land on, so it
+        // is only announced and left to appear in the sidebar.
+        Event::Created {
+            room_id,
+            name,
+            is_space,
+        } => {
+            app.say(format!("created {name}"));
+            if !is_space && app.select_room(room_id) {
+                app.set_focused_room(Some(room_id.clone()));
+                if !app.has_history(room_id) && !app.read_only {
+                    app.begin_history_load(room_id);
+                    let _ = client.load_history(room_id, false);
+                }
+            }
+            app.dirty = true;
+        }
+        Event::CreateFailed { name, reason } => {
+            app.complain(format!("could not create {name}: {reason}"));
+            app.invalidate();
+        }
         Event::Message { room_id, .. } => {
             // New activity in a room the user is not reading must not vanish, but
             // neither should it steal focus or scroll: the room-list badge is the
@@ -617,7 +673,9 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         // decode is remembered by the cache so it is not asked for again.
         Event::MediaReady { mxc_uri, path } => {
             let loaded = app.images.load(mxc_uri, std::path::Path::new(path));
-            trace_media(&format!("media-ready {mxc_uri} path={path} loaded={loaded}"));
+            trace_media(&format!(
+                "media-ready {mxc_uri} path={path} loaded={loaded}"
+            ));
             if loaded {
                 app.invalidate();
             }
@@ -630,9 +688,7 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         // SVG, an executable or a desktop shortcut. The reader confirms with
         // `:yes` before anything is launched.
         Event::MediaNeedsConfirmation {
-            mxc_uri,
-            file_name,
-            ..
+            mxc_uri, file_name, ..
         } => {
             trace_media(&format!("media-needs-confirmation {mxc_uri}"));
             app.media_needs_confirmation(mxc_uri.clone(), file_name.clone());
@@ -720,7 +776,9 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             other_user_id,
             other_device_id,
         } => {
-            let notice = app.verification.started(transaction_id, other_user_id, other_device_id);
+            let notice = app
+                .verification
+                .started(transaction_id, other_user_id, other_device_id);
             app.ask(notice);
             app.invalidate();
         }
@@ -786,6 +844,14 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         }
         // A heartbeat carries no information, so there is nothing to redraw.
         Event::Heartbeat => {}
+    }
+
+    // A fresh attach lands on a room, but a snapshot carries the room list and
+    // not the conversation, so the room on screen arrives empty. Fetch it here,
+    // once: `j`/`k` after the landing only preview, and `Enter` is what opens a
+    // room the reader has moved to.
+    if let Some(room_id) = app.take_landing_load() {
+        let _ = client.load_history(&room_id, false);
     }
 
     // Landing on a room the daemon opened for us has to report focus too, or the
@@ -902,11 +968,41 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "room preview");
             }
         }
-        Effect::Leave { room_id, name } => {
-            app.say(format!("leaving {name}…"));
+        Effect::Leave {
+            room_id,
+            name,
+            forget,
+        } => {
+            app.say(if forget {
+                format!("leaving and forgetting {name}…")
+            } else {
+                format!("leaving {name}…")
+            });
             app.dirty = true;
-            if !client.leave_room(&room_id) {
+            if !client.leave_room(&room_id, forget) {
                 unreachable_daemon(app, "leave room");
+            }
+        }
+        Effect::CreateRoom(request) => {
+            // The status line names what is being made rather than a bare
+            // "creating…": the reader asked for a room or a space, and the
+            // daemon answers with an event that carries the name back.
+            app.say(format!("creating {}…", request.name));
+            app.dirty = true;
+            if !client.create_room(&request) {
+                app.say(format!(
+                    "{} could not be created: daemon unreachable",
+                    request.name
+                ));
+                app.dirty = true;
+                unreachable_daemon(app, "create room");
+            }
+        }
+        Effect::Invite { room_id, user_id } => {
+            app.say(format!("inviting {user_id}…"));
+            app.dirty = true;
+            if !client.invite(&room_id, &user_id) {
+                unreachable_daemon(app, "invite user");
             }
         }
         Effect::Link {
@@ -943,6 +1039,24 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
             }
             app.dirty = true;
         }
+        Effect::CopyText(text) => {
+            match copy_to_clipboard(&text) {
+                // The model already named what it copied; only a failure has
+                // something the reader does not know yet.
+                Ok(()) => {}
+                Err(reason) => app.complain(format!("copy failed: {reason}")),
+            }
+            app.dirty = true;
+        }
+        Effect::PasteClipboard => match read_from_clipboard() {
+            Ok(text) => {
+                app.insert_pasted(&sanitize_paste(&text, true));
+            }
+            Err(reason) => {
+                app.complain(format!("paste failed: {reason}"));
+                app.dirty = true;
+            }
+        },
         Effect::React {
             room_id,
             target_event_id,
@@ -1116,6 +1230,31 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Reads the system clipboard, through whatever the desktop offers.
+///
+/// The mirror of [`copy_to_clipboard`]: `wl-paste` for Wayland, `xclip` for
+/// X11, tried in that order and without a shell. OSC 52 is deliberately absent
+/// -- it writes the clipboard, but reading it back is a terminal-specific reply
+/// crossterm has no synchronous call for. An empty string is the reader's own
+/// empty clipboard, not a failure; a helper missing from an otherwise present
+/// desktop falls through to the next one.
+fn read_from_clipboard() -> Result<String, String> {
+    let mut last_error = "no clipboard helper found (tried wl-paste, xclip)".to_string();
+    for (program, args) in [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-selection", "clipboard", "-o"][..]),
+    ] {
+        match std::process::Command::new(program).args(args).output() {
+            Ok(output) if output.status.success() => {
+                return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
+            Ok(_) => last_error = format!("{program} exited with an error"),
+            Err(error) => last_error = format!("{program}: {error}"),
+        }
+    }
+    Err(last_error)
 }
 
 /// Explains a failed send in the status line instead of failing silently.
@@ -1313,9 +1452,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             }
         }
     }
-    if app.mode == Mode::Normal
-        && matches!(translated, crate::keymap::Key::Char('g'))
-    {
+    if app.mode == Mode::Normal && matches!(translated, crate::keymap::Key::Char('g')) {
         app.pending_prefix = Some('g');
         return;
     }
@@ -1378,6 +1515,98 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    // The create dialog owns its keys while it is up. The parent picker, when
+    // open, takes j/k and the arrows to walk the spaces and Enter to take one;
+    // Esc backs out to the form, not out of the dialog. On the form itself, Tab
+    // walks the fields, Enter flips the toggle or opens the picker or submits,
+    // Esc abandons the whole creation, and anything else is text for the field
+    // under focus (through the shared editor, which ignores the toggle and the
+    // picker).
+    if app.mode == Mode::Create {
+        let picker_open = app
+            .create
+            .as_ref()
+            .is_some_and(|form| form.picker.is_some());
+        if picker_open {
+            match &translated {
+                crate::keymap::Key::Char('j') => {
+                    if let Some(picker) = app.create.as_mut().and_then(|form| form.picker.as_mut())
+                    {
+                        picker.move_by(1);
+                    }
+                }
+                crate::keymap::Key::Char('k') => {
+                    if let Some(picker) = app.create.as_mut().and_then(|form| form.picker.as_mut())
+                    {
+                        picker.move_by(-1);
+                    }
+                }
+                crate::keymap::Key::Named(n) if n == "down" => {
+                    if let Some(picker) = app.create.as_mut().and_then(|form| form.picker.as_mut())
+                    {
+                        picker.move_by(1);
+                    }
+                }
+                crate::keymap::Key::Named(n) if n == "up" => {
+                    if let Some(picker) = app.create.as_mut().and_then(|form| form.picker.as_mut())
+                    {
+                        picker.move_by(-1);
+                    }
+                }
+                crate::keymap::Key::Named(n) if n == "enter" => {
+                    app.choose_parent();
+                }
+                crate::keymap::Key::Named(n) if n == "esc" => {
+                    // Back to the form, the field it was on, and the parent it
+                    // had: Esc here is one step out, not the whole way.
+                    if let Some(form) = app.create.as_mut() {
+                        form.picker = None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match &translated {
+            crate::keymap::Key::Named(n) if n == "tab" => {
+                if let Some(form) = app.create.as_mut() {
+                    form.move_focus(true);
+                }
+            }
+            crate::keymap::Key::Named(n) if n == "backtab" => {
+                if let Some(form) = app.create.as_mut() {
+                    form.move_focus(false);
+                }
+            }
+            crate::keymap::Key::Named(n) if n == "enter" => {
+                match app.create.as_ref().map(|f| f.focus) {
+                    Some(ui::CreateFocus::Visibility) => {
+                        if let Some(form) = app.create.as_mut() {
+                            form.toggle_visibility();
+                        }
+                    }
+                    Some(ui::CreateFocus::Parent) => app.open_parent_picker(),
+                    _ => {
+                        if let Some(request) = app.submit_create() {
+                            app.pending = Some(ui::Effect::CreateRoom(request));
+                        }
+                    }
+                }
+            }
+            crate::keymap::Key::Named(n) if n == "esc" => {
+                // Abandon the creation: nothing is sent, the dialog closes, and
+                // the reader is back in the room they were reading.
+                app.create = None;
+                app.mode = Mode::Normal;
+            }
+            _ => {
+                handle_text_entry(app, &translated);
+            }
+        }
+        return;
+    }
+
     // The `/` prompt walks its suggestions with the arrows and takes the
     // selected one with Tab, mirroring the `:` line. Those keys are not bound
     // in Insert mode, so they are intercepted here rather than in the keymap,
@@ -1411,9 +1640,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     // First-sync welcome screen: q quits, r retries the sync.
     // Don't intercept keys when the composer is active (handle_text_entry
     // already consumes them, but this is a safety net).
-    if app.show_first_sync_banner
-        && !(app.mode == Mode::Insert && app.pane == ui::Pane::Composer)
-    {
+    if app.show_first_sync_banner && !(app.mode == Mode::Insert && app.pane == ui::Pane::Composer) {
         match &translated {
             crate::keymap::Key::Char('q') => {
                 app.should_quit = true;
@@ -1444,6 +1671,7 @@ enum TextSlot {
     LoginUser,
     LoginPass,
     HelpFilter,
+    Create,
 }
 
 fn active_text_slot(app: &App) -> Option<TextSlot> {
@@ -1464,6 +1692,16 @@ fn active_text_slot(app: &App) -> Option<TextSlot> {
             ui::LoginFocus::Pass => Some(TextSlot::LoginPass),
         };
     }
+    // The create dialog takes text only in its text fields, and only while the
+    // parent picker is closed: on the toggle or the space field, or over the
+    // picker, there is no buffer to type into.
+    if app.mode == Mode::Create {
+        let form = app.create.as_ref()?;
+        if form.picker.is_none() && form.focus.is_text() {
+            return Some(TextSlot::Create);
+        }
+        return None;
+    }
     if app.mode == Mode::Insert && app.pane == ui::Pane::Composer {
         return Some(TextSlot::Composer);
     }
@@ -1475,6 +1713,22 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
     let Some(slot) = active_text_slot(app) else {
         return false;
     };
+
+    // The composer keeps an undo stack, and every edit gets one snapshot taken
+    // before it. Only an edit that will change something is recorded: a
+    // backspace at the start of the draft has nothing to take back, and
+    // snapshotting it would spend an undo on a no-op. Probed here, before the
+    // mutable borrows below, since `note_composer_edit` needs the whole app.
+    if matches!(slot, TextSlot::Composer) {
+        let edits = match key {
+            Key::Char(_) => true,
+            Key::Named(name) if name == "backspace" => app.composer_cursor > 0,
+            _ => false,
+        };
+        if edits {
+            app.note_composer_edit();
+        }
+    }
 
     let (text, cursor) = match slot {
         TextSlot::Search => (
@@ -1491,6 +1745,11 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
         TextSlot::LoginUser => (&mut app.login_user, &mut app.login_user_cursor),
         TextSlot::LoginPass => (&mut app.login_pass, &mut app.login_pass_cursor),
         TextSlot::HelpFilter => (&mut app.help_filter, &mut app.help_filter_cursor),
+        TextSlot::Create => {
+            let form = app.create.as_mut().expect("slot implies an open dialog");
+            let focus = form.focus;
+            form.text_mut(focus).expect("slot implies a text field")
+        }
     };
 
     let eaten = match key {
@@ -1541,6 +1800,101 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
     eaten
 }
 
+/// Cleans pasted text for the buffer it is bound for.
+///
+/// A paste is not keystrokes: the terminal hands over whatever was copied,
+/// control bytes and all, and those must not reach the drawing as escape
+/// sequences. Carriage returns become newlines (a CRLF is one break, not two),
+/// every other control character is dropped, and tabs survive. `multiline`
+/// keeps the newlines -- the composer is multi-line -- while the one-line
+/// prompts flatten each break to a single space.
+fn sanitize_paste(text: &str, multiline: bool) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            '\n' if multiline => out.push('\n'),
+            '\n' => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Applies a bracketed-paste event to whatever buffer owns the keys.
+///
+/// The whole block is one edit rather than a keystroke per character, which is
+/// the point of bracketed paste: without it a three-line paste into the
+/// composer would arrive as three Enters and send the message line by line. The
+/// composer takes newlines as they came; the one-line prompts flatten them. With
+/// no prompt open the paste goes to the composer and opens it, the way `p`
+/// does -- a reader who pastes text is usually starting a message.
+fn handle_paste(app: &mut App, text: &str) {
+    app.dirty = true;
+
+    let slot = active_text_slot(app);
+    if matches!(slot.as_ref(), None | Some(TextSlot::Composer)) {
+        app.insert_pasted(&sanitize_paste(text, true));
+        return;
+    }
+
+    let Some(slot) = slot else {
+        return;
+    };
+    let cleaned = sanitize_paste(text, false);
+    if cleaned.is_empty() {
+        return;
+    }
+
+    {
+        let (buffer, cursor) = match slot {
+            TextSlot::Search => (
+                app.search.as_mut().expect("slot implies an open search"),
+                &mut app.search_cursor,
+            ),
+            TextSlot::Command => (
+                app.command_line
+                    .as_mut()
+                    .expect("slot implies an open command line"),
+                &mut app.command_cursor,
+            ),
+            TextSlot::LoginUser => (&mut app.login_user, &mut app.login_user_cursor),
+            TextSlot::LoginPass => (&mut app.login_pass, &mut app.login_pass_cursor),
+            TextSlot::HelpFilter => (&mut app.help_filter, &mut app.help_filter_cursor),
+            TextSlot::Create => {
+                let form = app.create.as_mut().expect("slot implies an open dialog");
+                let focus = form.focus;
+                form.text_mut(focus).expect("slot implies a text field")
+            }
+            TextSlot::Composer => unreachable!("the composer was handled above"),
+        };
+        let at = (*cursor).min(buffer.len());
+        buffer.insert_str(at, &cleaned);
+        *cursor = at + cleaned.len();
+    }
+
+    // Both prompts have a listener: one re-filter of the suggestion list is
+    // enough for a whole paste, where text entry would have done one per char.
+    match slot {
+        TextSlot::Command => {
+            let line = app.command_line.clone().unwrap_or_default();
+            app.autocomplete.update_input(&line, app.command_cursor);
+        }
+        TextSlot::Search => {
+            let query = app.search.clone().unwrap_or_default();
+            app.autocomplete.update_input(&query, app.search_cursor);
+        }
+        TextSlot::HelpFilter => app.help_selected = 0,
+        _ => {}
+    }
+}
+
 /// Crossterm event to the keymap's spelling.
 fn translate(key: &KeyEvent) -> Option<Key> {
     use crossterm::event::KeyCode;
@@ -1563,6 +1917,15 @@ fn translate(key: &KeyEvent) -> Option<Key> {
             }),
             _ => None,
         };
+    }
+    // Shift on its own is not reported for ordinary keys -- a shifted letter
+    // already arrives uppercased -- but with the keyboard-enhancement protocol
+    // the terminal marks Shift-Enter, which is a newline rather than a send.
+    if key.modifiers.contains(KeyModifiers::SHIFT) && matches!(key.code, KeyCode::Enter) {
+        return Some(Key::Modified {
+            modifier: "shift".to_string(),
+            key: "enter".to_string(),
+        });
     }
 
     match key.code {
@@ -1595,7 +1958,10 @@ pub fn display_width(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_event, display_width, handle_key, handle_text_entry, translate};
+    use super::{
+        apply_event, display_width, handle_key, handle_paste, handle_text_entry, sanitize_paste,
+        translate,
+    };
     use crate::keymap::Key;
     use crate::preview;
     use crate::ui::{self, App, Pane};
@@ -1615,6 +1981,15 @@ mod tests {
         KeyEvent {
             code: KeyCode::Char(letter),
             modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn alt(letter: char) -> KeyEvent {
+        KeyEvent {
+            code: KeyCode::Char(letter),
+            modifiers: KeyModifiers::ALT,
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
@@ -1665,6 +2040,12 @@ mod tests {
                 key: letter,
             } if modifier == "ctrl" && letter.chars().count() == 1 => {
                 ctrl(letter.chars().next().expect("one char"))
+            }
+            Key::Modified {
+                modifier,
+                key: letter,
+            } if modifier == "alt" && letter.chars().count() == 1 => {
+                alt(letter.chars().next().expect("one char"))
             }
             Key::Named(name) => match name.as_str() {
                 "esc" => press(KeyCode::Esc),
@@ -1737,6 +2118,96 @@ mod tests {
     }
 
     #[test]
+    fn the_create_dialog_takes_its_text_and_submits_on_enter() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.open_create(false, String::new());
+        assert_eq!(app.mode, crate::keymap::Mode::Create);
+
+        for c in "Projet".chars() {
+            handle_key(&mut app, press(KeyCode::Char(c)));
+        }
+        assert_eq!(app.create.as_ref().unwrap().name, "Projet");
+
+        handle_key(&mut app, press(KeyCode::Enter));
+        match app.pending.take() {
+            Some(ui::Effect::CreateRoom(request)) => {
+                assert_eq!(request.name, "Projet");
+                assert!(!request.space);
+            }
+            other => panic!("expected a create effect, got {other:?}"),
+        }
+        assert!(app.create.is_none(), "the dialog closed on submit");
+        assert_eq!(app.mode, crate::keymap::Mode::Normal);
+    }
+
+    #[test]
+    fn tab_walks_the_create_fields_and_esc_backs_out() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.open_create(false, String::new());
+
+        // Tab advances through the fields in order, dropping the caret at the
+        // end of each text field it lands in.
+        handle_key(&mut app, press(KeyCode::Tab));
+        assert_eq!(app.create.as_ref().unwrap().focus, ui::CreateFocus::Topic);
+        handle_key(&mut app, press(KeyCode::Tab));
+        assert_eq!(
+            app.create.as_ref().unwrap().focus,
+            ui::CreateFocus::Visibility
+        );
+        // Enter on the toggle flips it rather than submitting.
+        handle_key(&mut app, press(KeyCode::Enter));
+        assert!(app.create.as_ref().unwrap().public);
+        assert!(app.pending.is_none(), "the toggle did not submit");
+
+        // And Esc abandons the whole dialog.
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert!(app.create.is_none(), "Esc left the dialog");
+        assert_eq!(app.mode, crate::keymap::Mode::Normal);
+    }
+
+    /// The space field opens the picker, which walks with `j`/`k` and takes a
+    /// row on Enter; Esc there backs out to the form, not out of the dialog.
+    #[test]
+    fn the_create_dialog_picks_a_parent_space() {
+        let mut space = room("!s:matrix.org", "Café", 0, 0);
+        space.is_space = true;
+        let mut app = App::new(
+            aura_theme::Theme::default(),
+            aura_core::Status {
+                rooms: vec![space],
+                ..Default::default()
+            },
+        );
+        app.open_create(false, "Projet".to_string());
+
+        for _ in 0..4 {
+            handle_key(&mut app, press(KeyCode::Tab));
+        }
+        assert_eq!(app.create.as_ref().unwrap().focus, ui::CreateFocus::Parent);
+        handle_key(&mut app, press(KeyCode::Enter));
+        assert!(
+            app.create.as_ref().unwrap().picker.is_some(),
+            "Enter opened the picker"
+        );
+
+        // Esc leaves the picker, the dialog and the field still there.
+        handle_key(&mut app, press(KeyCode::Esc));
+        assert!(app.create.as_ref().unwrap().picker.is_none());
+        assert_eq!(app.create.as_ref().unwrap().focus, ui::CreateFocus::Parent);
+
+        // Reopen, walk past "(no space)" to the space, and take it.
+        handle_key(&mut app, press(KeyCode::Enter));
+        handle_key(&mut app, press(KeyCode::Char('j')));
+        handle_key(&mut app, press(KeyCode::Enter));
+        let form = app.create.as_ref().unwrap();
+        assert_eq!(
+            form.parent.as_ref().map(|(id, _)| id.as_str()),
+            Some("!s:matrix.org")
+        );
+        assert_eq!(app.mode, crate::keymap::Mode::Create, "still in the dialog");
+    }
+
+    #[test]
     fn backspace_removes_one_character_not_one_byte() {
         let mut app = App::new(aura_theme::Theme::default(), Default::default());
         app.mode = crate::keymap::Mode::Insert;
@@ -1795,7 +2266,10 @@ mod tests {
         // Confirmations leave on their own.
         app.say("theme: burnt-orange");
         assert_eq!(app.status_tone, ui::Tone::Info);
-        assert!(app.status_expires.is_some(), "a confirmation has a deadline");
+        assert!(
+            app.status_expires.is_some(),
+            "a confirmation has a deadline"
+        );
         let info_for = app.status_expires.unwrap();
 
         // A complaint outlives a confirmation: an error is something to act on.
@@ -1838,7 +2312,10 @@ mod tests {
 
         app.complain("daemon unreachable: cannot join");
         app.clear_complaint();
-        assert!(app.status_line.is_none(), "the socket came back: say no more");
+        assert!(
+            app.status_line.is_none(),
+            "the socket came back: say no more"
+        );
 
         app.say("joining #general:example.com…");
         app.ask("leave? type :yes to confirm");
@@ -1959,6 +2436,30 @@ mod tests {
     }
 
     #[test]
+    fn translates_shift_enter_to_its_own_key() {
+        // Bare Enter is the keymap's `enter`; Shift-Enter is reported with the
+        // modifier only under the keyboard-enhancement protocol, and is the key
+        // that becomes a newline rather than a send.
+        assert_eq!(
+            translate(&press(KeyCode::Enter)),
+            Some(Key::Named("enter".into()))
+        );
+        let shifted = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        assert_eq!(
+            translate(&shifted),
+            Some(Key::Modified {
+                modifier: "shift".into(),
+                key: "enter".into()
+            })
+        );
+    }
+
+    #[test]
     fn a_real_snapshot_takes_over_from_the_preview() {
         use aura_core::RoomCounts;
 
@@ -1987,8 +2488,8 @@ mod tests {
                     preview: "vrai".to_string(),
                     is_space: false,
                     depth: 0,
-                ..Default::default()
-            }],
+                    ..Default::default()
+                }],
                 ..aura_core::Status::default()
             })),
         );
@@ -2465,5 +2966,55 @@ mod tests {
 
         assert_eq!(app.mode, crate::keymap::Mode::Normal);
         assert!(app.status_line.is_some(), "the message still shows");
+    }
+
+    /// A paste is text, not keystrokes: the carriage returns some terminals send
+    /// are normalized, control characters are dropped rather than typed, and a
+    /// one-line prompt turns each break into a single space instead of accepting
+    /// a newline it cannot hold.
+    #[test]
+    fn sanitize_paste_strips_controls_and_shapes_the_breaks() {
+        assert_eq!(sanitize_paste("a\r\nb\rc", true), "a\nb\nc");
+
+        // BEL and ESC are control characters: they never reach the buffer.
+        assert_eq!(sanitize_paste("a\u{7}b\u{1b}[31m", true), "ab[31m");
+
+        assert_eq!(sanitize_paste("a\nb", true), "a\nb");
+        assert_eq!(sanitize_paste("a\nb", false), "a b");
+
+        // A run of breaks must not pile up spaces in a one-line prompt.
+        assert_eq!(sanitize_paste("a\n\n\nb", false), "a b");
+        assert_eq!(sanitize_paste("\n", false), "");
+    }
+
+    /// The composer's whole reason for bracketed paste: a three-line block lands
+    /// as one edit with its shape intact, so it is not sent a line at a time.
+    #[test]
+    fn a_multi_line_paste_lands_in_the_composer_in_one_piece() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        handle_paste(&mut app, "première\ndeuxième");
+        assert_eq!(app.composer, "première\ndeuxième", "the breaks survived");
+        assert_eq!(app.pane, Pane::Composer, "and the composer opened");
+        assert_eq!(app.composer_undo.len(), 1, "one edit, not one per line");
+    }
+
+    #[test]
+    fn a_paste_into_the_command_line_is_flattened_to_one_line() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        handle_key(&mut app, press(KeyCode::Char(':')));
+        handle_paste(&mut app, "theme\nburnt-orange");
+        assert_eq!(app.command_line.as_deref(), Some("theme burnt-orange"));
+    }
+
+    #[test]
+    fn a_control_only_paste_into_a_prompt_is_dropped() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        handle_key(&mut app, press(KeyCode::Char(':')));
+        handle_paste(&mut app, "\u{1b}\u{7}");
+        assert_eq!(
+            app.command_line.as_deref(),
+            Some(""),
+            "nothing typed, nothing inserted"
+        );
     }
 }

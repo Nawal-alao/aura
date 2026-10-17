@@ -31,6 +31,9 @@ pub enum Mode {
     Insert,
     Login,
     Command,
+    /// The create-room dialog is up: keystrokes go to its fields, not the
+    /// timeline behind it.
+    Create,
 }
 
 impl Mode {
@@ -41,6 +44,7 @@ impl Mode {
             Self::Insert => "INSERT",
             Self::Login => "LOGIN",
             Self::Command => "COMMAND",
+            Self::Create => "CREATE",
         }
     }
 }
@@ -79,6 +83,15 @@ impl Key {
             return rest.chars().next().map(|c| Self::Modified {
                 modifier: "alt".to_string(),
                 key: c.to_string(),
+            });
+        }
+        if let Some(rest) = lowered.strip_prefix("shift-") {
+            // Only a named key keeps its whole name (`shift-enter`); a shifted
+            // letter is just the uppercase letter, so `shift-enter` is the one
+            // spelling that matters.
+            return Some(Self::Modified {
+                modifier: "shift".to_string(),
+                key: rest.to_string(),
             });
         }
 
@@ -141,6 +154,12 @@ pub enum Action {
     /// Join the room previewed in the space browser.
     JoinFromPreview,
 
+    // creating rooms and spaces
+    /// Open the dialog that creates a room.
+    NewRoom,
+    /// Open the dialog that creates a space.
+    NewSpace,
+
     // search and command line
     Search,
     SearchNext,
@@ -185,12 +204,12 @@ impl Action {
             Self::NewLine => "newline",
             Self::Send => "send",
             Self::Esc => "back to normal mode",
-            Self::DeleteWord => "delete word",
-            Self::DeleteLine => "clear line",
-            Self::KillLine => "clear the composer",
+            Self::DeleteWord => "delete the previous word",
+            Self::DeleteLine => "clear the line",
+            Self::KillLine => "clear to the line start",
             Self::Yank => "copy the message",
-            Self::Paste => "paste",
-            Self::Undo => "undo",
+            Self::Paste => "paste the clipboard",
+            Self::Undo => "undo the last edit",
             Self::EditMessage => "edit message",
             Self::DeleteMessage => "delete message",
             Self::ReactToMessage => "react",
@@ -213,6 +232,8 @@ impl Action {
             Self::ToggleSpace => "fold the space",
             Self::BrowseSpace => "browse the rooms of a space",
             Self::JoinFromPreview => "join the previewed room",
+            Self::NewRoom => "create a room",
+            Self::NewSpace => "create a space",
             Self::OpenLink => "open the link",
             Self::CopyLink => "copy the link",
             Self::Quit => "quit",
@@ -223,25 +244,6 @@ impl Action {
             Self::OpenLogin => "open login screen",
             Self::Redraw => "force a redraw",
         }
-    }
-
-    /// Whether this action has behaviour behind it yet.
-    ///
-    /// A few vim-shaped composer and message verbs are declared so they are
-    /// valid `keymap.toml` values and appear in the palette, but the reducer has
-    /// no arm for them and they do nothing. The help pane marks them rather than
-    /// hiding them, so a reader is not misled into thinking a key is broken.
-    pub fn is_implemented(self) -> bool {
-        !matches!(
-            self,
-            Self::DeleteWord
-                | Self::DeleteLine
-                | Self::KillLine
-                | Self::Yank
-                | Self::Paste
-                | Self::Undo
-                | Self::ToggleReaction
-        )
     }
 }
 
@@ -307,7 +309,9 @@ impl Action {
             | Self::ShrinkPane
             | Self::GrowPane
             | Self::BrowseSpace
-            | Self::JoinFromPreview => Navigation,
+            | Self::JoinFromPreview
+            | Self::NewRoom
+            | Self::NewSpace => Navigation,
             Self::ReactToMessage
             | Self::ReplyToMessage
             | Self::ReplyInThread
@@ -315,8 +319,7 @@ impl Action {
             | Self::EditMessage
             | Self::DeleteMessage
             | Self::ToggleReaction
-            | Self::Yank
-            | Self::Undo => Messages,
+            | Self::Yank => Messages,
             Self::ToggleSpace => Navigation,
             Self::OpenLink | Self::CopyLink => Messages,
             Self::Insert
@@ -327,6 +330,7 @@ impl Action {
             | Self::DeleteLine
             | Self::KillLine
             | Self::Paste
+            | Self::Undo
             | Self::ToggleCompose
             | Self::Accept => Composer,
             Self::Search | Self::SearchNext | Self::SearchPrev => Search,
@@ -496,9 +500,11 @@ pub fn defaults() -> Keymap {
 
     // Normal mode: vim message verbs, remapped to chat semantics.
     //
-    // `d` alone is DeleteLine, but chat has no "delete line" that is not
-    // "delete this message", so `dd` and `d` agree; `D` (vim's delete-to-end)
-    // is the unambiguous DeleteMessage. `r` is react, `c` is mark read.
+    // `d` deletes the message under the cursor: a conversation has no "line"
+    // to delete, so vim's `dd` double has nothing to apply to. `D` is the line
+    // verb that is left, and it is the *composer's* line -- the only line this
+    // client lets you rewrite by hand (`e` rewrites a whole message instead).
+    // `r` is react, `c` is mark read.
     map.bind(Mode::Normal, Key::Char('d'), Action::DeleteMessage);
     map.bind(Mode::Normal, Key::Char('D'), Action::DeleteLine);
     map.bind(Mode::Normal, Key::Char('e'), Action::EditMessage);
@@ -520,6 +526,12 @@ pub fn defaults() -> Keymap {
         },
         Action::Logout,
     );
+    // Vim's clipboard verbs, on chat's objects: `y` copies the message under
+    // the cursor, `p` puts the system clipboard into the composer (which it
+    // opens, so the paste is visible), and Ctrl-r takes back the last composer
+    // edit. On these letters the Normal bindings are the vim ones; Insert mode
+    // reaches the same actions through modifiers (see below), because while
+    // typing a bare letter is the letter.
     map.bind(Mode::Normal, Key::Char('y'), Action::Yank);
     map.bind(Mode::Normal, Key::Char('p'), Action::Paste);
     map.bind(
@@ -537,6 +549,18 @@ pub fn defaults() -> Keymap {
     // `S` opens the space under the cursor: the initial of "space", and free
     // where most of the lowercase letters are already chat verbs.
     map.bind(Mode::Normal, Key::Char('S'), Action::BrowseSpace);
+    // `C` creates a room, the way a chat client's "compose new" key would; the
+    // lowercase `c` is already "mark read". Ctrl-n is the vim/readline "new"
+    // reflex beside it, and creates a space.
+    map.bind(Mode::Normal, Key::Char('C'), Action::NewRoom);
+    map.bind(
+        Mode::Normal,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "n".to_string(),
+        },
+        Action::NewSpace,
+    );
     // `J` joins the room the browser is previewing. Shift-`j` reads as "join"
     // next to the lowercase motion, and only acts while a preview is up.
     map.bind(Mode::Normal, Key::Char('J'), Action::JoinFromPreview);
@@ -580,6 +604,19 @@ pub fn defaults() -> Keymap {
     // Insert mode: text editing.
     map.bind(Mode::Insert, Key::Named("esc".into()), Action::Esc);
     map.bind(Mode::Insert, Key::Named("enter".into()), Action::Send);
+    // Shift-Enter is a newline inside the message rather than a send: the
+    // composer is multi-line, and a paragraph is typed, not only pasted. The key
+    // arrives as itself only when the terminal reports the Shift modifier (see
+    // the keyboard-enhancement push in `setup`); without that it is a plain
+    // Enter and sends.
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "shift".to_string(),
+            key: "enter".to_string(),
+        },
+        Action::NewLine,
+    );
     map.bind(
         Mode::Insert,
         Key::Modified {
@@ -596,10 +633,60 @@ pub fn defaults() -> Keymap {
         },
         Action::DeleteWord,
     );
+    // Undo is offered in Insert as well as in Normal: it only ever rewrites the
+    // draft, and asking for the draft to be un-edited means "undo this" while
+    // typing. A modifier key is still a key, so text entry leaves it alone.
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "r".to_string(),
+        },
+        Action::Undo,
+    );
     map.bind(
         Mode::Insert,
         Key::Named("backtab".into()),
         Action::ToggleReaction,
+    );
+    // The clipboard and the vim verbs that have no Ctrl equivalent, reachable
+    // without leaving the composer. `p` is a letter while typing, so paste takes
+    // the readline Ctrl-p; the rest keep their letter behind Alt, which a
+    // terminal sends as the Meta prefix vim itself uses -- Alt-y copies the
+    // message under the cursor, Alt-d clears the caret's line, Alt-/ searches.
+    // All are modifiers, so text entry, which runs before the keymap, leaves
+    // them alone.
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "ctrl".to_string(),
+            key: "p".to_string(),
+        },
+        Action::Paste,
+    );
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "alt".to_string(),
+            key: "y".to_string(),
+        },
+        Action::Yank,
+    );
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "alt".to_string(),
+            key: "d".to_string(),
+        },
+        Action::DeleteLine,
+    );
+    map.bind(
+        Mode::Insert,
+        Key::Modified {
+            modifier: "alt".to_string(),
+            key: "/".to_string(),
+        },
+        Action::Search,
     );
 
     // Command mode.
@@ -753,6 +840,36 @@ mod tests {
         assert_eq!(map(Mode::Insert, ":"), None);
     }
 
+    /// The composer reaches paste and the vim verbs through modifiers, so a
+    /// reader never has to leave a draft to copy a message, clear a line, or
+    /// search. The bare letters stay text, which is why they are modifiers.
+    #[test]
+    fn insert_mode_reaches_the_clipboard_and_the_vim_verbs() {
+        assert_eq!(map(Mode::Insert, "ctrl-p"), Some(Action::Paste));
+        assert_eq!(map(Mode::Insert, "alt-y"), Some(Action::Yank));
+        assert_eq!(map(Mode::Insert, "alt-d"), Some(Action::DeleteLine));
+        assert_eq!(map(Mode::Insert, "alt-/"), Some(Action::Search));
+        // The letters themselves are still just letters while typing.
+        assert_eq!(map(Mode::Insert, "p"), None);
+        assert_eq!(map(Mode::Insert, "y"), None);
+        assert_eq!(map(Mode::Insert, "D"), None);
+    }
+
+    /// Enter sends, Shift-Enter breaks the line, so a paragraph is typed rather
+    /// than only pasted.
+    #[test]
+    fn shift_enter_is_a_newline_but_enter_sends() {
+        assert_eq!(map(Mode::Insert, "enter"), Some(Action::Send));
+        assert_eq!(map(Mode::Insert, "shift-enter"), Some(Action::NewLine));
+        assert_eq!(
+            Key::parse("shift-enter"),
+            Some(Key::Modified {
+                modifier: "shift".to_string(),
+                key: "enter".to_string(),
+            })
+        );
+    }
+
     #[test]
     fn every_action_has_a_description() {
         for action in [
@@ -819,6 +936,18 @@ mod tests {
         assert_eq!(Action::BrowseSpace.category(), Category::Navigation);
         assert_eq!(Action::JoinFromPreview.category(), Category::Navigation);
         assert!(!Action::JoinFromPreview.describe().is_empty());
+    }
+
+    /// The create verbs open the dialog from the keyboard, next to the space
+    /// browser's, so a reader who found `S` finds `C` too.
+    #[test]
+    fn the_create_verbs_are_bound_and_listed() {
+        assert_eq!(map(Mode::Normal, "C"), Some(Action::NewRoom));
+        assert_eq!(map(Mode::Normal, "ctrl-n"), Some(Action::NewSpace));
+        assert_eq!(Action::NewRoom.category(), Category::Navigation);
+        assert_eq!(Action::NewSpace.category(), Category::Navigation);
+        assert!(!Action::NewRoom.describe().is_empty());
+        assert!(!Action::NewSpace.describe().is_empty());
     }
 
     #[test]
