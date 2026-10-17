@@ -119,9 +119,9 @@ Composition and message verbs:
 | `t` | reply in a thread |
 | `O` | open the attachment on the row |
 | `c` | mark the room read |
-| `D` | clear the line (bound, not yet implemented) |
-| `y` / `p` | copy / paste (bound, not yet implemented) |
-| `Ctrl-r` | undo (bound, not yet implemented) |
+| `D` | clear the line |
+| `y` / `p` | copy the message / paste the clipboard |
+| `Ctrl-r` | undo the last edit |
 
 Panels, links and spaces:
 
@@ -153,20 +153,41 @@ Session and process:
 | Key | Action |
 | --- | --- |
 | `Enter` | send |
+| `Shift-Enter` | newline |
 | `Esc` | back to normal mode |
-| `Ctrl-u` | clear the composer (bound, not yet implemented) |
-| `Ctrl-w` | delete the previous word (bound, not yet implemented) |
-| `Backtab` | toggle your reaction on the row (bound, not yet implemented) |
+| `Ctrl-u` | clear to the line start |
+| `Ctrl-w` | delete the previous word |
+| `Ctrl-r` | undo the last edit |
+| `Ctrl-p` | paste the clipboard |
+| `Alt-y` | copy the message under the cursor |
+| `Alt-d` | clear the caret's line |
+| `Alt-/` | search the timeline |
+| `Backtab` | toggle your reaction on the row |
 
 Character keys and `Backspace` are handled before the keymap, so typing a literal
 character always inserts text rather than triggering that character's binding.
-`Esc`, `Enter` and the `Ctrl` combinations still reach the keymap.
+`Esc`, `Enter` and the modifier combinations still reach the keymap: the vim
+letters that would otherwise be text (`y`, `D`, `/`) keep their action behind
+`Alt`, and paste takes `Ctrl-p` rather than vim's bare `p`.
 
-> A few actions are declared in the default keymap — so they appear in the help
-> palette and are valid `keymap.toml` values — but have no behaviour wired up
-> yet: `undo`, `delete-line`, `yank`, `paste`, `kill-line`, `delete-word` and
-> `toggle-reaction`. They are listed above for completeness. Everything else in
-> these tables works.
+`Shift-Enter` breaks the line rather than sending. It is only told apart from a
+bare `Enter` when the terminal reports the modifier, which Aura asks for through
+the keyboard-enhancement protocol (kitty and other modern terminals); where the
+terminal does not speak it, `Shift-Enter` sends like `Enter`.
+
+> A paste arrives whole: bracketed paste is enabled, so a multi-line block
+> lands in the composer as one edit with its line breaks intact instead of
+> being sent one line at a time. Every paste, kill and undo is one step back,
+> and sending a message empties the undo stack — undo takes back typing, never
+> a message that is already on its way.
+>
+> Copying (`y`, `gy`) writes the clipboard through OSC 52 and then through
+> `xclip` or `wl-copy`, so it works with or without a helper. Copying a message
+> (`y`, `Alt-y`) names its sender and the start of its body on the status line.
+> Pasting (`p`, or `Ctrl-p` while typing) reads back through `wl-paste` or
+> `xclip`: reading has no terminal equivalent, so one of the two must be
+> installed for the paste to have anything to read. Without either the key says
+> so on the status line instead of doing nothing.
 
 ### Command mode
 

@@ -22,18 +22,18 @@ one Effect in the TUI — three small, independent edits.
 
 ```
           ┌──────────────┐        status.json (poll)      ┌─────────────────┐
-          │  bar widget   │◄──────────────────────────────│                 │
-          │  (QML)        │──── open <room> ──────────────►│                 │
+          │  bar widget  │◄────────────────────────────── │                 │
+          │  (QML)       │──── open <room> ──────────────►│                 │
           └──────────────┘        (socket)                │                 │
                                                           │  aura-daemon    │
-          ┌──────────────┐     Command ─► / Event ◄─       │  (one process)  │
-          │  aura-tui     │◄───────────────────────────────►│                 │
-          │  (any number) │        Unix socket               │  matrix-sdk     │
-          └──────────────┘                                  │  sqlite store   │
-                     ▲                                       │  Olm machine    │
-                     │ exec                                  └────────┬────────┘
-          ┌──────────┴───┐  spawn (if no lock)                        │
-          │  aura (cli)   │───────────────────────────────────────────┘
+          ┌──────────────┐     Command ─► / Event ◄─      │  (one process)  │
+          │  aura-tui    │◄───────────────────────────────│                 │
+          │  (any number)│        Unix socket             │  matrix-sdk     │
+          └──────────────┘                                │  sqlite store   │
+                 ▲                                        │  Olm machine    │
+                 │ exec                                   └────────┬────────┘
+          ┌──────┴───────┐  spawn (if no lock)                     │
+          │  aura (cli)  │─────────────────────────────────────────┘
           └──────────────┘
 ```
 

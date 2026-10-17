@@ -149,12 +149,12 @@ help pane groups them:
 (`l`/`→`), `next-room` (`Tab`), `prev-room` (`Backtab`), `open-room` (`Enter`).
 
 **Composition** — `insert` (`i`), `append` (`a`), `new-line` (`o`), `send`
-(`Enter` in insert), `kill-line` (`Ctrl-u`), `delete-word` (`Ctrl-w`), `esc`.
+(`Enter` in insert), `kill-line` (`Ctrl-u`), `delete-word` (`Ctrl-w`),
+`delete-line` (`D`), `paste` (`p`), `undo` (`Ctrl-r`), `esc`.
 
-**Messages** — `edit-message` (`e`), `delete-message` (`d`), `delete-line` (`D`),
+**Messages** — `edit-message` (`e`), `delete-message` (`d`),
 `react-to-message` (`r`), `reply-to-message` (`R`), `reply-in-thread` (`t`),
-`open-attachment` (`O`), `toggle-reaction` (`Backtab`), `yank` (`y`), `paste`
-(`p`), `undo` (`Ctrl-r`).
+`open-attachment` (`O`), `toggle-reaction` (`Backtab`), `yank` (`y`).
 **Panels and search** — `toggle-help` (`?`), `toggle-room-info` (`A`), `search`
 (`/`), `search-next` (`n`), `search-prev` (`N`), `enter-command` (`:`),
 `shrink-pane` (`-`), `grow-pane` (`+`/`=`), `toggle-space` (`Space`),
@@ -172,10 +172,14 @@ on a key:
 "ctrl-g" = "resync"
 ```
 
-A handful of the actions above are declared and bindable but have no behaviour
-wired up yet: `undo`, `delete-line`, `yank`, `paste`, `kill-line`,
-`delete-word` and `toggle-reaction`. They can still be bound, and the help
-palette lists them dimmed with a "not yet" tag; they currently do nothing.
+Several composer verbs are Insert-mode bindings rather than keys you press in
+Normal mode: `kill-line` (`Ctrl-u`), `delete-word` (`Ctrl-w`), `undo` (`Ctrl-r`),
+`paste` (`Ctrl-p`) and `toggle-reaction` (`Backtab`) act on the draft while you
+are typing, where Normal mode has `Ctrl-u` bound to `page-up` and `Backtab` to
+`prev-room`. The vim verbs whose letter would otherwise be text are reached
+behind `Alt` in Insert mode: `yank` (`Alt-y`), `delete-line` (`Alt-d`) and
+`search` (`Alt-/`). A paste also arrives through bracketed paste, landing in the
+composer as a single edit.
 
 The TUI deliberately does not put a modifier on `Esc`, `Ctrl-c`, or bare `q`:
 `Ctrl-c` is handled outside the keymap as an unconditional escape hatch, and `q`

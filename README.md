@@ -35,11 +35,6 @@ what does not.
 - A message that arrives before its room key is not re-delivered once the key
   lands, so it stays on the "message could not be decrypted" line until the room
   is reloaded.
-- Seven vim-shaped bindings are declared but have no behaviour yet: `D`
-  (`delete-line`), `y` (`yank`), `p` (`paste`) and `Ctrl-r` (`undo`) in normal
-  mode, and `Ctrl-u` (`kill-line`), `Ctrl-w` (`delete-word`) and `Shift-Tab`
-  (`toggle-reaction`) while composing. They stay valid values in `keymap.toml`;
-  the `?` palette lists them dimmed and tagged "not yet".
 
 ## Install
 
