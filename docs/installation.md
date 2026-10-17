@@ -7,12 +7,12 @@
 - **Rust 1.96 or newer** (edition 2024).
 - A **C compiler**, **`cmake`** and **`clang`**, because Aura links against
   SQLite and a TLS provider, both of which build C code.
-- **`mold`** if you use the repository's `.cargo/config.toml`; CI installs
-  `clang`, `mold` and `cmake`. A plain `cargo build` works without `mold` if you
+- **`lld`** if you use the repository's `.cargo/config.toml`; CI installs
+  `clang`, `lld` and `cmake`. A plain `cargo build` works without `lld` if you
   do not use that config.
 
 Aura links against SQLite and a TLS provider, so the build needs a C compiler
-and `cmake`; CI installs `clang`, `mold` and `cmake`. On Omarchy, `base-devel`
+and `cmake`; CI installs `clang`, `lld` and `cmake`. On Omarchy, `base-devel`
 carries the compiler, and the rest come from the official repositories.
 
 The `aura-matrix-*` crates on crates.io ship the three Rust binaries only. The

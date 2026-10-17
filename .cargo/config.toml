@@ -1,8 +1,13 @@
-# rustc drives the linker through clang so mold takes over the final `ld`.
-# mold links in tens of milliseconds, which is the difference between "fix one
+# rustc drives the linker through clang so lld takes over the final `ld`.
+# lld links in tens of milliseconds, which is the difference between "fix one
 # type and wait" and "edit-clippy-fix-edit" being a single focused loop.
 # (Per-package crate linking still uses the default `cc`/`rust-lld`; this only
 # covers the final binary link.)
+#
+# lld, not mold: mold 2.42 misresolves LLVM's private `anon.*.llvm.*` symbols
+# and the `core::ptr::drop_glue` helpers when linking the large matrix-sdk
+# test binary, failing with "mold: error: undefined symbol". lld links the
+# same objects cleanly. `clang` and `lld` ship together in the LLVM packages.
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

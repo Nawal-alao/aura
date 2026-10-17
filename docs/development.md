@@ -29,10 +29,10 @@ cargo build           # debug, opt-level 1 for our crates, 2 for deps
 cargo build --release # thin LTO, one codegen unit, stripped
 ```
 
-`.cargo/config.toml` points the final binary link at `clang` with `mold`, which
+`.cargo/config.toml` points the final binary link at `clang` with `lld`, which
 links in tens of milliseconds — the difference between "fix one type and wait"
 and a tight edit-clippy-fix loop. It is not required; a plain `cargo build` works
-without `mold` if you do not use that config.
+without `lld` if you do not use that config.
 
 Profile settings worth knowing:
 
@@ -52,7 +52,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-Both run in CI on `ubuntu-latest` with `clang`, `mold` and `cmake` installed (the
+Both run in CI on `ubuntu-latest` with `clang`, `lld` and `cmake` installed (the
 C deps that `matrix-sdk`'s bundled SQLite and the TLS provider need).
 
 ### What the tests pin
@@ -88,7 +88,7 @@ is the renderer used to iterate on the UI without a live session.
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
-1. install `clang`, `mold`, `cmake`
+1. install `clang`, `lld`, `cmake`
 2. `cargo clippy --workspace --all-targets`
 3. `cargo test --workspace`
 
