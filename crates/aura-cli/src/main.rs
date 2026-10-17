@@ -106,7 +106,7 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
 fn open_tui() -> anyhow::Result<()> {
     let options = Options::from_env().context("loading Aura configuration")?;
     if !start_daemon(&options) {
-        bail!("could not start aura-daemon; is it installed beside aura?");
+        bail!("{}", install_help("aura-daemon could not be started"));
     }
 
     let mut tui_args = Vec::new();
@@ -186,8 +186,8 @@ fn exec_tui(args: &[String]) -> anyhow::Result<()> {
         use std::os::unix::process::CommandExt;
         let error = command.exec();
         bail!(
-            "could not run {}: {error}\n\nis it installed?",
-            program.display()
+            "{}",
+            install_help(&format!("could not run {}: {error}", program.display()))
         )
     }
     #[cfg(not(unix))]
@@ -255,6 +255,22 @@ fn named_binary(name: &str) -> std::path::PathBuf {
         return sibling;
     }
     named.into()
+}
+
+/// The three crates that a `cargo install` needs for a complete Aura: the CLI,
+/// the TUI it execs, and the daemon it spawns.
+const AURA_CRATES: &str = "aura-matrix aura-matrix-tui aura-matrix-daemon";
+
+/// Builds the "a sibling binary is missing" message: the reason, the Aura
+/// wordmark, and the exact command that installs all three binaries.
+///
+/// A terminal that got this far is running a Rust build, so it can always
+/// reach crates.io; naming the command is the whole point of the message.
+fn install_help(reason: &str) -> String {
+    format!(
+        "{reason}\n\n{}\n\ninstall the Aura binaries with:\n\n    cargo install {AURA_CRATES}",
+        aura_core::WORDMARK
+    )
 }
 
 /// Connects to the daemon, retrying briefly for one that was just spawned.
@@ -730,7 +746,9 @@ fn open(args: &[String]) -> anyhow::Result<()> {
         bail!("aura-daemon is not running; nothing would open");
     }
     let stream = connect(&options, 50)?;
-    let command = Command::Open { room_id: room_id.clone() };
+    let command = Command::Open {
+        room_id: room_id.clone(),
+    };
     let mut writer = io::BufWriter::new(stream.try_clone()?);
     aura_core::ipc::write_line(&mut writer, &command).context("sending the open command")?;
     Ok(())
