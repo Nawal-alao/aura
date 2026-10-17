@@ -11,8 +11,8 @@
 //! mention opens the very room.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::rooms::RoomFacts;
 
@@ -127,7 +127,10 @@ fn spawn_omarchy(room_name: &str, room_id: &str, preview: &str, timeout_ms: i64)
     // -- is dropped rather than passed on. The caller then falls back to the
     // flat notifier, which never sees the id.
     if !valid_room_id(room_id) {
-        tracing::warn!(room_id, "not a valid room id; not passing it to the notifier");
+        tracing::warn!(
+            room_id,
+            "not a valid room id; not passing it to the notifier"
+        );
         return false;
     }
     // `-t` takes milliseconds and a negative value is the server's own default,
@@ -163,9 +166,7 @@ fn valid_room_id(room_id: &str) -> bool {
         return false;
     }
     match room_id.split_once(':') {
-        Some((local, domain)) => {
-            local.len() > 1 && !domain.is_empty() && !domain.contains(':')
-        }
+        Some((local, domain)) => local.len() > 1 && !domain.is_empty() && !domain.contains(':'),
         None => false,
     }
 }
@@ -201,7 +202,7 @@ fn run(mut command: std::process::Command, program: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_room_id, Notifier, Settings};
+    use super::{Notifier, Settings, valid_room_id};
     use crate::rooms::RoomFacts;
 
     /// The common case: no TUI attached, so nothing is suppressed.

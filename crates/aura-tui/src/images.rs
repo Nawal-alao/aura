@@ -222,7 +222,10 @@ impl ImageCache {
 
         let mut data = Vec::new();
         if image
-            .write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut data),
+                image::ImageFormat::Png,
+            )
             .is_err()
         {
             self.mark_failed(mxc);
@@ -251,8 +254,8 @@ impl ImageCache {
     pub fn cell_size(&self, mxc: &str, available_cols: u16) -> Option<(u16, u16)> {
         let loaded = self.loaded.get(mxc)?;
         let cols = available_cols.clamp(1, MAX_COLS);
-        let rows = (cols as f64 * loaded.height as f64 / loaded.width as f64 / CELL_ASPECT)
-            .round() as u16;
+        let rows =
+            (cols as f64 * loaded.height as f64 / loaded.width as f64 / CELL_ASPECT).round() as u16;
         Some((cols, rows.clamp(1, MAX_ROWS)))
     }
     /// Builds the overlay for one image at an absolute screen position.
@@ -339,8 +342,12 @@ pub fn paint(output: &mut impl Write, placements: &[Placement]) -> std::io::Resu
         write!(
             output,
             "\x1b_Ga=p,i={},c={},r={},x=0,y={},w={},h={},C=1,z=-1,q=2\x1b\\",
-            placement.image_id, placement.cols, placement.rows, placement.src_y,
-            placement.src_width, placement.src_height
+            placement.image_id,
+            placement.cols,
+            placement.rows,
+            placement.src_y,
+            placement.src_width,
+            placement.src_height
         )?;
     }
     output.flush()
@@ -364,9 +371,7 @@ fn transmit(id: u32, png: &[u8]) -> String {
         if first {
             // a=t transmits without displaying, f=100 PNG, q=2 suppresses the
             // acknowledgement.
-            out.push_str(&format!(
-                "\x1b_Ga=t,f=100,i={id},q=2,m={more};{data}\x1b\\"
-            ));
+            out.push_str(&format!("\x1b_Ga=t,f=100,i={id},q=2,m={more};{data}\x1b\\"));
             first = false;
         } else {
             out.push_str(&format!("\x1b_Gm={more};{data}\x1b\\"));
@@ -523,10 +528,7 @@ mod tests {
             "the terminal is already showing it, so no write is needed"
         );
         assert!(
-            unchanged(
-                std::slice::from_ref(&first),
-                std::slice::from_ref(&second)
-            ),
+            unchanged(std::slice::from_ref(&first), std::slice::from_ref(&second)),
             "and the sets agree"
         );
 
@@ -547,7 +549,10 @@ mod tests {
             "a different slice of the same picture is a different picture"
         );
         assert!(
-            !unchanged(std::slice::from_ref(&second), std::slice::from_ref(&cropped)),
+            !unchanged(
+                std::slice::from_ref(&second),
+                std::slice::from_ref(&cropped)
+            ),
             "so it must be written again"
         );
 
@@ -612,10 +617,19 @@ mod tests {
         let mut out = Vec::new();
         paint(
             &mut out,
-            &[cache.placement(
-                "mxc://a/photo",
-                Geometry { x: 3, y: 4, cols: 40, rows: 10, top_row: 0, rows_here: 10 },
-            ).unwrap()],
+            &[cache
+                .placement(
+                    "mxc://a/photo",
+                    Geometry {
+                        x: 3,
+                        y: 4,
+                        cols: 40,
+                        rows: 10,
+                        top_row: 0,
+                        rows_here: 10,
+                    },
+                )
+                .unwrap()],
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -625,7 +639,10 @@ mod tests {
             text.contains("\x1b_Ga=p,i=1,c=40,r=10,x=0,y=0,w=40,h=60,C=1,z=-1,q=2\x1b\\"),
             "displays the stored image, whole since none of it is cropped"
         );
-        assert!(text.contains("\x1b_Ga=t,f=100,i=1,q=2"), "the first frame sends it");
+        assert!(
+            text.contains("\x1b_Ga=t,f=100,i=1,q=2"),
+            "the first frame sends it"
+        );
     }
 
     /// An image that has scrolled partly out of the pane is cropped, not
@@ -644,18 +661,36 @@ mod tests {
         assert_eq!(full_rows, 24);
 
         // First frame: the bytes go out.
-        let whole = cache.placement(
-            "mxc://a/tall",
-            Geometry { x: 0, y: 0, cols: 40, rows: full_rows, top_row: 0, rows_here: full_rows },
-        ).unwrap();
+        let whole = cache
+            .placement(
+                "mxc://a/tall",
+                Geometry {
+                    x: 0,
+                    y: 0,
+                    cols: 40,
+                    rows: full_rows,
+                    top_row: 0,
+                    rows_here: full_rows,
+                },
+            )
+            .unwrap();
         assert!(whole.transmit, "the first frame sends the bytes");
         assert_eq!(whole.src_y, 0);
 
         // Six rows have scrolled out above the pane; twelve are still in it.
-        let cropped = cache.placement(
-            "mxc://a/tall",
-            Geometry { x: 0, y: 0, cols: 40, rows: full_rows, top_row: 6, rows_here: 12 },
-        ).unwrap();
+        let cropped = cache
+            .placement(
+                "mxc://a/tall",
+                Geometry {
+                    x: 0,
+                    y: 0,
+                    cols: 40,
+                    rows: full_rows,
+                    top_row: 6,
+                    rows_here: 12,
+                },
+            )
+            .unwrap();
         assert_eq!(cropped.rows, 12, "only the visible rows are drawn");
         assert_eq!(
             cropped.src_y, 100,
@@ -682,15 +717,33 @@ mod tests {
         image::RgbImage::new(40, 40).save(&path).unwrap();
         assert!(cache.load("mxc://a/photo", &path));
 
-        let first = cache.placement(
-            "mxc://a/photo",
-            Geometry { x: 0, y: 0, cols: 40, rows: 10, top_row: 0, rows_here: 10 },
-        ).unwrap();
+        let first = cache
+            .placement(
+                "mxc://a/photo",
+                Geometry {
+                    x: 0,
+                    y: 0,
+                    cols: 40,
+                    rows: 10,
+                    top_row: 0,
+                    rows_here: 10,
+                },
+            )
+            .unwrap();
         assert!(first.transmit, "the first placement sends the bytes");
-        let second = cache.placement(
-            "mxc://a/photo",
-            Geometry { x: 0, y: 5, cols: 40, rows: 10, top_row: 0, rows_here: 10 },
-        ).unwrap();
+        let second = cache
+            .placement(
+                "mxc://a/photo",
+                Geometry {
+                    x: 0,
+                    y: 5,
+                    cols: 40,
+                    rows: 10,
+                    top_row: 0,
+                    rows_here: 10,
+                },
+            )
+            .unwrap();
         assert!(!second.transmit, "the second one only moves it");
     }
 }

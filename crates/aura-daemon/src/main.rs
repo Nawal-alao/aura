@@ -130,7 +130,16 @@ async fn main() -> anyhow::Result<()> {
         let link_opener = options.config.link_opener.clone();
         let media_opener = options.config.media_opener.clone();
         async move {
-            server::serve(slot, shared, event_tx, socket, change_tx, link_opener, media_opener).await
+            server::serve(
+                slot,
+                shared,
+                event_tx,
+                socket,
+                change_tx,
+                link_opener,
+                media_opener,
+            )
+            .await
         }
     });
 
@@ -160,7 +169,14 @@ async fn main() -> anyhow::Result<()> {
             // gone and nothing can drive a session change any more.
             Wake::Change(None) => break Err(anyhow::anyhow!("the socket server stopped")),
             Wake::Change(Some(change)) => {
-                apply_change(change, &mut options, Arc::clone(&shared), &slot, &mut syncing).await;
+                apply_change(
+                    change,
+                    &mut options,
+                    Arc::clone(&shared),
+                    &slot,
+                    &mut syncing,
+                )
+                .await;
             }
             // A finished sync loop is fatal, exactly as it always was: only
             // this supervisor stops a loop, and that is not an error path.
@@ -246,7 +262,9 @@ async fn apply_change(
                 login_options.config.homeserver = homeserver;
             }
 
-            match session::login_fresh(&login_options, &user, &password, Some(Arc::clone(&shared))).await {
+            match session::login_fresh(&login_options, &user, &password, Some(Arc::clone(&shared)))
+                .await
+            {
                 Ok(client) => {
                     // Where the session now lives is where recovery and the
                     // next start must look for it.
@@ -318,9 +336,7 @@ async fn apply_change(
             stop_sync(syncing).await;
             let guard = slot.read().await;
             let events = match guard.as_ref() {
-                Some(client) => {
-                    server::bootstrap_cross_signing(client, password.as_deref()).await
-                }
+                Some(client) => server::bootstrap_cross_signing(client, password.as_deref()).await,
                 None => cross_signing_not_logged_in(),
             };
             drop(guard);

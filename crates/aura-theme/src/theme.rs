@@ -111,9 +111,10 @@ impl Theme {
 
         // Faint sits between muted and the background, but with its own floor:
         // it is the quietest text the UI draws, never a blank.
-        let faint = muted
-            .mix(background, 0.5)
-            .ensure_contrast(background, foreground, FAINT_CONTRAST);
+        let faint =
+            muted
+                .mix(background, 0.5)
+                .ensure_contrast(background, foreground, FAINT_CONTRAST);
         let mention = palette.color_or("red", "color1", Rgb::new(0xf3, 0x8b, 0xa8));
         let danger = mention;
         let own = palette.color_or("green", "color2", Rgb::new(0xa6, 0xe3, 0xa1));
@@ -312,7 +313,10 @@ blue = "#1a1a1a"
                 "faint {source:.20}… only reached {faint:.2}",
             );
             // Faint stays quieter than muted, so the two tiers stay distinct.
-            assert!(faint <= muted + 0.01, "faint {faint:.2} out-shouts muted {muted:.2}");
+            assert!(
+                faint <= muted + 0.01,
+                "faint {faint:.2} out-shouts muted {muted:.2}"
+            );
         }
     }
 }

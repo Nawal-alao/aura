@@ -213,10 +213,7 @@ pub fn shorten(url: &str, max_cells: usize) -> String {
     let host = domain_of(&url);
     // The tail of the URL that carries the meaning: the scheme separator before
     // the path is where a reader looks for the shape of the address.
-    let rest = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(&url);
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(&url);
     let path = rest.split_once('/').map(|(_, path)| path).unwrap_or("");
     if host.is_empty() {
         return truncated(&url, max_cells);
@@ -322,8 +319,7 @@ pub fn split_on_urls(text: &str) -> Vec<Piece<'_>> {
 /// A word can carry punctuation around an address rather than as part of it, and
 /// the start of the link is where a non-URL character ends.
 fn is_url_char(ch: char) -> bool {
-    !ch.is_whitespace()
-        && !matches!(ch, '(' | '<' | '[' | '"' | '\'' | '>' | ',' | '|' | '`')
+    !ch.is_whitespace() && !matches!(ch, '(' | '<' | '[' | '"' | '\'' | '>' | ',' | '|' | '`')
 }
 
 /// Strips punctuation that ends a sentence rather than the address.
@@ -337,8 +333,7 @@ fn trim_trailing_punctuation(word: &str) -> &str {
         let ch = word[..end].chars().next_back().expect("end sits on a char");
         // A closing bracket that matches an opener earlier in this word is
         // part of the address.
-        let closes_here = matches!(ch, ')' | ']' | '}')
-            && word[..end].contains(opens(ch));
+        let closes_here = matches!(ch, ')' | ']' | '}') && word[..end].contains(opens(ch));
         if !matches!(
             ch,
             '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '>' | '<' | ')' | ']' | '}' | '('
@@ -393,10 +388,13 @@ pub fn open(url: &str, opener: &str) -> Result<(), OpenError> {
         .stderr(Stdio::null());
     // Detached rather than waited on: a browser that stays open would hold the
     // TUI's event loop hostage for as long as the reader keeps reading.
-    command.spawn().map(|_| ()).map_err(|source| OpenError::Spawn {
-        opener: opener.trim().to_string(),
-        source,
-    })
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|source| OpenError::Spawn {
+            opener: opener.trim().to_string(),
+            source,
+        })
 }
 
 /// Why a link could not be opened.
@@ -472,9 +470,16 @@ mod tests {
     /// a familiar name and a hostile address.
     #[test]
     fn the_domain_strips_credentials_and_a_port() {
-        assert_eq!(domain_of("https://user@evil.example:8080/x"), "evil.example");
+        assert_eq!(
+            domain_of("https://user@evil.example:8080/x"),
+            "evil.example"
+        );
         assert_eq!(domain_of("http://docs.rs/a?b=c"), "docs.rs");
-        assert_eq!(domain_of("docs.rs/path"), "docs.rs", "no scheme, still a host");
+        assert_eq!(
+            domain_of("docs.rs/path"),
+            "docs.rs",
+            "no scheme, still a host"
+        );
         assert_eq!(domain_of("mailto:me@docs.rs"), "docs.rs");
         assert_eq!(domain_of("mailto:me@docs.rs?subject=hi"), "docs.rs");
     }
@@ -556,7 +561,11 @@ mod tests {
         let pieces = split_on_urls("at https://docs.rs.");
         assert_eq!(
             pieces,
-            vec![Piece::Text("at "), Piece::Url("https://docs.rs".into()), Piece::Text(".")]
+            vec![
+                Piece::Text("at "),
+                Piece::Url("https://docs.rs".into()),
+                Piece::Text(".")
+            ]
         );
     }
 
@@ -578,7 +587,10 @@ mod tests {
                     Piece::Url(url) => url,
                 })
                 .collect();
-            assert_eq!(pieces, expected, "the run of pieces reassembles to the text");
+            assert_eq!(
+                pieces, expected,
+                "the run of pieces reassembles to the text"
+            );
         }
     }
 }

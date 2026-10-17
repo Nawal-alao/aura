@@ -243,7 +243,10 @@ mod tests {
     #[test]
     fn ensure_contrast_leaves_a_readable_colour_untouched() {
         let on_black = Rgb::new(0xdd, 0xf7, 0xff);
-        assert_eq!(on_black.ensure_contrast(Rgb::BLACK, Rgb::WHITE, 3.0), on_black);
+        assert_eq!(
+            on_black.ensure_contrast(Rgb::BLACK, Rgb::WHITE, 3.0),
+            on_black
+        );
     }
 
     #[test]

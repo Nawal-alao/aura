@@ -338,7 +338,7 @@ impl ReplyGlyph {
             // the `─`, so the continued text lines up under the first row's. The
             // ascii and nerd presets have no stem of their own to match, so they
             // borrow it rather than draw nothing at all.
-            Self::Box => "\u{2502}",         // │
+            Self::Box => "\u{2502}", // │
             Self::Ascii | Self::Nerd => ">",
         }
     }
@@ -439,7 +439,6 @@ fn first_command_from_env(var: &str, fallback: &str) -> String {
     std::env::var(var).unwrap_or_else(|_| fallback.to_string())
 }
 
-
 /// Both link options want to be on unless the reader turned them off, so the
 /// default has to live in a function: `#[serde(default)]` on a `bool` alone
 /// would make an absent key read as `false`, which is the safe-looking answer
@@ -485,7 +484,11 @@ impl Config {
         self.notify_timeout_ms = self.notify_timeout_ms.max(0);
         // A username of only spaces is a key someone set to nothing; treat it as
         // absent so the prompt default is not a blank-looking prefill.
-        if self.username.as_ref().is_some_and(|name| name.trim().is_empty()) {
+        if self
+            .username
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
             self.username = None;
         }
         if self.device_name.trim().is_empty() {
@@ -537,12 +540,10 @@ pub fn save_theme_to(path: &Path, choice: &str) -> Result<(), ConfigError> {
     let mut table: toml::Table = if path.exists() {
         let source =
             std::fs::read_to_string(path).map_err(|source| ConfigError::io(path, source))?;
-        source
-            .parse()
-            .map_err(|source| ConfigError::Parse {
-                path: path.to_path_buf(),
-                source,
-            })?
+        source.parse().map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?
     } else {
         toml::Table::new()
     };
@@ -800,7 +801,10 @@ mod tests {
     fn a_posix_locale_gets_ascii_and_a_utf8_one_keeps_the_box() {
         let utf8 = locale_is_utf8(Some("en_US.UTF-8"));
         assert!(utf8, "en_US.UTF-8 is UTF-8");
-        assert!(locale_is_utf8(Some("C.utf8")), "utf8 without the dash is UTF-8");
+        assert!(
+            locale_is_utf8(Some("C.utf8")),
+            "utf8 without the dash is UTF-8"
+        );
         assert!(
             !locale_is_utf8(Some("C")),
             "the POSIX locale draws mojibake, so it is not UTF-8"
@@ -810,8 +814,17 @@ mod tests {
 
     #[test]
     fn the_reply_glyph_colour_has_two_presets() {
-        assert_eq!(super::ReplyGlyphColour::resolve(""), super::ReplyGlyphColour::Sender);
-        assert_eq!(super::ReplyGlyphColour::resolve("muted"), super::ReplyGlyphColour::Muted);
-        assert_eq!(super::ReplyGlyphColour::resolve("sender"), super::ReplyGlyphColour::Sender);
+        assert_eq!(
+            super::ReplyGlyphColour::resolve(""),
+            super::ReplyGlyphColour::Sender
+        );
+        assert_eq!(
+            super::ReplyGlyphColour::resolve("muted"),
+            super::ReplyGlyphColour::Muted
+        );
+        assert_eq!(
+            super::ReplyGlyphColour::resolve("sender"),
+            super::ReplyGlyphColour::Sender
+        );
     }
 }

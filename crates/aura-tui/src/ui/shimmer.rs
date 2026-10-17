@@ -142,8 +142,7 @@ mod tests {
                 let mut previous = row_levels(Duration::ZERO, row, width);
                 for frame in 1..=400 {
                     let current = row_levels(FRAME * frame, row, width);
-                    for (column, (before, after)) in
-                        previous.iter().zip(current.iter()).enumerate()
+                    for (column, (before, after)) in previous.iter().zip(current.iter()).enumerate()
                     {
                         let step = before.abs_diff(*after);
                         assert!(

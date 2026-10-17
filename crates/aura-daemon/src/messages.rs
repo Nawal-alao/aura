@@ -1173,7 +1173,10 @@ mod tests {
             "the event id is the edit, the target is the row being rewritten"
         );
 
-        let Event::Edit { target_event_id, .. } = edit.to_event() else {
+        let Event::Edit {
+            target_event_id, ..
+        } = edit.to_event()
+        else {
             panic!("an edit becomes an edit event")
         };
         assert_eq!(target_event_id, "$m1:matrix.org");

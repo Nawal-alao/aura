@@ -75,13 +75,7 @@ fn framed(
     inner
 }
 
-fn frameless(
-    frame: &mut Frame,
-    styles: &Styles,
-    area: Rect,
-    title: &str,
-    focused: bool,
-) -> Rect {
+fn frameless(frame: &mut Frame, styles: &Styles, area: Rect, title: &str, focused: bool) -> Rect {
     // The panel is a recessed surface against the window background.
     frame.render_widget(Block::default().style(styles.surface), area);
 
@@ -104,11 +98,7 @@ fn frameless(
     }
 
     // A quiet header line, in the accent colour when the pane is live.
-    let header_style = if focused {
-        styles.accent
-    } else {
-        styles.muted
-    };
+    let header_style = if focused { styles.accent } else { styles.muted };
     let header = Rect {
         x: area.x + 1,
         y: area.y,
@@ -167,13 +157,16 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let (terminal, inner) = draw_panel(&app, "rooms", true, Fill::Surface, area);
         let text = buffer_text(&terminal);
-        assert!(text.contains("rooms"), "the title is on the border:\n{text}");
-        assert!(text.contains('\u{256d}'), "a rounded top-left corner:\n{text}");
-        // The inner area is inset by the border on every side.
-        assert_eq!(
-            inner,
-            Rect::new(1, 1, area.width - 2, area.height - 2)
+        assert!(
+            text.contains("rooms"),
+            "the title is on the border:\n{text}"
         );
+        assert!(
+            text.contains('\u{256d}'),
+            "a rounded top-left corner:\n{text}"
+        );
+        // The inner area is inset by the border on every side.
+        assert_eq!(inner, Rect::new(1, 1, area.width - 2, area.height - 2));
     }
 
     #[test]
@@ -184,7 +177,10 @@ mod tests {
         let (terminal, inner) = draw_panel(&app, "rooms", false, Fill::Surface, area);
         let text = buffer_text(&terminal);
 
-        assert!(text.contains("rooms"), "the header carries the title:\n{text}");
+        assert!(
+            text.contains("rooms"),
+            "the header carries the title:\n{text}"
+        );
         for corner in ['\u{256d}', '\u{256e}', '\u{2570}', '\u{256f}'] {
             assert!(
                 !text.contains(corner),
@@ -300,4 +296,3 @@ mod tests {
         }
     }
 }
-

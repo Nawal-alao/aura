@@ -69,11 +69,7 @@ pub(super) async fn backfill(client: &Client, room_id: &str) -> anyhow::Result<P
 /// `from` is the token the daemon stashed there, so the reader scrolling to the
 /// top of a long room pages into its past one batch at a time instead of
 /// re-fetching the newest page forever.
-pub(super) async fn older(
-    client: &Client,
-    room_id: &str,
-    from: String,
-) -> anyhow::Result<Pages> {
+pub(super) async fn older(client: &Client, room_id: &str, from: String) -> anyhow::Result<Pages> {
     pages(client, room_id, Some(from), true).await
 }
 
@@ -114,7 +110,11 @@ async fn pages(
 
         // An empty chunk is the end of the accessible history: there is nothing
         // behind it to ask for, so no token is worth keeping.
-        from = if batch.chunk.is_empty() { None } else { batch.end };
+        from = if batch.chunk.is_empty() {
+            None
+        } else {
+            batch.end
+        };
         for event in &batch.chunk {
             let Some(rendered) = messages::render_event(room_id, event, own_user_id) else {
                 continue;
@@ -174,8 +174,5 @@ async fn pages(
         });
     }
     events.extend(edits.into_iter().map(|edit| edit.to_event()));
-    Ok(Pages {
-        events,
-        next: from,
-    })
+    Ok(Pages { events, next: from })
 }

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use matrix_sdk::Client;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::MxcUri;
+use matrix_sdk::ruma::events::room::MediaSource;
 use std::ffi::OsStr;
 
 /// Downloads an attachment to the cache and returns where it landed.
@@ -58,7 +58,25 @@ fn needs_confirmation(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "html" | "htm" | "svg" | "xhtml" | "desktop" | "exe" | "com" | "bat" | "cmd" | "sh" | "csh" | "ksh" | "zsh" | "py" | "pl" | "rb" | "js" | "mjs" | "run"
+        "html"
+            | "htm"
+            | "svg"
+            | "xhtml"
+            | "desktop"
+            | "exe"
+            | "com"
+            | "bat"
+            | "cmd"
+            | "sh"
+            | "csh"
+            | "ksh"
+            | "zsh"
+            | "py"
+            | "pl"
+            | "rb"
+            | "js"
+            | "mjs"
+            | "run"
     )
 }
 

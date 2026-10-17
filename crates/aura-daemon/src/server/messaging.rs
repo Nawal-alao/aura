@@ -5,15 +5,14 @@
 //! id it landed as, so the daemon can echo it back without waiting for sync.
 
 use matrix_sdk::Client;
+use matrix_sdk::room::edit::EditedContent;
+use matrix_sdk::room::reply::{EnforceThread, Reply};
 use matrix_sdk::ruma::EventId;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::message::{
-    AddMentions, ReplyWithinThread, RoomMessageEventContent,
-    RoomMessageEventContentWithoutRelation,
+    AddMentions, ReplyWithinThread, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
-use matrix_sdk::room::edit::EditedContent;
-use matrix_sdk::room::reply::{EnforceThread, Reply};
 
 use crate::messages;
 
@@ -31,7 +30,11 @@ use super::lookup;
 /// this by reflex on Enter in an empty composer, and some homeservers reject an
 /// event with an empty body, so the alternative is a red status line for
 /// something that was not a mistake.
-pub(super) async fn send_message(client: &Client, room_id: &str, body: &str) -> anyhow::Result<Option<String>> {
+pub(super) async fn send_message(
+    client: &Client,
+    room_id: &str,
+    body: &str,
+) -> anyhow::Result<Option<String>> {
     if !worth_sending(body) {
         tracing::debug!(room_id, "empty composer ignored");
         return Ok(None);

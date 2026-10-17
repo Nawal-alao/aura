@@ -58,7 +58,13 @@ pub(super) async fn start_verification(
         .with_context(|| "requesting verification")?;
 
     let transaction_id = request.flow_id().to_string();
-    watch_for_sas(client.clone(), request, user_id, transaction_id, events.clone());
+    watch_for_sas(
+        client.clone(),
+        request,
+        user_id,
+        transaction_id,
+        events.clone(),
+    );
 
     Ok(())
 }
