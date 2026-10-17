@@ -6,14 +6,23 @@
 use std::collections::{HashMap, HashSet};
 
 use matrix_sdk::Client;
+use matrix_sdk::Room;
 use matrix_sdk::room::Receipts;
 use matrix_sdk::ruma::OwnedRoomId;
-use matrix_sdk::ruma::RoomOrAliasId;
 use matrix_sdk::ruma::OwnedServerName;
+use matrix_sdk::ruma::RoomOrAliasId;
+use matrix_sdk::ruma::UserId;
+use matrix_sdk::ruma::api::client::room::Visibility;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{
+    CreationContent, Request as CreateRoomRequest, RoomPreset,
+};
 use matrix_sdk::ruma::api::client::space::get_hierarchy;
+use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
+use matrix_sdk::ruma::events::space::parent::SpaceParentEventContent;
 use matrix_sdk::ruma::room::{JoinRuleSummary, RoomType};
+use matrix_sdk::ruma::serde::Raw;
 
-use aura_core::state::{RoomPreview, SpaceRoom};
+use aura_core::state::{CreateRoom, RoomPreview, RoomVisibility, SpaceRoom};
 
 use crate::sync::Shared;
 
@@ -93,14 +102,167 @@ pub(crate) async fn mark_focused_read(client: &Client, shared: &Shared) -> bool 
     }
 }
 
-/// Leaves a room, tolerating one the client no longer knows about.
-pub(super) async fn leave(client: &Client, room_id: &str) -> anyhow::Result<()> {
+/// Leaves a room, and forgets it when asked.
+///
+/// Tolerates a room the client no longer knows about: a leave the user asked
+/// for twice, or after the room already dropped off, is already what they
+/// wanted.
+///
+/// Forgetting is chained here rather than left as a separate command because
+/// the room list drops a left room on the next publish -- by the time a
+/// standalone forget could be sent, there would be nothing left on screen to
+/// name it. `forget` only runs once the leave has been accepted, so a leave
+/// that is refused does not erase a room the user is still in.
+pub(super) async fn leave(client: &Client, room_id: &str, forget: bool) -> anyhow::Result<()> {
     let Some(room) = lookup(client, room_id) else {
         tracing::debug!(room_id, "leave for an unknown room ignored");
         return Ok(());
     };
 
     room.leave().await?;
+    if forget {
+        room.forget().await?;
+    }
+    Ok(())
+}
+
+/// Creates a room, or an `m.space` container, and files it under its parent.
+///
+/// Returns the new room's id, which is not something the reader typed and is
+/// what the caller opens.
+///
+/// Everything is validated before the request goes out: a name is required (an
+/// unnamed room is a raw id in the sidebar), every invitee must parse (inviting
+/// three of four people silently is a surprise the dialog cannot undo), and an
+/// alias is refused on a private room (it belongs to the public directory, and
+/// sending it anyway creates a room whose alias never resolves).
+pub(super) async fn create_room(client: &Client, request: &CreateRoom) -> anyhow::Result<String> {
+    let name = request.name.trim();
+    if name.is_empty() {
+        anyhow::bail!("give the room a name -- an unnamed room shows as its raw id");
+    }
+
+    let mut invite = Vec::with_capacity(request.invitees.len());
+    for invitee in &request.invitees {
+        let invitee = invitee.trim();
+        if invitee.is_empty() {
+            continue;
+        }
+        let user = UserId::parse(invitee)
+            .map_err(|error| anyhow::anyhow!("`{invitee}` is not a user id: {error}"))?;
+        invite.push(user);
+    }
+
+    let alias = request
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .map(|alias| {
+            alias
+                .trim_start_matches('#')
+                .split(':')
+                .next()
+                .unwrap_or(alias)
+        })
+        .filter(|alias| !alias.is_empty());
+    if alias.is_some() && request.visibility != RoomVisibility::Public {
+        anyhow::bail!("a room alias needs a public room -- switch visibility to public first");
+    }
+
+    // `type: m.space` lives in `m.room.create`, which the createRoom endpoint
+    // takes as raw content rather than as a typed field.
+    let creation_content = if request.space {
+        let mut content = CreationContent::new();
+        content.room_type = Some(RoomType::Space);
+        Some(Raw::new(&content)?)
+    } else {
+        None
+    };
+
+    let topic = request
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+        .map(ToString::to_string);
+
+    let mut body = CreateRoomRequest::default();
+    body.name = Some(name.to_string());
+    body.topic = topic;
+    body.visibility = match request.visibility {
+        RoomVisibility::Public => Visibility::Public,
+        RoomVisibility::Private => Visibility::Private,
+    };
+    // The preset sets the join rule and history visibility that go with the
+    // chosen visibility; leaving it off would create a private room with
+    // whatever the server's default join rule happens to be.
+    body.preset = Some(match request.visibility {
+        RoomVisibility::Public => RoomPreset::PublicChat,
+        RoomVisibility::Private => RoomPreset::PrivateChat,
+    });
+    body.room_alias_name = alias.map(ToString::to_string);
+    body.invite = invite;
+    body.creation_content = creation_content;
+
+    let room = client.create_room(body).await?;
+
+    if let Some(parent) = request
+        .parent
+        .as_deref()
+        .filter(|parent| !parent.is_empty())
+    {
+        link_to_space(client, parent, &room).await?;
+    }
+
+    Ok(room.room_id().to_string())
+}
+
+/// Lists `child` under `parent`, and lets the child confirm the edge.
+///
+/// Two writes, not one. The space's `m.space.child` is what `/hierarchy` and
+/// most clients walk, and the child's `m.space.parent` is what makes the edge
+/// *reciprocal* so [`crate::rooms`] trusts it. Writing only the child side
+/// leaves the room out of the space everywhere a client reads the hierarchy;
+/// writing only the parent side leaves the child's own parent list empty.
+///
+/// The routing server is the account's own homeserver, in both directions: the
+/// child was just created there, so it is the one server that can always reach
+/// it.
+async fn link_to_space(client: &Client, parent: &str, child: &Room) -> anyhow::Result<()> {
+    let parent = lookup(client, parent)
+        .ok_or_else(|| anyhow::anyhow!("no such space to file the room under: {parent}"))?;
+
+    let via: Vec<OwnedServerName> = client
+        .user_id()
+        .map(|user| vec![user.server_name().to_owned()])
+        .unwrap_or_default();
+
+    let child_id = child.room_id().to_owned();
+    parent
+        .send_state_event_for_key(&child_id, SpaceChildEventContent::new(via.clone()))
+        .await?;
+
+    let parent_id = parent.room_id().to_owned();
+    let mut claim = SpaceParentEventContent::new(via);
+    claim.canonical = true;
+    child.send_state_event_for_key(&parent_id, claim).await?;
+
+    Ok(())
+}
+
+/// Invites someone to a room the reader is already in.
+///
+/// The user id is validated here rather than trusted from the dialog: a
+/// malformed invite is a refusal to report, not a request to send.
+pub(super) async fn invite(client: &Client, room_id: &str, user_id: &str) -> anyhow::Result<()> {
+    let Some(room) = lookup(client, room_id) else {
+        anyhow::bail!("no such room to invite anyone to: {room_id}");
+    };
+    let user_id = user_id.trim();
+    let user = UserId::parse(user_id)
+        .map_err(|error| anyhow::anyhow!("`{user_id}` is not a user id: {error}"))?;
+
+    room.invite_user_by_id(&user).await?;
     Ok(())
 }
 
@@ -131,7 +293,11 @@ pub(super) async fn join(
         let server = client
             .user_id()
             .map(|user| user.server_name().to_string())
-            .ok_or_else(|| anyhow::anyhow!("not logged in, so there is no server to resolve {room_or_alias} on"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "not logged in, so there is no server to resolve {room_or_alias} on"
+                )
+            })?;
         format!("{room_or_alias}:{server}")
     };
 
@@ -169,7 +335,10 @@ const MAX_HIERARCHY_PAGES: usize = 10;
 /// Subspaces are kept regardless, because dropping one would detach the branch
 /// below it. The requested space itself is left out; the browser names it in its
 /// header, and its children are the top of the tree.
-pub(super) async fn space_hierarchy(client: &Client, room_id: &str) -> anyhow::Result<Vec<SpaceRoom>> {
+pub(super) async fn space_hierarchy(
+    client: &Client,
+    room_id: &str,
+) -> anyhow::Result<Vec<SpaceRoom>> {
     let space_id = OwnedRoomId::try_from(room_id)
         .map_err(|error| anyhow::anyhow!("{room_id} is not a room id: {error}"))?;
     let root = space_id.to_string();
@@ -325,8 +494,10 @@ fn arrange_tree(rooms: Vec<SpaceRoom>) -> Vec<SpaceRoom> {
     }
     roots.sort_by_key(|id| name_of(id));
 
-    let mut remaining: HashMap<String, SpaceRoom> =
-        rooms.into_iter().map(|room| (room.room_id.clone(), room)).collect();
+    let mut remaining: HashMap<String, SpaceRoom> = rooms
+        .into_iter()
+        .map(|room| (room.room_id.clone(), room))
+        .collect();
 
     // A stack, not recursion: space trees are shallow in practice but there is
     // no depth the input cannot in principle reach, and a room list is the last

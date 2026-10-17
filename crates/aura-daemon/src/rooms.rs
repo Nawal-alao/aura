@@ -26,8 +26,8 @@ use matrix_sdk::latest_events::LatestEventValue;
 use matrix_sdk::notification_settings::RoomNotificationMode;
 use matrix_sdk::room::ParentSpace;
 use matrix_sdk::ruma::events::SyncStateEvent;
-use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use tokio_stream::StreamExt;
 
 use crate::messages;
@@ -122,7 +122,7 @@ impl RoomFacts {
         }
     }
 
-    fn to_summary(&self, node: Node) -> RoomSummary {
+    fn to_summary(&self, node: Node, names: &HashMap<&str, String>) -> RoomSummary {
         RoomSummary {
             room_id: self.room_id.clone(),
             name: self.display_name(),
@@ -148,6 +148,14 @@ impl RoomFacts {
             encrypted: self.encrypted,
             join_rule: self.join_rule.clone().unwrap_or_default(),
             is_space: self.is_space,
+            // Only parents that survived the cap have a name in `names`; a
+            // parent the sidebar never drew is dropped here too, so the info
+            // pane cannot name a space the room list does not show.
+            spaces: self
+                .parents
+                .iter()
+                .filter_map(|parent| names.get(parent.as_str()).cloned())
+                .collect(),
             depth: node.depth,
             is_last: node.is_last,
             continuing_rails: node.continuing_rails,
@@ -204,7 +212,12 @@ fn parent_of<'a>(facts: &'a RoomFacts, ids: &HashSet<&'a str>) -> Option<&'a str
 /// A row that opens nothing: the neutral shape everything else builds on.
 impl Node {
     fn root(opens_block: bool) -> Self {
-        Self { depth: 0, is_last: true, continuing_rails: 0, opens_block }
+        Self {
+            depth: 0,
+            is_last: true,
+            continuing_rails: 0,
+            opens_block,
+        }
     }
 }
 
@@ -245,7 +258,13 @@ fn nest(kept: &[RoomFacts]) -> Vec<RoomSummary> {
         // A top-level space names its own section; the orphan rooms share one,
         // so only the first of them opens a block.
         let opens_block = facts.is_space || std::mem::take(&mut first_room_root);
-        walk(facts, Node::root(opens_block), &children, &mut seen, &mut ordered);
+        walk(
+            facts,
+            Node::root(opens_block),
+            &children,
+            &mut seen,
+            &mut ordered,
+        );
     }
     // Anything left has no root: only possible in a cycle (A claims B claims
     // A). Emitting it flat terminates instead of hanging the status publish,
@@ -254,9 +273,17 @@ fn nest(kept: &[RoomFacts]) -> Vec<RoomSummary> {
         walk(facts, Node::root(false), &children, &mut seen, &mut ordered);
     }
 
+    // Every kept room's display name, so a summary can name the spaces it is
+    // filed under. Built once here because `display_name` picks between the
+    // name, the heroes and the id, and the TUI must not repeat that choice.
+    let names: HashMap<&str, String> = kept
+        .iter()
+        .map(|facts| (facts.room_id.as_str(), facts.display_name()))
+        .collect();
+
     ordered
         .into_iter()
-        .map(|(facts, node)| facts.to_summary(node))
+        .map(|(facts, node)| facts.to_summary(node, &names))
         .collect()
 }
 
@@ -763,6 +790,33 @@ mod tests {
         assert_eq!(ordered[0].depth, 0);
     }
 
+    #[test]
+    fn a_child_summary_names_the_space_it_sits_under() {
+        let mut space = as_space("!space:matrix.org");
+        space.name = Some("Atelier".to_string());
+        let child = in_space("!kid:matrix.org", &["!space:matrix.org"]);
+
+        let rooms = summarise(vec![space, child]);
+        let kid = rooms
+            .iter()
+            .find(|room| room.room_id == "!kid:matrix.org")
+            .expect("the child survived");
+        assert_eq!(
+            kid.spaces,
+            ["Atelier"],
+            "the info pane names its parent, not the raw room id"
+        );
+    }
+
+    #[test]
+    fn a_parent_culled_by_the_cap_is_not_named() {
+        // The room cap only left a child behind; its parent is not in the
+        // published list, so the summary must not name a space the sidebar
+        // never drew.
+        let rooms = summarise(vec![in_space("!kid:matrix.org", &["!space:matrix.org"])]);
+        assert!(rooms[0].spaces.is_empty());
+    }
+
     /// A tree drawn without knowing which branch is the last has to indent every
     /// child identically, which reads as a list of bullets rather than as
     /// branches: `╰─` where the branch ends, `├─` where another one follows.
@@ -776,7 +830,13 @@ mod tests {
         ];
 
         let ordered = nest(&kept);
-        let last = |id: &str| ordered.iter().find(|room| room.room_id == id).unwrap().is_last;
+        let last = |id: &str| {
+            ordered
+                .iter()
+                .find(|room| room.room_id == id)
+                .unwrap()
+                .is_last
+        };
         assert!(!last("!first:matrix.org"), "another sibling follows");
         assert!(last("!last:matrix.org"), "the branch ends here");
         // A root is the last of nothing, so it always ends its own (empty)
@@ -1146,7 +1206,10 @@ mod tests {
 
         // A room where the only other member is the reader names nothing.
         let empty: Vec<String> = label_heroes(Vec::new(), std::slice::from_ref(&me), &me);
-        assert!(empty.is_empty(), "naming a room after yourself says nothing");
+        assert!(
+            empty.is_empty(),
+            "naming a room after yourself says nothing"
+        );
 
         // Heroes win: the SDK's list is the more deliberate answer when it has
         // one, and replacing it would undo the members it already resolved.
@@ -1319,8 +1382,8 @@ mod tests {
                 preview: "the last thing said".into(),
                 is_space: false,
                 depth: 0,
-            ..Default::default()
-        }],
+                ..Default::default()
+            }],
             ..Status::default()
         };
 
@@ -1380,7 +1443,10 @@ mod tests {
         assert_eq!(reading.counts.unread, 0, "the room on screen is read");
         assert_eq!(reading.counts.mentions, 0);
         assert_eq!(reading.notification_count, 0);
-        assert_eq!(status.totals.unread, 2, "the totals follow the cleared room");
+        assert_eq!(
+            status.totals.unread, 2,
+            "the totals follow the cleared room"
+        );
         assert_eq!(status.totals.mentions, 0);
 
         // A room id that is not in the list is a no-op, not a panic.

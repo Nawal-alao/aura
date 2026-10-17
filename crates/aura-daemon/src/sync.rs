@@ -203,7 +203,9 @@ impl Shared {
         // sync we are in Phase::Syncing; once Done we become Live.
         status.phase = match step {
             SyncStep::Connecting => Phase::Connecting,
-            SyncStep::PreparingEncryption | SyncStep::LoadingKeys | SyncStep::FetchingRooms => Phase::Syncing,
+            SyncStep::PreparingEncryption | SyncStep::LoadingKeys | SyncStep::FetchingRooms => {
+                Phase::Syncing
+            }
             SyncStep::Done => Phase::Live,
         };
         // Mark dirty so the publisher wakes and broadcasts the new status.
@@ -553,17 +555,61 @@ pub fn event_channel() -> (broadcast::Sender<Event>, broadcast::Receiver<Event>)
     broadcast::channel(EVENT_BUFFER)
 }
 
-/// The status publisher, aborted with the sync loop that spawned it.
+/// A background task aborted when this handle is dropped.
 ///
 /// Dropping a `JoinHandle` does not stop the task. A supervisor that aborts the
-/// sync loop (a logout, a login) would otherwise leave the old publisher behind,
-/// still holding a clone of the client and still writing `status.json` from the
-/// account that just went away.
-struct Publisher(tokio::task::JoinHandle<()>);
+/// sync loop (a logout, a login) would otherwise leave the old task behind,
+/// still holding a clone of the client and working for the account that just
+/// went away -- a publisher still writing `status.json`, a decryption watcher
+/// still forwarding the old account's messages.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
-impl Drop for Publisher {
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Forwards a message again once its key finally arrives.
+///
+/// A message that could not be decrypted is rendered as a placeholder, and the
+/// key can arrive long after: another device comes online, the reader verifies a
+/// session, a key backup is unlocked. The event cache re-decrypts the event in
+/// place and reports which ones it resolved. Re-rendering those and sending them
+/// down the same channel is what lets the TUI replace "⚠ cannot decrypt" with the
+/// real text instead of leaving the placeholder on screen for the life of the
+/// window.
+async fn watch_decryptions(client: Client, own_user_id: String, sink: broadcast::Sender<Event>) {
+    use matrix_sdk::event_cache::RedecryptorReport;
+    use tokio_stream::StreamExt;
+
+    let mut reports = client.event_cache().subscribe_to_decryption_reports();
+    while let Some(report) = reports.next().await {
+        // A lagging redecryptor or a fresh backup are not events to forward;
+        // only the report that names re-decrypted events is.
+        let Ok(RedecryptorReport::ResolvedUtds { room_id, events }) = report else {
+            continue;
+        };
+        let Some(room) = client.get_room(&room_id) else {
+            continue;
+        };
+        // The cache is where the event now lives, decrypted. Reading it back
+        // rather than trusting the report means the row is rendered from the
+        // same `TimelineEvent` shape the sync path uses.
+        let Ok((cache, _handles)) = room.event_cache().await else {
+            continue;
+        };
+        for event_id in &events {
+            let Ok(Some(event)) = cache.find_event(event_id).await else {
+                continue;
+            };
+            forward(
+                room_id.as_str(),
+                std::slice::from_ref(&event),
+                &own_user_id,
+                &sink,
+            );
+        }
     }
 }
 
@@ -587,13 +633,25 @@ pub async fn run(
     // (including the honest "offline" during a backoff) for as long as the
     // daemon is trying to reconnect -- and stops the moment this loop is
     // aborted for a logout or a login, or it would describe the old account.
-    let _publisher = Publisher(tokio::spawn({
+    let _publisher = AbortOnDrop(tokio::spawn({
         let shared = Arc::clone(&shared);
         let client = client.clone();
         let events = events.clone();
         let notifier = crate::notify::Notifier::default();
+        async move { publish_forever(client, status_path, shared, events, notifier, config).await }
+    }));
+
+    // A message whose key arrives late is re-decrypted by the event cache, and
+    // the TUI has to hear about it or its "cannot decrypt" placeholder never
+    // clears. This runs for the life of the sync loop, aborted with it.
+    let _decryptions = AbortOnDrop(tokio::spawn({
+        let client = client.clone();
+        let events = events.clone();
+        let own_user_id = client.user_id().map(|id| id.to_string());
         async move {
-            publish_forever(client, status_path, shared, events, notifier, config).await
+            if let Some(own_user_id) = own_user_id {
+                watch_decryptions(client, own_user_id, events).await;
+            }
         }
     }));
 
@@ -691,7 +749,12 @@ pub async fn run(
             shared.mark_dirty();
         }
 
-        tokio::time::sleep(if token_dead { DEAD_TOKEN_BACKOFF } else { delay }).await;
+        tokio::time::sleep(if token_dead {
+            DEAD_TOKEN_BACKOFF
+        } else {
+            delay
+        })
+        .await;
         delay = (delay * 2).min(BACKOFF_CAP);
         settings = reconnect.clone();
     }
@@ -794,8 +857,7 @@ async fn absorb(
 
     // A membership or child change can move a room between spaces, so the edges
     // have to be re-read with it. Timeline-only traffic cannot.
-    if state_moved || !response.rooms.invited.is_empty() || !response.rooms.knocked.is_empty()
-    {
+    if state_moved || !response.rooms.invited.is_empty() || !response.rooms.knocked.is_empty() {
         shared.mark_edges_dirty();
     }
 
@@ -1040,10 +1102,7 @@ pub async fn publish_once(
     // and a needless write restarts a render for no reason. `revision` is what
     // makes every rebuild differ, so the comparison ignores it and `last_sync`
     // moves only when the file is actually due.
-    let stale = status
-        .last_sync
-        .saturating_sub(previous.last_sync)
-        >= LAST_SYNC_REFRESH.as_secs();
+    let stale = status.last_sync.saturating_sub(previous.last_sync) >= LAST_SYNC_REFRESH.as_secs();
     if !status_content_changed(&status, &previous) && !stale {
         return Ok(false);
     }
@@ -1085,8 +1144,8 @@ pub(crate) fn now_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENT_BUFFER, Phase, Shared, Status, SyncStep, newest_timestamp, now_seconds, state_changed,
-        status_content_changed,
+        EVENT_BUFFER, Phase, Shared, Status, SyncStep, newest_timestamp, now_seconds,
+        state_changed, status_content_changed,
     };
     use crate::rooms::RoomFacts;
     use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;

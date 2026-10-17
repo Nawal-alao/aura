@@ -7,10 +7,10 @@
 //! session, and it has to outlive the TUI: the bar badge and desktop toasts must
 //! keep working when no terminal is open.
 
+use crate::sync::Shared;
 use anyhow::Context;
 use aura_core::{Config, Phase, Status, SyncStep};
 use aura_theme::{Paths, load_detailed};
-use crate::sync::Shared;
 use matrix_sdk::Client;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::RequestConfig;
@@ -104,7 +104,6 @@ pub async fn build_client(
         )
         .build()
         .await?;
-    harden_store(&options.state.store);
     client
         .event_cache()
         .subscribe()
@@ -121,6 +120,10 @@ pub async fn build_client(
         .wait_for_e2ee_initialization_tasks()
         .await;
 
+    // After the crypto store is up, every sqlite file the SDK opens exists, so
+    // the recursive hardening reaches all of them rather than racing creation.
+    harden_store(&options.state.store);
+
     Ok(client)
 }
 
@@ -130,15 +133,30 @@ pub async fn build_client(
 /// `sqlite_store` creates it with the process umask, so on a permissive umask
 /// it would be group- or world-readable. The `0700` state directory already
 /// keeps other users out; narrowing the store too means a reader who somehow
-/// gets past the directory (a copied tree, a backup) still cannot open it. Best
-/// effort: a failure is logged, not fatal.
+/// gets past the directory (a copied tree, a backup) still cannot open it. The
+/// store is a directory of sqlite files (`matrix-sdk-*.sqlite3` plus their
+/// `-wal`/`-shm` siblings), so the whole tree is walked: directories `0700`,
+/// files `0600`. Best effort: a failure is logged, not fatal.
 fn harden_store(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if path.is_dir() { 0o700 } else { 0o600 };
-        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
-            tracing::warn!(%error, path = %path.display(), "could not tighten store permissions");
+
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let mode = if current.is_dir() { 0o700 } else { 0o600 };
+            if let Err(error) =
+                std::fs::set_permissions(&current, std::fs::Permissions::from_mode(mode))
+            {
+                tracing::warn!(%error, path = %current.display(), "could not tighten store permissions");
+            }
+            if current.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&current)
+            {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
         }
     }
 }
@@ -615,7 +633,7 @@ pub fn write_status(path: &std::path::Path, status: &Status) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::{
-        MatrixSession, Options, StatePaths, build_client, drop_stash, publish,
+        MatrixSession, Options, StatePaths, build_client, drop_stash, harden_store, publish,
         publish_disconnected, save_session, stash_store, unstash_store, write_status,
     };
     use aura_core::{Config, RoomCounts, RoomKind, RoomSummary, Status};
@@ -681,6 +699,47 @@ mod tests {
             std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
             0o600,
             "an existing file is narrowed"
+        );
+    }
+
+    #[test]
+    fn hardening_the_store_narrows_every_sqlite_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // `store.db/` is a directory of sqlite files, not a single file: the
+        // SDK writes `matrix-sdk-*.sqlite3` beside their `-wal`/`-shm`
+        // siblings, and the umask leaves them group- or world-readable. The
+        // hardening must reach inside the directory, or a copied tree or backup
+        // hands the device keys and history to whoever reads it.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = store.join("matrix-sdk-state.sqlite3");
+        std::fs::write(&state, b"").unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let wal = store.join("matrix-sdk-state.sqlite3-wal");
+        std::fs::write(&wal, b"").unwrap();
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        harden_store(&store);
+
+        assert_eq!(
+            std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "the store directory is owner-only"
+        );
+        assert_eq!(
+            std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the sqlite file is owner-only"
+        );
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the -wal sibling is owner-only"
         );
     }
 
@@ -796,8 +855,7 @@ mod tests {
                 is_space: false,
                 depth: 0,
                 ..Default::default()
-            },
-        ],
+            }],
             ..Status::default()
         };
         status.recompute_totals();

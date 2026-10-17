@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aura_core::{Command, Event, Snapshot};
+use aura_core::{Command, CreateRoom, Event, Snapshot};
 use matrix_sdk::Client;
 use matrix_sdk::Room;
 use matrix_sdk::ruma::RoomId;
@@ -526,20 +526,36 @@ async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
             // back. Broadcasting it here is the only thing that shows the user
             // what they just typed; `backfill` would only get it after a
             // restart.
-            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let sender = client
+                .user_id()
+                .map_or_else(String::new, |id| id.to_string());
             let row = messages::outgoing_row(&room_id, &event_id, &sender, &body, now_seconds());
             let _ = hub.events.send(row.to_event());
             Ok(Outcome::default())
         }
-        Command::Leave { room_id } => {
+        Command::Leave { room_id, forget } => {
             let client = hub.client().await?;
-            room_ops::leave(&client, &room_id).await?;
+            room_ops::leave(&client, &room_id, forget).await?;
+            hub.shared.mark_room_dirty(&room_id);
+            hub.shared.mark_dirty();
             Ok(Outcome::default())
         }
-        Command::Join {
-            room_or_alias,
-            via,
-        } => {
+        Command::CreateRoom(request) => {
+            // Detached, not awaited, for the same reason `Command::Join` is: a
+            // create is a network call that can take seconds, and waiting here
+            // would freeze this connection's event pump. The task broadcasts
+            // its own outcome, so every attached client hears it and none of
+            // them looks stuck.
+            let hub = Arc::clone(hub);
+            tokio::spawn(create_in_background(hub, request));
+            Ok(Outcome::default())
+        }
+        Command::Invite { room_id, user_id } => {
+            let client = hub.client().await?;
+            room_ops::invite(&client, &room_id, &user_id).await?;
+            Ok(Outcome::default())
+        }
+        Command::Join { room_or_alias, via } => {
             // Detached, not awaited: a join is a network call that can take
             // seconds, and awaiting it here would freeze this connection's event
             // pump -- no other room's messages, no progress line -- for exactly
@@ -725,11 +741,14 @@ async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
             key,
         } => {
             let client = hub.client().await?;
-            let Some(event_id) = messaging::send_reaction(&client, &room_id, &target_event_id, &key).await?
+            let Some(event_id) =
+                messaging::send_reaction(&client, &room_id, &target_event_id, &key).await?
             else {
                 return Ok(Outcome::default());
             };
-            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let sender = client
+                .user_id()
+                .map_or_else(String::new, |id| id.to_string());
             let reaction = messages::outgoing_reaction(
                 &room_id,
                 &event_id,
@@ -752,10 +771,14 @@ async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
             new_body,
         } => {
             let client = hub.client().await?;
-            let Some(edit_id) = messaging::send_edit(&client, &room_id, &event_id, &new_body).await? else {
+            let Some(edit_id) =
+                messaging::send_edit(&client, &room_id, &event_id, &new_body).await?
+            else {
                 return Ok(Outcome::default());
             };
-            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let sender = client
+                .user_id()
+                .map_or_else(String::new, |id| id.to_string());
             let edit = messages::outgoing_edit(
                 &room_id,
                 &edit_id,
@@ -780,7 +803,9 @@ async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
                 return Ok(Outcome::default());
             };
             // A reply is a message first: the quote rides on it, not on the wire.
-            let sender = client.user_id().map_or_else(String::new, |id| id.to_string());
+            let sender = client
+                .user_id()
+                .map_or_else(String::new, |id| id.to_string());
             let row = messages::outgoing_row(&room_id, &event_id, &sender, &body, now_seconds());
             let _ = hub.events.send(row.to_event());
             Ok(Outcome::default())
@@ -838,7 +863,8 @@ async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
             let client = hub.client().await?;
             verify::start_verification(&client, &user_id, &hub.events).await?;
             Ok(Outcome::default())
-        }        Command::AcceptVerification {
+        }
+        Command::AcceptVerification {
             user_id,
             transaction_id,
         } => {
@@ -924,8 +950,6 @@ async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
     }
 }
 
-
-
 /// Tells every attached client which room the user just opened.
 ///
 /// Whoever sent [`Command::Open`] was a bar widget or a toast, not a TUI, so
@@ -975,6 +999,11 @@ async fn join_in_background(hub: Arc<Hub>, room_or_alias: String, via: Vec<Strin
             // would mark it stale and the sidebar would keep publishing a list
             // that lacks the room just joined.
             hub.shared.mark_room_dirty(&room_id);
+            // The room's parent lives in the space's `m.space.child` list, cached
+            // from a previous publish. Re-read the edges with the join so the new
+            // room is nested under its space on this very publish rather than
+            // waiting for the next sync response to move it.
+            hub.shared.mark_edges_dirty();
             // Wake the publisher: it only rebuilds when something says so, and a
             // join is a change nothing else will report.
             hub.shared.mark_dirty();
@@ -992,6 +1021,47 @@ async fn join_in_background(hub: Arc<Hub>, room_or_alias: String, via: Vec<Strin
                     reason: error.to_string(),
                 });
             }
+        }
+    }
+}
+
+/// Runs one room creation to completion, detached from the connection.
+///
+/// The shape mirrors [`join_in_background`], minus the cancel path: a create is
+/// quick and the reader is not left waiting on a name they typed, so there is
+/// nothing to call off. On success the new room is marked dirty and the edges
+/// re-read -- the `m.space.child` this wrote on the parent is not in the cached
+/// edge map, and without that the room would only nest after the next sync --
+/// then [`Event::Created`] tells every client where it landed.
+async fn create_in_background(hub: Arc<Hub>, request: CreateRoom) {
+    let name = request.name.clone();
+    let space = request.space;
+
+    let created = match hub.client().await {
+        Ok(client) => room_ops::create_room(&client, &request).await,
+        Err(error) => Err(error),
+    };
+
+    match created {
+        Ok(room_id) => {
+            hub.shared.mark_room_dirty(&room_id);
+            // The parent's child list changed, and it was cached; re-read the
+            // edges so the new room nests on this publish.
+            if request.parent.is_some() {
+                hub.shared.mark_edges_dirty();
+            }
+            hub.shared.mark_dirty();
+            let _ = hub.events.send(Event::Created {
+                room_id,
+                name,
+                is_space: space,
+            });
+        }
+        Err(error) => {
+            let _ = hub.events.send(Event::CreateFailed {
+                name,
+                reason: error.to_string(),
+            });
         }
     }
 }
@@ -1059,12 +1129,11 @@ async fn snapshot(hub: &Hub) -> Snapshot {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::history::{BACKFILL_LIMIT, history_options};
     use super::messaging::{annotation, worth_sending};
+    use super::*;
     use aura_core::{Command, FocusUpdate, Status};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
@@ -1720,6 +1789,20 @@ mod tests {
             },
             Command::Leave {
                 room_id: "!a:matrix.org".into(),
+                forget: true,
+            },
+            Command::CreateRoom(CreateRoom {
+                name: "Projet".into(),
+                space: false,
+                visibility: aura_core::RoomVisibility::Public,
+                alias: Some("projet".into()),
+                topic: Some("ce sur quoi on travaille".into()),
+                parent: Some("!space:matrix.org".into()),
+                invitees: vec!["@ana:matrix.org".into()],
+            }),
+            Command::Invite {
+                room_id: "!a:matrix.org".into(),
+                user_id: "@ana:matrix.org".into(),
             },
             Command::Relogin,
             Command::Logout,
@@ -1798,7 +1881,15 @@ mod tests {
         let (changes, _changes) = session_changes();
         let slot: SessionSlot = Arc::new(tokio::sync::RwLock::new(None));
 
-        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes, "xdg-open".into(), "xdg-open".into()));
+        let serving = tokio::spawn(serve(
+            slot,
+            shared,
+            events,
+            path.clone(),
+            changes,
+            "xdg-open".into(),
+            "xdg-open".into(),
+        ));
 
         let (mut reader, mut write) = attached(&path).await;
         write
@@ -1840,7 +1931,15 @@ mod tests {
         let (changes, mut changes_rx) = session_changes();
         let slot: SessionSlot = Arc::new(tokio::sync::RwLock::new(None));
 
-        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes, "xdg-open".into(), "xdg-open".into()));
+        let serving = tokio::spawn(serve(
+            slot,
+            shared,
+            events,
+            path.clone(),
+            changes,
+            "xdg-open".into(),
+            "xdg-open".into(),
+        ));
 
         // The supervisor stand-in: it receives exactly what the TUI sent, and
         // refuses them the way a homeserver would.
@@ -1900,7 +1999,15 @@ mod tests {
         let (changes, mut changes_rx) = session_changes();
         let slot: SessionSlot = session_slot(offline_client().await);
 
-        let serving = tokio::spawn(serve(slot, shared, events, path.clone(), changes, "xdg-open".into(), "xdg-open".into()));
+        let serving = tokio::spawn(serve(
+            slot,
+            shared,
+            events,
+            path.clone(),
+            changes,
+            "xdg-open".into(),
+            "xdg-open".into(),
+        ));
 
         tokio::spawn(async move {
             let Some(SessionChange::Logout { reply }) = changes_rx.recv().await else {
