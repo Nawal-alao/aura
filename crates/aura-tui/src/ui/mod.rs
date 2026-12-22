@@ -4733,7 +4733,7 @@ mod tests {
         (text, links)
     }
 
-    fn timeline_options(width: usize) -> RenderOptions {
+    fn timeline_options(width: usize) -> RenderOptions<'static> {
         RenderOptions {
             width,
             date_separators: true,

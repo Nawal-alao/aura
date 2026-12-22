@@ -24,7 +24,7 @@ use crate::style::Styles;
 use crate::ui::shimmer;
 use crate::ui::{App, Message, Pane, Reaction, selected_messages};
 use crate::ui::{HISTORY_GHOST_DELAY, HistoryLoad};
-use crate::wrap::{spans_to_line, styled_chars, wrap_chars, wrap_lines};
+use crate::wrap::{spans_to_line, styled_chars, wrap_lines};
 
 /// Normalizes text for display, handling ambiguous-width characters.
 ///
@@ -765,7 +765,7 @@ fn reply_preview_line(
 const QUOTE_LINES: usize = 2;
 
 #[cfg(test)]
-fn quote_rows(
+pub(super) fn quote_rows(
     quote: &ReplyQuote,
     author_style: Style,
     glyph_style: Style,
