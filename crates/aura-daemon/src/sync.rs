@@ -733,8 +733,7 @@ pub async fn run(
         // the TUIs once so they can reopen the login screen, and back off hard.
         if token_dead && shared.mark_token_dead() {
             let _ = events.send(Event::SyncError {
-                message: "session expired: press L in the TUI to log in again, or run `aura login`"
-                    .to_string(),
+                message: aura_core::i18n::t(aura_core::i18n::Msg::SessionExpired).to_string(),
             });
         }
 

@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// XDG config home, falling back to `$HOME/.config`.
+pub fn config_home_dir() -> PathBuf {
+    config_home()
+}
+
 fn config_home() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())

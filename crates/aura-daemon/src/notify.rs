@@ -119,6 +119,32 @@ fn send(room_name: &str, room_id: &str, preview: Option<&str>, timeout_ms: i64) 
         || spawn_notify_send(room_name, preview, timeout_ms)
 }
 
+/// The Aura logo image, used for notifications when available.
+/// Falls back to the default glyph when the file is not present.
+
+/// Gets the absolute path to the Aura logo, or `None` if not found.
+fn aura_logo_path() -> Option<std::path::PathBuf> {
+    // Common install locations.
+    for candidate in [
+        "/usr/share/omarchy/bin/aura.png",
+        "/usr/share/pixmaps/aura.png",
+    ] {
+        let p = std::path::PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Repo assets (works when running from a source checkout).
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(root) = manifest.parent().and_then(|p| p.parent()) {
+        let p = root.join("assets/aura.png");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Spawns Omarchy's helper, or reports that it is not there to spawn.
 fn spawn_omarchy(room_name: &str, room_id: &str, preview: &str, timeout_ms: i64) -> bool {
     // Defense in depth: the id comes from the server, but it is handed to
@@ -133,14 +159,19 @@ fn spawn_omarchy(room_name: &str, room_id: &str, preview: &str, timeout_ms: i64)
         );
         return false;
     }
-    // `-t` takes milliseconds and a negative value is the server's own default,
-    // which is what the helper uses when the key is left at `-1`.
+    // Prefer the Aura logo when building the omarchy-notification-send command.
+    let logo = aura_logo_path();
     let mut command = std::process::Command::new(OMARCHY_NOTIFICATION_SEND);
     command
         .arg("--app-name")
-        .arg("Aura")
-        .arg("-g")
-        .arg(GLYPH)
+        .arg("Aura");
+    // Use the logo image if available, otherwise fall back to the default glyph
+    if let Some(path) = logo {
+        command.arg("-i").arg(path);
+    } else {
+        command.arg("-g").arg(GLYPH);
+    }
+    command
         .arg("-t")
         .arg(timeout_ms.to_string())
         .arg("--exec")
@@ -176,7 +207,12 @@ fn spawn_notify_send(room_name: &str, preview: &str, timeout_ms: i64) -> bool {
     let mut command = std::process::Command::new(NOTIFY_SEND);
     command
         .arg("--app-name")
-        .arg("Aura")
+        .arg("Aura");
+    // Use the Aura logo if available, otherwise no custom icon
+    if let Some(path) = aura_logo_path() {
+        command.arg("-i").arg(path);
+    }
+    command
         .arg("-t")
         .arg(timeout_ms.to_string())
         .arg(room_name)
