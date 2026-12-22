@@ -72,17 +72,27 @@ The password is read without echo and never written to disk. See
 `omarchy/aura.matrix/` is a bar plugin for the Omarchy shell. It reads the
 daemon's `status.json` and writes a single `open` command to the daemon's socket.
 It is not part of the crates.io install: clone the repository first (see
-[Building from source](#building-from-source)), then symlink the plugin so it
-follows edits in the working copy:
+[Building from source](#building-from-source)), then let the CLI do the whole
+integration in one command:
+
+```sh
+aura omarchy install --path "$PWD"
+```
+
+That symlinks the plugin (so it follows edits in the working copy), installs the
+theme hook below, rescans Omarchy's plugin registry, enables `aura.matrix`, and
+puts it in the bar's right section. It is idempotent; `--force` replaces an
+existing entry pointing elsewhere, and `--no-bar` stops before enabling/placing
+the widget if you arrange the bar yourself. `aura omarchy status` reports what is
+installed. The equivalent manual symlinks are:
 
 ```sh
 ln -s "$PWD/omarchy/aura.matrix" ~/.config/omarchy/plugins/aura.matrix
 ```
 
-Then reload the Omarchy shell. The widget shows an always-present bar glyph, a
-count badge when anything is unread (using the bar's urgent colour when a mention
-is involved), and a popup room list navigable with `j`/`k`/arrows, `g`/`G` to
-jump and `r` to refresh.
+The widget shows an always-present bar glyph, a count badge when anything is
+unread (using the bar's urgent colour when a mention is involved), and a popup
+room list navigable with `j`/`k`/arrows, `g`/`G` to jump and `r` to refresh.
 
 Its `README` covers settings and the test suite: see
 [`omarchy/aura.matrix/README.md`](../omarchy/aura.matrix/README.md).
@@ -91,8 +101,9 @@ Its `README` covers settings and the test suite: see
 
 `aura-tui` recolours itself when the Omarchy theme changes, but
 `omarchy-theme-set` replaces `current/theme` with `rm -rf` + `mv`, which races the
-inotify watcher. Install the fallback hook so the watcher always sees a write
-event, even when a theme is set while no `aura-tui` is running:
+inotify watcher. `aura omarchy install` also installs this fallback hook so the
+watcher always sees a write event, even when a theme is set while no `aura-tui`
+is running. The manual equivalent is:
 
 ```sh
 mkdir -p ~/.config/omarchy/hooks/theme-set.d

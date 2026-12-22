@@ -40,6 +40,10 @@ usage:
         Report configuration, paths and whether a session is usable.
   aura status
         Print the current status.json as JSON.
+  aura omarchy install [--path <repo>] [--force] [--no-bar]
+        Install the Omarchy bar widget and theme hook, enable the widget and put it on the bar.
+  aura omarchy status
+        Show whether the Omarchy widget and theme hook are installed.
   aura preview [--no-follow]
         Open the TUI on fixture data, to look at the layout without an account.
         If a daemon is running, its updates replace the fixture as they arrive.
@@ -84,6 +88,7 @@ async fn dispatch(args: &[String]) -> anyhow::Result<()> {
         "open" => open(&args[1..]),
         "doctor" => doctor(),
         "status" => status(),
+        "omarchy" => omarchy(&args[1..]),
         "preview" => preview(&args[1..]),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -257,18 +262,15 @@ fn named_binary(name: &str) -> std::path::PathBuf {
     named.into()
 }
 
-/// The three crates that a `cargo install` needs for a complete Aura: the CLI,
-/// the TUI it execs, and the daemon it spawns.
-const AURA_CRATES: &str = "aura-matrix aura-matrix-tui aura-matrix-daemon";
-
 /// Builds the "a sibling binary is missing" message: the reason, the Aura
-/// wordmark, and the exact command that installs all three binaries.
+/// wordmark, and the exact commands that install all three binaries.
 ///
-/// A terminal that got this far is running a Rust build, so it can always
-/// reach crates.io; naming the command is the whole point of the message.
+/// Aura is not published on crates.io, so `cargo install aura-matrix ...`
+/// fails with "could not find crate in registry". The binaries come from the
+/// source checkout, one `--path` per crate.
 fn install_help(reason: &str) -> String {
     format!(
-        "{reason}\n\n{}\n\ninstall the Aura binaries with:\n\n    cargo install {AURA_CRATES}",
+        "{reason}\n\n{}\n\ninstall the Aura binaries from the source checkout (not on crates.io):\n\n    cargo install --path <repo>/crates/aura-cli\n    cargo install --path <repo>/crates/aura-tui\n    cargo install --path <repo>/crates/aura-daemon",
         aura_core::WORDMARK
     )
 }
@@ -430,7 +432,8 @@ async fn login(args: &[String]) -> anyhow::Result<()> {
             request(stream, command)?;
             drop(password);
             println!(
-                "logged in; session saved to {}",
+                "{} {}",
+                aura_core::i18n::t(aura_core::i18n::Msg::LoggedIn),
                 options.state.session.display()
             );
             return Ok(());
@@ -452,7 +455,8 @@ async fn login(args: &[String]) -> anyhow::Result<()> {
     let _ = start_daemon(&options);
 
     println!(
-        "logged in; session saved to {}",
+        "{} {}",
+        aura_core::i18n::t(aura_core::i18n::Msg::LoggedIn),
         options.state.session.display()
     );
     Ok(())
@@ -469,14 +473,196 @@ async fn logout() -> anyhow::Result<()> {
     if aura_daemon::instance::is_running(&options.socket) {
         let stream = connect(&options, 50)?;
         request(stream, Command::Logout)?;
-        println!("logged out");
+        println!("{}", aura_core::i18n::t(aura_core::i18n::Msg::LoggedOut));
         return Ok(());
     }
 
     if session::forget_session(&options.state.session)? {
-        println!("removed {}", options.state.session.display());
+        println!("{} {}", aura_core::i18n::t(aura_core::i18n::Msg::LoggedOut), options.state.session.display());
     } else {
-        println!("no session to remove");
+        println!("{}", aura_core::i18n::t(aura_core::i18n::Msg::NoSession));
+    }
+    Ok(())
+}
+
+fn omarchy(args: &[String]) -> anyhow::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("install") => omarchy_install(&args[1..]),
+        Some("status") | None => omarchy_status(),
+        Some(other) => bail!("unknown omarchy command `{other}` (expected: install|status)"),
+    }
+}
+
+fn omarchy_plugin_dir() -> std::path::PathBuf {
+    aura_core::config::config_home_dir().join("omarchy/plugins/aura.matrix")
+}
+
+fn omarchy_hook_dir() -> std::path::PathBuf {
+    aura_core::config::config_home_dir().join("omarchy/hooks/theme-set.d")
+}
+
+/// Where `omarchy tui install` writes the launcher. `XDG_DATA_HOME` when set,
+/// otherwise the `~/.local/share` next to the config home.
+fn omarchy_desktop_file() -> std::path::PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            aura_core::config::config_home_dir()
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("/"))
+                .join("local/share")
+        });
+    data.join("applications/Aura.desktop")
+}
+
+fn repo_omarchy_assets(explicit: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        let root = std::path::PathBuf::from(p);
+        let plugin = root.join("omarchy/aura.matrix");
+        if plugin.is_dir() { return Ok(root); }
+        bail!("{} does not contain omarchy/aura.matrix", root.display());
+    }
+    // Prefer the repo this binary was built from (compile-time), then cwd.
+    let compile = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(root) = compile.parent().and_then(|p| p.parent()) {
+        let plugin = root.join("omarchy/aura.matrix");
+        if plugin.is_dir() { return Ok(root.to_path_buf()); }
+    }
+    let cwd = std::env::current_dir()?;
+    let plugin = cwd.join("omarchy/aura.matrix");
+    if plugin.is_dir() { return Ok(cwd); }
+    bail!("could not locate the Aura repo (omarchy/aura.matrix). Run from the repo or pass --path <repo>.")
+}
+
+fn symlink_dir(src: &std::path::Path, dst: &std::path::Path, force: bool) -> anyhow::Result<&'static str> {
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(dst) {
+                if target == src { return Ok("ok (already)"); }
+            }
+            if !force { bail!("{} exists and points elsewhere (use --force to replace)", dst.display()); }
+            std::fs::remove_file(dst)?;
+        } else {
+            if !force { bail!("{} exists and is not a symlink (use --force to replace)", dst.display()); }
+            if meta.is_dir() { std::fs::remove_dir_all(dst)?; } else { std::fs::remove_file(dst)?; }
+        }
+    }
+    if let Some(parent) = dst.parent() { std::fs::create_dir_all(parent)?; }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src, dst)?;
+    #[cfg(not(unix))]
+    bail!("symlinks are only supported on unix");
+    Ok("linked")
+}
+
+/// Makes the linked plugin a live bar widget.
+///
+/// A symlink alone is invisible to Omarchy's plugin registry: the shell has to
+/// rescan, enable the plugin, and place it in a bar section. All three steps
+/// are best effort -- a machine without Omarchy, or a reader who arranges the
+/// bar themselves, must not fail the install. `bar put` is idempotent.
+fn omarchy_activate_widget() -> Vec<String> {
+    let mut notes = Vec::new();
+    let steps = [
+        ("omarchy-shell", vec!["shell", "rescanPlugins"], "plugins rescanned"),
+        ("omarchy", vec!["plugin", "enable", "aura.matrix"], "widget enabled"),
+        ("omarchy", vec!["bar", "put", "aura.matrix", "--section", "right"], "widget placed on the bar"),
+    ];
+    for (program, args, label) in steps {
+        match std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => notes.push(label.to_string()),
+            Ok(status) => notes.push(format!("{label} skipped ({program} exited {status})")),
+            Err(_) => notes.push(format!("{label} skipped ({program} not found)")),
+        }
+    }
+    notes
+}
+
+fn omarchy_install(args: &[String]) -> anyhow::Result<()> {
+    let mut force = false;
+    let mut no_bar = false;
+    let mut path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--force" => { force = true; i += 1; }
+            "--no-bar" => { no_bar = true; i += 1; }
+            "--path" => { path = args.get(i+1).cloned(); i += 2; }
+            other => bail!("unknown option `{other}`"),
+        }
+    }
+    let root = repo_omarchy_assets(path.as_deref())?;
+    let plugin_src = root.join("omarchy/aura.matrix");
+    let hook_src = root.join("omarchy/aura.matrix/aura.hook");
+
+    let plugin_dst = omarchy_plugin_dir();
+    let hook_dst = omarchy_hook_dir().join("aura.hook");
+
+    let ps = symlink_dir(&plugin_src, &plugin_dst, force)?;
+    let hs = symlink_dir(&hook_src, &hook_dst, force)?;
+
+    println!("widget: {} -> {} ({ps})", plugin_dst.display(), plugin_src.display());
+    println!("hook:   {} -> {} ({hs})", hook_dst.display(), hook_src.display());
+    let mut notes = if no_bar {
+        vec!["widget not enabled on the bar (--no-bar)".to_string()]
+    } else {
+        omarchy_activate_widget()
+    };
+    // The app launcher is the other way in: `aura` is a TUI, but it should be
+    // findable like Neovim or any other terminal app from Super+Space. Omarchy's
+    // TUI installer writes the .desktop file and copies the icon from this repo.
+    let icon = root.join("assets/aura.png");
+    if icon.is_file() {
+        match std::process::Command::new("omarchy")
+            .args(["tui", "install", "Aura", "aura", "float"])
+            .arg(&icon)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => {
+                // Omarchy's template uses the name as the comment too, which
+                // desktop-file-validate flags. Give the launcher a real one.
+                let desktop = omarchy_desktop_file();
+                if let Ok(text) = std::fs::read_to_string(&desktop) {
+                    let text = text.replace(
+                        "Comment=Aura\n",
+                        "Comment=A vim-like Matrix client for Omarchy\n",
+                    );
+                    let _ = std::fs::write(&desktop, text);
+                }
+                notes.push("desktop launcher installed".to_string());
+            }
+            Ok(status) => notes.push(format!("desktop launcher skipped (omarchy exited {status})")),
+            Err(_) => notes.push("desktop launcher skipped (omarchy not found)".to_string()),
+        }
+    } else {
+        notes.push(format!("desktop launcher skipped ({} missing)", icon.display()));
+    }
+    for note in notes {
+        println!("omarchy: {note}");
+    }
+    Ok(())
+}
+
+fn omarchy_status() -> anyhow::Result<()> {
+    let plugin_dst = omarchy_plugin_dir();
+    let hook_dst = omarchy_hook_dir().join("aura.hook");
+    for (label, dst) in [("widget", plugin_dst), ("hook", hook_dst)] {
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&dst).unwrap_or_default();
+                let ok = target.exists();
+                println!("{label}: {} -> {}{}", dst.display(), target.display(), if ok { "" } else { " (broken)" });
+            }
+            Ok(_) => println!("{label}: {} (exists, not a symlink)", dst.display()),
+            Err(_) => println!("{label}: {} (not installed)", dst.display()),
+        }
     }
     Ok(())
 }
@@ -544,6 +730,36 @@ fn doctor() -> anyhow::Result<()> {
         }
     }
 
+    // Omarchy integration (optional)
+    let plugin_dst = omarchy_plugin_dir();
+    let hook_dst = omarchy_hook_dir().join("aura.hook");
+    for (label, dst) in [("omarchy widget", plugin_dst), ("omarchy hook", hook_dst)] {
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&dst).unwrap_or_default();
+                if target.exists() {
+                    println!("{label}: ok -> {}", target.display());
+                } else {
+                    println!("\n!! {label}: broken symlink -> {}", target.display());
+                    println!("   fix with: aura omarchy install --force --path <repo>");
+                    problems += 1;
+                }
+            }
+            Ok(_) => {
+                println!("\n!! {label}: exists but is not a symlink ({})", dst.display());
+                problems += 1;
+            }
+            Err(_) => {
+                println!("{label}: not installed (optional). install: aura omarchy install --path <repo>");
+            }
+        }
+    }
+    if options.socket.exists() {
+        println!("daemon:     socket present ({})", options.socket.display());
+    } else {
+        println!("daemon:     no socket (start with `aura` or `aura-daemon`)");
+    }
+
     match std::fs::read_to_string(&options.state.status) {
         Ok(raw) => match serde_json::from_str::<aura_core::Status>(&raw) {
             Ok(status) => {
@@ -561,12 +777,9 @@ fn doctor() -> anyhow::Result<()> {
                     }
                     problems += 1;
                 } else if status.connected {
-                    println!("\ndaemon looks running; the socket should exist");
+                    println!("status:     healthy");
                 } else if status.phase == aura_core::Phase::Syncing {
-                    println!("\ninitial sync in progress; the room list is still filling in");
-                } else {
-                    println!("\n!! daemon has not reported a connection yet");
-                    problems += 1;
+                    println!("status:     syncing (not fully live yet)");
                 }
             }
             Err(error) => {
@@ -575,15 +788,14 @@ fn doctor() -> anyhow::Result<()> {
             }
         },
         Err(_) => {
-            println!("\n!! no status.json; the daemon has probably not run");
-            problems += 1;
+            println!("status:     no status.json (daemon has probably not run yet)");
         }
     }
 
     // The lock, not the socket file: a crash leaves the file behind, and only
     // a holder of the lock is a daemon that will answer.
     if aura_daemon::instance::is_running(&options.socket) {
-        println!("daemon:     running");
+        println!("daemon:     running (lock held)");
     } else {
         println!("daemon:     not running (`aura` starts it on demand)");
     }

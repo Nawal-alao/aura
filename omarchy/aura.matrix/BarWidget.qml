@@ -161,19 +161,13 @@ BarWidget {
     }
   }
 
-  // The widget's width is the icon's slot plus, when a count is showing, the
-  // room the count needs beyond the slot. The bar lays widgets edge to edge, so
-  // without this slack a count wider than the glyph's slot would spill into
-  // whatever Omarchy placed next. Deriving the slack from the label's own width
-  // (never from `badge.width`) keeps it from feeding back into the layout.
-  readonly property real badgeSlack: badge.visible
-    ? Math.max(0, badge.implicitWidth - Style.space(12))
-    : 0
-  // The glyph stays in its slot on the left; the slack is reserved to its right
-  // so the badge never moves the icon.
-  readonly property real glyphSlot: button.implicitWidth
-  implicitWidth: glyphSlot + badgeSlack
-  implicitHeight: button.implicitHeight
+  // The logo and the count sit side by side, keeping the bar's minimal look.
+  // The bar lays widgets edge to edge, so the width reserves the number's own
+  // text width to the right of the logo. Deriving it from the label (never from
+  // `badge.width`, which depends on the parent's width) avoids binding loops.
+  readonly property real logoSlot: root.logoSize + Style.space(4)
+  implicitWidth: root.logoSlot + (badge.visible ? badge.implicitWidth + Style.space(2) : 0)
+  implicitHeight: Style.bar.sizeHorizontal
 
   onBarChanged: injectPanel()
   onSettingsChanged: injectPanel()
@@ -189,80 +183,93 @@ BarWidget {
     }
   }
 
-  // The button owns only the glyph's slot, pinned to the widget's left edge so
-  // reserving `badgeSlack` on the right cannot drag the glyph off its optical
-  // centre. `width` is set explicitly because the default `anchors.fill` would
-  // stretch it across the whole widget.
+  // The PNG is drawn directly in the button instead of through
+  // BarIconButton's `iconComponent`, whose bounds helper errored on this image.
+  // 12 px matches the shell's other bar icons. An empty component hides the
+  // font glyph while keeping `hasVisualContent` true, so the button is still
+  // clickable when nothing is unread.
+  property real logoSize: 13
+  property Component noGlyphComponent: Component { Item {} }
+
+  // The button owns only the logo's slot, pinned to the widget's left edge so
+  // the count on the right cannot drag the mark off its optical centre. `width`
+  // is explicit because the default `anchors.fill` would stretch it across the
+  // whole widget.
   BarIconButton {
     id: button
     // Named so tests/runtime-probe.qml can find the real button instead of
     // guessing at `children[0]`, which is a FileView here.
     objectName: "auraBarButton"
     bar: root.bar
-    slotSize: Style.bar.statusSlot
+    slotSize: root.logoSlot
     anchors.left: parent.left
     anchors.leftMargin: 0
     anchors.verticalCenter: parent.verticalCenter
-    width: root.glyphSlot
-    height: root.glyphSlot
+    width: root.logoSlot
+    height: root.logoSlot
 
-    // Always a glyph, never an empty string: WidgetButton sets
-    // `hasVisualContent: text !== ""` and hides itself with `opacity: 0`
-    // otherwise. An empty-text version of this button would be invisible -- and
-    // therefore unclickable -- in the very common case of zero unreads, which is
-    // also the only case where the user wants to open the panel to *read*
-    // something they already know about.
+    // The empty component hides BarIconButton's font glyph and keeps
+    // `hasVisualContent` true. `text` stays non-empty for the same reason:
+    // WidgetButton hides itself with `opacity: 0` when it has no visual
+    // content, which would make an unread-free Aura unclickable.
+    iconComponent: root.noGlyphComponent
     text: root.iconGlyph
     tooltipText: root.tooltip
+
+    Image {
+      source: Qt.resolvedUrl("aura_64.png")
+      width: root.logoSize
+      height: root.logoSize
+      anchors.centerIn: parent
+      fillMode: Image.PreserveAspectFit
+      asynchronous: true
+      smooth: true
+      z: 1
+    }
 
     onPressed: function(b) {
       if (b === Qt.LeftButton) root.togglePanel()
     }
   }
 
-  // The count sits over the glyph's top-right corner, inside the widget's
-  // reserved slack: anchored to the button's own top edge (never above it, or
-  // the badge would poke out of the bar) and to the widget's right edge (never
-  // past it, or it would overlap the next widget). The number is drawn rather
-  // than put inside the icon canvas, which is optically centred for a single
-  // glyph and would shift if a number were added to it.
-  Rectangle {
+  // The count is a bare number beside the logo, in the room reserved by
+  // `implicitWidth`: no pill, no border, just the bar's normal text colour, so
+  // the widget stays as quiet as Omarchy's other indicators.
+  // The full Aura logo appears in:
+  //   • Desktop notifications (omarchy-notification-send -i)
+  //   • The Aura app launcher (Super+Space, assets/aura.png icon)
+  Text {
     id: badge
     // Named so tests/runtime-probe.qml can assert the count stays inside the
     // widget's bounds instead of guessing at child order.
     objectName: "auraBarBadge"
     visible: root.status && Model.badge(root.status) > 0
-    anchors.top: button.top
-    anchors.topMargin: -Style.space(2)
-    anchors.right: parent.right
-    anchors.rightMargin: 0
+    anchors.left: button.right
+    anchors.leftMargin: Style.space(2)
+    // Same optical centring as BarIconButton's label (used by the battery's
+    // percentage): centre the figure's ink, not the text line box, otherwise
+    // the digits look higher than the icon beside them.
+    y: parent.height / 2 - (baselineOffset
+      + (badgeMetrics.tightBoundingRect.y + badgeMetrics.tightBoundingRect.height / 2) / 100)
     z: 10
 
     readonly property int value: root.status ? Model.badge(root.status) : 0
     readonly property string countText: Model.compactCount(value)
 
-    implicitWidth: Math.max(Style.space(14), badgeLabel.implicitWidth + Style.space(6))
-    implicitHeight: Style.space(14)
-    radius: height / 2
-    // A mention is the one thing the user must not miss, so it borrows the bar's
-    // urgent colour rather than the accent.
-    color: root.status && Model.mentions(root.status) ? root.urgentColor : root.badgeColor
-    border.width: 1
-    border.color: root.bar ? root.bar.background : "transparent"
-
-    Text {
-      id: badgeLabel
-      anchors.centerIn: parent
-      text: badge.countText
-      color: "white"
-      font.family: root.bar ? root.bar.fontFamily : Style.font.family
-      font.pixelSize: Style.font.caption * 0.85
-      font.bold: true
+    TextMetrics {
+      id: badgeMetrics
+      font.family: badge.font.family
+      font.pixelSize: badge.font.pixelSize * 100
+      text: "0"
     }
-  }
 
-  readonly property color badgeColor: Color.accent
-  readonly property color urgentColor: root.bar && root.bar.urgent ? root.bar.urgent : Color.urgent
+    width: implicitWidth
+    text: badge.countText
+    color: root.bar ? root.bar.foreground : "white"
+    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+    font.pixelSize: Style.bar.iconFont
+    renderType: Text.NativeRendering
+  }
 
   // Offline state. A crossed-out glyph would compete with the count, so the
   // widget simply goes quiet and the panel explains why.

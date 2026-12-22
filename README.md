@@ -1,5 +1,9 @@
 # Aura
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Nawal-alao/aura/main/assets/aura.png" alt="Aura emblem" width="220">
+</p>
+
 A vim-like Matrix client for [Omarchy](https://omarchy.org). The daemon owns the
 session — sync, end-to-end encryption, notifications — and a modal terminal UI
 talks to it over a local socket. It works against any Matrix homeserver; a small
@@ -56,9 +60,21 @@ This installs three binaries in `~/.cargo/bin`:
 ### Omarchy bar widget
 
 `omarchy/aura.matrix/` is a bar widget for the Omarchy shell. It lives in this
-repository (a `cargo install` does not place it); clone the repo, link the plugin
-into your Omarchy configuration and enable it like any other widget. See
+repository (a `cargo install` does not place it); clone the repo and run
+`aura omarchy install --path "$PWD"`. It links the widget and theme hook, enables
+the widget and puts it on the bar. See
 [Installation](docs/installation.md#the-omarchy-bar-widget).
+
+### Desktop launcher
+
+Aura also shows up in the Omarchy app launcher (`Super+Space`) as a normal app,
+like any other TUI: `aura omarchy install` creates the launcher with the emblem
+in `assets/aura.png` as its icon. Clicking it opens Aura in a terminal window.
+To install just the launcher by hand:
+
+```sh
+omarchy tui install Aura aura float "$PWD/assets/aura.png"
+```
 
 ## Use
 
