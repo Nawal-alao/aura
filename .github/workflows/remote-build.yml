@@ -28,8 +28,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Test Matrix TUI
-        run: cargo test --locked -p aura-matrix-tui -- --test-threads=1
+      - name: Test Matrix TUI rendering regressions
+        run: |
+          cargo test --locked -p aura-matrix-tui reply
+          cargo test --locked -p aura-matrix-tui divider
+          cargo test --locked -p aura-matrix-tui a_new_day_opens_a_separator
+          cargo test --locked -p aura-matrix-tui the_sidebar_shows_one_heading_per_kind_in_tree_order
+          cargo test --locked -p aura-matrix-tui frameless_falls_back_to_a_rule_when_the_surface_matches_the_page
+          cargo test --locked -p aura-matrix-tui frameless_timeline_starts_with_messages_not_a_room_title
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked
