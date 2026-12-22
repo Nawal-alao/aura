@@ -60,7 +60,7 @@ fn tree_prefix(depth: u8, is_last: bool, continuing_rails: u8) -> String {
 pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
     let focused = app.pane == Pane::Rooms;
-    let mut inner = panel::draw(frame, app, area, "Aura", focused);
+    let mut inner = panel::draw(frame, app, area, Some("Aura"), focused);
 
     // The cursorline spans the whole tree, edge to edge, as in Neovim.
     if app.frameless {
@@ -88,19 +88,27 @@ pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
         items.push(joining_row(app, join));
     }
 
-    // One item per drawn row: a room, plus a heading in front of every row that
-    // opens a section. The headings sit in the same list so a `List`'s own
-    // scrolling and highlight apply to them; the row's own position in `items`
-    // is what the highlight points at, so the cursor and the vim digits keep
-    // counting rooms rather than lines.
+    // One item per drawn row: a room, plus one heading at the first root of
+    // each kind. The headings sit in the same list so a `List`'s own scrolling
+    // and highlight apply to them; `selected_row` maps the room index to its
+    // current list position, so navigation still counts rooms rather than lines.
     let mut selected_row = None;
+    let mut showed_spaces_heading = false;
+    let mut showed_rooms_heading = false;
     for (index, room) in rooms.iter().enumerate() {
         if room.opens_block {
-            let label = if room.is_space { "Spaces" } else { "Rooms" };
-            items.push(ListItem::new(Line::from(vec![
-                Span::raw(" "),
-                Span::styled(label, styles.faint),
-            ])));
+            let (label, shown) = if room.is_space {
+                ("Spaces", &mut showed_spaces_heading)
+            } else {
+                ("Rooms", &mut showed_rooms_heading)
+            };
+            if !*shown {
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(label, styles.faint),
+                ])));
+                *shown = true;
+            }
         }
         if index == app.selected_room {
             selected_row = Some(items.len());
@@ -259,12 +267,12 @@ mod tests {
 
     #[test]
     fn the_sidebar_nests_rooms_under_their_space() {
-        // Sidebar rows carry the room name; section headers ("[Spaces]" /
-        // "[Rooms]") reuse names but carry brackets, so we exclude them.
+        // Section headings contain no room-specific name, so searching by the
+        // fixture's room name identifies its tree row.
         fn sidebar_row<'a>(rendered: &'a str, name: &str) -> &'a str {
             rendered
                 .lines()
-                .find(|line| line.contains(name) && !line.contains('['))
+                .find(|line| line.contains(name))
                 .unwrap_or_else(|| panic!("no sidebar row for {name}:\n{rendered}"))
         }
 

@@ -134,7 +134,8 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
         styles.background
     };
 
-    let inner = crate::ui::panel::draw(frame, app, area, &title, focused);
+    let panel_title = (!app.frameless).then_some(title.as_str());
+    let inner = crate::ui::panel::draw(frame, app, area, panel_title, focused);
 
     // Real messages when the daemon has sent any, and the room's preview
     // otherwise. The fallback matters for a TUI that attaches mid-sync: showing

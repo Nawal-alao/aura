@@ -4196,21 +4196,23 @@ mod tests {
         );
     }
 
-    /// A section heading, in front of every space and once before the rooms
-    /// that belong to none.
+    /// Each section gets one title, without moving or reindexing any tree row.
     #[test]
-    fn a_section_heading_sits_in_front_of_every_root() {
-        let mut one = room("!one:matrix.org", "Un", 0, 0);
+    fn the_sidebar_shows_one_heading_per_kind_in_tree_order() {
+        let mut one = room("!one:matrix.org", "EspaceA", 0, 0);
         one.is_space = true;
         one.opens_block = true;
-        let mut kid = room("!kid:matrix.org", "Enfant", 0, 0);
+        let mut kid = room("!kid:matrix.org", "EnfantA", 0, 0);
         kid.depth = 1;
-        let mut two = room("!two:matrix.org", "Deux", 0, 0);
+        let mut two = room("!two:matrix.org", "EspaceB", 0, 0);
         two.is_space = true;
         two.opens_block = true;
-        let mut orphan = room("!orphan:matrix.org", "Seule", 0, 0);
+        let mut orphan = room("!orphan:matrix.org", "Libre", 0, 0);
         orphan.opens_block = true;
-        let mut app = app_with(vec![one, kid, two, orphan]);
+        let mut another_orphan = room("!another-orphan:matrix.org", "LibreB", 0, 0);
+        another_orphan.opens_block = true;
+        let mut app = app_with(vec![one, kid, two, orphan, another_orphan]);
+        app.selected_room = 2;
 
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
@@ -4218,13 +4220,25 @@ mod tests {
 
         assert_eq!(
             rendered.matches("Spaces").count(),
-            2,
-            "each top-level space gets its own heading:\n{rendered}"
+            1,
+            "all spaces share one heading:\n{rendered}"
         );
         assert_eq!(
             rendered.matches("Rooms").count(),
             1,
-            "the rooms in no space share one, not one each:\n{rendered}"
+            "rooms share one heading:\n{rendered}"
+        );
+        let ordered_rows = [
+            "Spaces", "EspaceA", "EnfantA", "EspaceB", "Rooms", "Libre", "LibreB",
+        ]
+        .map(|name| rendered.find(name).expect("row is rendered"));
+        assert!(
+            ordered_rows.windows(2).all(|pair| pair[0] < pair[1]),
+            "headings preserve the daemon's tree order:\n{rendered}"
+        );
+        assert_eq!(
+            app.selected_room, 2,
+            "drawing leaves room navigation intact"
         );
     }
 
@@ -5543,6 +5557,31 @@ mod tests {
         // The info pane grows leftward: its width is what is left of the row.
         app.drag_divider(crate::ui::Divider::Info, 160);
         assert_eq!(app.room_info_width, 40, "200 minus the dragged column");
+    }
+
+    #[test]
+    fn frameless_timeline_starts_with_messages_not_a_room_title() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.frameless = true;
+        app.push_message(row("$m1", 1, "message-first"), "!a");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| draw_timeline(frame, &mut app, Rect::new(0, 0, 80, 10)))
+            .unwrap();
+        let first_line = buffer_text(&terminal)
+            .lines()
+            .next()
+            .expect("the timeline has a first row");
+
+        assert!(
+            first_line.contains("message-first"),
+            "frameless content uses the reclaimed header row: {first_line}"
+        );
+        assert!(
+            !first_line.contains("Ana"),
+            "the room name is not repeated over the messages: {first_line}"
+        );
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub(super) fn draw_room_info(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
     // The room info pane is never the active pane (it has no keyboard focus of
     // its own), so its chrome is always drawn unfocused.
-    let inner = panel::draw(frame, app, area, "room info", false);
+    let inner = panel::draw(frame, app, area, Some("room info"), false);
 
     let Some(room) = app.selected() else {
         frame.render_widget(
