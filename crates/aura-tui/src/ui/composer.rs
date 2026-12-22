@@ -70,18 +70,46 @@ fn composer_height(app: &App, width: u16) -> u16 {
         // line, and they never grow.
         return 1;
     }
-    (wrapped_rows(&app.composer, width as usize) as u16).clamp(1, COMPOSER_LINES)
+    let note = app.composer_note_label().unwrap_or_default();
+    let rows = wrapped_rows_with_prefix(&app.composer, &note, width as usize);
+    (rows as u16).clamp(1, COMPOSER_LINES)
 }
 
-/// How many rows `text` occupies once wrapped at `width`.
-fn wrapped_rows(text: &str, width: usize) -> usize {
+/// How many rows `text` occupies once wrapped at `width`, accounting for an
+/// inline `prefix` drawn before the first visual row (e.g. `reply to Ana: `).
+fn wrapped_rows_with_prefix(text: &str, prefix: &str, width: usize) -> usize {
     if width == 0 {
         return 1;
     }
-    text.split('\n')
-        .map(|line| UnicodeWidthStr::width(line).div_ceil(width.max(1)))
-        .sum::<usize>()
-        .max(1)
+    let prefix_width = UnicodeWidthStr::width(prefix);
+    let first_width = width.saturating_sub(prefix_width).max(1);
+    let mut total = 0usize;
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line_idx == 0 {
+            total += wrap_first_line(line, first_width, width).len();
+        } else {
+            total += wrap_source(line, width).len();
+        }
+    }
+    total.max(1)
+}
+
+/// Wraps the first source line with a narrower `first_width` (to leave room for
+/// the inline `reply to ...: ` / `editing: ` prefix) and full `width` on any
+/// continuation rows.
+fn wrap_first_line(source: &str, first_width: usize, width: usize) -> Vec<Vec<char>> {
+    if first_width >= width {
+        return wrap_source(source, width);
+    }
+    let mut first_rows = wrap_source(source, first_width);
+    let first = first_rows.remove(0);
+    let consumed_chars = first.len();
+    let rest: String = source.chars().skip(consumed_chars).collect();
+    let mut out = vec![first];
+    if !rest.is_empty() {
+        out.extend(wrap_source(&rest, width));
+    }
+    out
 }
 
 pub(super) fn vertical_constraints(app: &App, composer_width: u16) -> Vec<Constraint> {
@@ -226,9 +254,9 @@ fn draw_composer(
         return;
     }
 
-    // An empty draft is a placeholder, so `i` on a quiet screen says what would
-    // happen rather than showing an empty box.
-    if text.is_empty() {
+    // An empty draft shows a placeholder only when unfocused, so entering
+    // Insert mode clears the hint and parks the blinking cursor in the box.
+    if !focused && text.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(note, styles.muted),
@@ -240,19 +268,28 @@ fn draw_composer(
     }
 
     let width = inner.width as usize;
+    let note_width = UnicodeWidthStr::width(note.as_str());
+    let first_width = width.saturating_sub(note_width).max(1);
     // The rows the draft occupies once wrapped, each tagged with the byte in
     // `text` where it begins. The offsets tie a row back to the caret: the
     // caret is a byte index, and the box has to scroll to the row holding it
-    // rather than to the last row of the draft.
+    // rather than to the last row of the draft. Row 0 reserves `note_width` so
+    // the inline `editing:` / `reply to ...:` prefix never pushes text past the
+    // border or misaligns the cursor.
     let mut rows: Vec<Line<'static>> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     let mut at = 0usize;
     for (line, source) in text.split('\n').enumerate() {
-        for (index, chars) in wrap_source(source, width).into_iter().enumerate() {
+        let wrapped = if line == 0 && note_width > 0 {
+            wrap_first_line(source, first_width, width)
+        } else {
+            wrap_source(source, width)
+        };
+        for (index, chars) in wrapped.into_iter().enumerate() {
             starts.push(at);
             let mut spans: Vec<Span<'static>> = Vec::with_capacity(chars.len() + 1);
             // The note rides on the very first row of a draft, not on every one.
-            if line == 0 && index == 0 {
+            if line == 0 && index == 0 && !note.is_empty() {
                 spans.push(Span::styled(note.clone(), styles.muted));
             }
             for ch in chars {
@@ -284,13 +321,14 @@ fn draw_composer(
 
     // Park the real cursor where the next character lands: a blinking caret is
     // the only way to know a text area is live. The column is the row's own text
-    // up to the caret, so a caret on any line -- not only the last -- lands in
-    // the right cell.
+    // up to the caret (plus the inline `note` prefix on row 0), so a caret on
+    // any line -- not only the last -- lands in the right cell.
     if !focused {
         return;
     }
-    let cells =
-        UnicodeWidthStr::width(&text[starts[caret_row]..caret]).min(width.saturating_sub(1));
+    let prefix_cells = if caret_row == 0 { note_width } else { 0 };
+    let cells = (prefix_cells + UnicodeWidthStr::width(&text[starts[caret_row]..caret]))
+        .min(width.saturating_sub(1));
     frame.set_cursor_position((
         (inner.x + cells as u16).min(inner.x + inner.width.saturating_sub(1)),
         inner.y + (caret_row - top).min(height.saturating_sub(1)) as u16,
@@ -779,6 +817,27 @@ mod tests {
         app.act(Action::Send);
         assert!(app.composer.is_empty(), "the draft was sent");
         assert!(app.composer_undo.is_empty(), "and cannot be un-sent");
+        assert_eq!(app.mode, Mode::Normal, "send returns to Normal mode");
+        assert_eq!(
+            app.pane,
+            Pane::Rooms,
+            "send leaves the composer pane instead of staying in a hybrid state"
+        );
+    }
+
+    #[test]
+    fn sending_whitespace_only_preserves_the_draft() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer = "   \n  ".into();
+        app.composer_cursor = app.composer.len();
+        assert_eq!(app.act(Action::Send), Effect::None);
+        assert_eq!(
+            app.composer, "   \n  ",
+            "refusing an empty send must not destroy the draft"
+        );
+        assert_eq!(app.composer_cursor, 6);
+        assert_eq!(app.mode, Mode::Insert);
     }
 
     #[test]
@@ -810,6 +869,81 @@ mod tests {
         assert_eq!(app.insert_pasted(""), Effect::None);
         assert_eq!(app.composer, before, "an empty paste changes nothing");
         assert_eq!(app.composer_undo.len(), 1, "and adds no step");
+    }
+
+    /// Entering Insert mode clears the empty-draft placeholder and parks the
+    /// cursor in the composer so the user sees a live, blank input box.
+    #[test]
+    fn placeholder_disappears_when_composer_is_focused() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.pane = Pane::Composer;
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            buffer_text(&terminal).contains("press i to write a message"),
+            "the unfocused empty composer shows its hint"
+        );
+
+        app.act(Action::Insert);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            !buffer_text(&terminal).contains("press i to write a message"),
+            "the placeholder disappears once Insert mode is active"
+        );
+        assert!(
+            !app.focus_composer,
+            "the focus flag is cleared after placing the cursor"
+        );
+    }
+
+    /// When replying or editing, the inline `note` prefix takes real columns on
+    /// row 0: both the height estimate and the wrapping must reserve those
+    /// columns, and the cursor must land after the prefix (not on top of it).
+    #[test]
+    fn composer_reserves_note_width_for_wrapping_and_cursor() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer_note = Some(crate::ui::ComposerNote::Reply {
+            room_id: "!a".into(),
+            target_event_id: "$1".into(),
+            sender: "Ana".into(),
+            thread: false,
+        });
+        let note = "reply to Ana: "; // 14 cells
+        app.composer = "hello world".into(); // 11 cells; 14 + 11 = 25 > 20
+        app.composer_cursor = app.composer.len();
+        assert_eq!(
+            super::composer_height(&app, 20),
+            2,
+            "height counts the reply note prefix on row 0"
+        );
+
+        // Cursor on an empty draft with a reply note sits right after `note`.
+        app.composer.clear();
+        app.composer_cursor = 0;
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        let buf = terminal.backend().buffer();
+        let row_text: String = (0..buf.area.width)
+            .map(|x| buf[(x, pos.y)].symbol())
+            .collect();
+        let note_byte = row_text
+            .find(note)
+            .expect("the reply note must be drawn on the cursor's row");
+        let note_col = unicode_width::UnicodeWidthStr::width(&row_text[..note_byte]);
+        assert_eq!(
+            pos.x,
+            (note_col + note.len()) as u16,
+            "cursor must sit after the reply note prefix, not on top of it (row={row_text:?})"
+        );
     }
 
     /// `p` is a request the event loop answers: the model hands back the effect

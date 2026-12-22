@@ -992,12 +992,15 @@ pub(crate) fn render_timeline(
         };
 
         let mut body_lines = if !message.decrypted {
-            // Permanent, not a spinner: the daemon never re-delivers a row when
-            // the missing key finally arrives, so a "decrypting..." that would
-            // never resolve would be a lie. Dimmed rather than alarming, because
-            // an undecryptable message is a missing key, not a broken client.
+            // Permanent-looking but actionable: a missing key is often recoverable
+            // (verify this device / recovery). The row will be replaced in place if
+            // the key arrives later.
+            let msg = match aura_core::i18n::system_lang() {
+                aura_core::i18n::Lang::Fr => "message impossible à déchiffrer (clé manquante) — vérifie cet appareil ou :recovery",
+                _ => "message could not be decrypted (missing key) — verify this device or run :recovery",
+            };
             vec![Line::from(Span::styled(
-                "message could not be decrypted (missing key)",
+                msg,
                 styles.faint,
             ))]
         } else if message.mxc_uri.is_some() {

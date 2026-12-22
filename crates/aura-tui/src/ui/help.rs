@@ -162,7 +162,60 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     // The hints, most useful first. They are offered in order rather than all at
     // once, so that a narrow window loses the ones nobody needed anyway.
-    let mut hints: Vec<(&str, &str)> = if app.command_line.is_some() {
+    let mut hints: Vec<(&str, &str)> = if mode == crate::keymap::Mode::Login {
+        vec![
+            ("tab", "switch"),
+            ("enter", "login"),
+            ("ctrl-o", "signup"),
+            ("esc", "cancel"),
+            ("Ctrl-c", "quit"),
+        ]
+    } else if mode == crate::keymap::Mode::Create {
+        let picker_open = app
+            .create
+            .as_ref()
+            .is_some_and(|form| form.picker.is_some());
+        if picker_open {
+            vec![
+                ("j/k", "pick"),
+                ("enter", "choose"),
+                ("esc", "back"),
+                ("Ctrl-c", "quit"),
+            ]
+        } else {
+            vec![
+                ("tab", "field"),
+                ("enter", "toggle/create"),
+                ("esc", "cancel"),
+                ("Ctrl-c", "quit"),
+            ]
+        }
+    } else if app.show_help {
+        if app.help_filter_mode {
+            vec![
+                ("enter", "run"),
+                ("up/down", "pick"),
+                ("esc", "clear"),
+                ("Ctrl-c", "quit"),
+            ]
+        } else {
+            vec![
+                ("/", "filter"),
+                ("j/k", "move"),
+                ("enter", "run"),
+                ("?/esc", "close"),
+                ("Ctrl-c", "quit"),
+            ]
+        }
+    } else if app.search.is_some() {
+        vec![
+            ("enter", "search"),
+            ("tab", "complete"),
+            ("up/down", "pick"),
+            ("esc", "cancel"),
+            ("Ctrl-c", "quit"),
+        ]
+    } else if app.command_line.is_some() {
         // While the `:` line is open every ordinary key is text: the bar
         // advertises the keys that still act instead of ones that would just
         // type themselves into the line.
@@ -173,6 +226,33 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
             ("esc", "cancel"),
             // Ctrl-c is intercepted before the keymap, so it keeps quitting
             // even here.
+            ("Ctrl-c", "quit"),
+        ]
+    } else if app.link_picker.is_some() {
+        vec![
+            ("1-9/enter", "open"),
+            ("j/k", "pick"),
+            ("esc", "cancel"),
+            ("Ctrl-c", "quit"),
+        ]
+    } else if let Some(browser) = &app.space_browser {
+        if browser.preview.is_some() {
+            vec![("J", "join"), ("esc", "back"), ("Ctrl-c", "quit")]
+        } else {
+            vec![
+                ("j/k", "move"),
+                ("enter", "preview"),
+                ("esc", "close"),
+                ("Ctrl-c", "quit"),
+            ]
+        }
+    } else if mode == crate::keymap::Mode::Insert {
+        vec![
+            ("enter", "send"),
+            ("shift-enter", "newline"),
+            ("ctrl-u/w", "erase"),
+            ("ctrl-r", "undo"),
+            ("esc", "normal"),
             ("Ctrl-c", "quit"),
         ]
     } else {
@@ -560,5 +640,36 @@ mod tests {
             line.trim_end().ends_with(&version),
             "the version should end the bar: {line:?}"
         );
+    }
+
+    #[test]
+    fn hint_bar_reflects_active_mode_and_overlays() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 1)).unwrap();
+
+        app.act(crate::keymap::Action::Insert);
+        terminal
+            .draw(|frame| super::draw_hint_bar(frame, &app, frame.area()))
+            .unwrap();
+        let insert_bar = buffer_text(&terminal);
+        assert!(insert_bar.contains("enter send"), "got: {insert_bar:?}");
+        assert!(insert_bar.contains("esc normal"), "got: {insert_bar:?}");
+
+        app.act(crate::keymap::Action::Esc);
+        app.act(crate::keymap::Action::Search);
+        terminal
+            .draw(|frame| super::draw_hint_bar(frame, &app, frame.area()))
+            .unwrap();
+        let search_bar = buffer_text(&terminal);
+        assert!(search_bar.contains("enter search"), "got: {search_bar:?}");
+        assert!(search_bar.contains("tab complete"), "got: {search_bar:?}");
+
+        app.open_help();
+        app.help_filter_mode = true;
+        terminal
+            .draw(|frame| super::draw_hint_bar(frame, &app, frame.area()))
+            .unwrap();
+        let help_bar = buffer_text(&terminal);
+        assert!(help_bar.contains("esc clear"), "got: {help_bar:?}");
     }
 }

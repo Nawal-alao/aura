@@ -474,6 +474,8 @@ pub fn defaults() -> Keymap {
         },
         Action::PageUp,
     );
+    map.bind(Mode::Normal, Key::Named("pagedown".into()), Action::PageDown);
+    map.bind(Mode::Normal, Key::Named("pageup".into()), Action::PageUp);
     // `g` is a prefix, as in vim, and is never an action on its own: `gg`
     // goes to the top, `gx`/`gy` are the link verbs. Binding the bare `g`
     // would make `gx` act as "top" the moment the first key landed.
@@ -758,6 +760,8 @@ mod tests {
         assert_eq!(lookup(Mode::Normal, "k"), Some(Action::Up));
         assert_eq!(lookup(Mode::Normal, "G"), Some(Action::Bottom));
         assert_eq!(lookup(Mode::Normal, "gg"), Some(Action::Top));
+        assert_eq!(lookup(Mode::Normal, "pageup"), Some(Action::PageUp));
+        assert_eq!(lookup(Mode::Normal, "pagedown"), Some(Action::PageDown));
         assert_eq!(lookup(Mode::Normal, "R"), Some(Action::ReplyToMessage));
         assert_eq!(lookup(Mode::Normal, "r"), Some(Action::ReactToMessage));
         assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));

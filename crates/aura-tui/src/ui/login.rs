@@ -8,7 +8,6 @@ use crate::ui::App;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginFocus {
@@ -16,13 +15,75 @@ pub enum LoginFocus {
     Pass,
 }
 
+/// Where a reader with no Matrix account can create one.
+/// For the default matrix.org homeserver this points at Element's registration.
+/// For a custom homeserver we open the homeserver root (it usually exposes its
+/// own registration flow); this never blocks login.
+pub fn signup_url(homeserver: &str) -> String {
+    let hs = homeserver.trim().trim_end_matches('/');
+    let host = hs
+        .strip_prefix("https://")
+        .or_else(|| hs.strip_prefix("http://"))
+        .unwrap_or(hs)
+        .split('/')
+        .next()
+        .unwrap_or("matrix.org");
+    if host == "matrix.org" || host.ends_with(".matrix.org") {
+        "https://app.element.io/#/register".to_string()
+    } else if hs.starts_with("http://") || hs.starts_with("https://") {
+        hs.to_string()
+    } else {
+        "https://app.element.io/#/register".to_string()
+    }
+}
+
+/// Returns the horizontally scrolled slice of `text` and the cursor's column
+/// within a field of `max_width` terminal cells.
+fn visible_field(text: &str, cursor_byte: usize, max_width: u16) -> (String, u16) {
+    let width = max_width as usize;
+    if width == 0 {
+        return (String::new(), 0);
+    }
+    let usable = width.saturating_sub(1);
+    let caret = cursor_byte.min(text.len());
+    let mut cursor_col = 0usize;
+    let mut chars: Vec<(usize, char, usize)> = Vec::new();
+    for (idx, ch) in text.char_indices() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if idx < caret {
+            cursor_col += w;
+        }
+        chars.push((idx, ch, w));
+    }
+    let scroll = cursor_col.saturating_sub(usable);
+    let mut skipped = 0usize;
+    let mut shown = String::new();
+    let mut shown_w = 0usize;
+    let mut rel_cursor = 0usize;
+    for (idx, ch, w) in chars {
+        if skipped < scroll {
+            skipped += w;
+            continue;
+        }
+        if shown_w + w > width {
+            break;
+        }
+        if idx < caret {
+            rel_cursor += w;
+        }
+        shown.push(ch);
+        shown_w += w;
+    }
+    (shown, rel_cursor.min(usable) as u16)
+}
+
 pub fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
     let popup_area = Rect {
-        x: (area.width / 2).saturating_sub(30),
-        y: (area.height / 2).saturating_sub(4),
-        width: 60.min(area.width),
-        height: 9.min(area.height),
+        x: (area.width / 2).saturating_sub(34),
+        y: (area.height / 2).saturating_sub(5),
+        width: 68.min(area.width),
+        height: 11.min(area.height),
     };
     let block = Block::default()
         .title(" login ")
@@ -37,6 +98,7 @@ pub fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(2),
             Constraint::Length(2),
             Constraint::Length(2),
             Constraint::Length(2),
@@ -55,13 +117,15 @@ pub fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         styles.foreground
     };
+    let (user_shown, user_col) =
+        visible_field(app.login_user.as_str(), app.login_user_cursor, user_rect.width);
     frame.render_widget(
-        Paragraph::new(app.login_user.as_str()).style(user_style),
+        Paragraph::new(user_shown).style(user_style),
         user_rect,
     );
-    if app.login_focus == LoginFocus::User {
+    if app.login_focus == LoginFocus::User && user_rect.width > 0 {
         frame.set_cursor_position(ratatui::layout::Position {
-            x: user_rect.x + UnicodeWidthStr::width(app.login_user.as_str()) as u16,
+            x: user_rect.x + user_col,
             y: user_rect.y,
         });
     }
@@ -79,24 +143,46 @@ pub fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
         styles.foreground
     };
     let masked: String = "*".repeat(app.login_pass.chars().count());
-    frame.render_widget(Paragraph::new(masked.as_str()).style(pass_style), pass_rect);
-    if app.login_focus == LoginFocus::Pass {
+    let masked_cursor = app.login_pass[..app.login_pass_cursor.min(app.login_pass.len())]
+        .chars()
+        .count();
+    let (pass_shown, pass_col) = visible_field(&masked, masked_cursor, pass_rect.width);
+    frame.render_widget(Paragraph::new(pass_shown).style(pass_style), pass_rect);
+    if app.login_focus == LoginFocus::Pass && pass_rect.width > 0 {
         frame.set_cursor_position(ratatui::layout::Position {
-            x: pass_rect.x + (app.login_pass.chars().count() as u16),
+            x: pass_rect.x + pass_col,
             y: pass_rect.y,
         });
     }
     let help = "Tab/Shift-Tab: switch  Enter: login  Esc: cancel";
     frame.render_widget(Paragraph::new(help).style(styles.help_text), layout[2]);
+    let signup = match aura_core::i18n::system_lang() {
+        aura_core::i18n::Lang::Fr => "Pas de compte Matrix ? Ctrl+O : créer un compte (ouvre le navigateur)",
+        _ => "No Matrix account? Ctrl+O: create one (opens browser)",
+    };
+    frame.render_widget(Paragraph::new(signup).style(styles.help_text), layout[3]);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::LoginFocus;
+    use super::{LoginFocus, signup_url};
     use crate::keymap::Mode;
     use crate::ui::App;
     use aura_core::Status;
     use aura_theme::Theme;
+
+    #[test]
+    fn visible_field_scrolls_and_clamps_cursor() {
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let (shown, col) = super::visible_field(long, long.len(), 10);
+        assert_eq!(shown.len(), 9, "scroll keeps the tail visible inside width");
+        assert_eq!(col, 9, "cursor stays clamped inside the field");
+        assert!(shown.ends_with('z'));
+
+        let (mid, mid_col) = super::visible_field(long, 3, 10);
+        assert_eq!(mid_col, 3);
+        assert!(mid.starts_with('a'));
+    }
 
     #[test]
     fn the_login_screen_prefills_the_account_and_forgets_the_password() {
@@ -159,6 +245,28 @@ mod tests {
             app.login_user_cursor,
             app.login_user.len(),
             "still a byte index into the same text"
+        );
+    }
+
+    #[test]
+    fn signup_follows_the_configured_homeserver() {
+        // A reader on matrix.org is sent to Element; a reader on their own
+        // server is sent to that server, where registration actually lives.
+        assert_eq!(
+            signup_url("https://matrix.org"),
+            "https://app.element.io/#/register"
+        );
+        assert_eq!(
+            signup_url("https://matrix-client.matrix.org/"),
+            "https://app.element.io/#/register"
+        );
+        assert_eq!(
+            signup_url("https://chat.example.com"),
+            "https://chat.example.com"
+        );
+        assert_eq!(
+            signup_url("matrix.org"),
+            "https://app.element.io/#/register"
         );
     }
 }

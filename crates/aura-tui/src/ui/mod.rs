@@ -10,7 +10,7 @@
 mod composer;
 mod create;
 mod help;
-mod login;
+pub mod login;
 mod model;
 mod panel;
 mod recovery;
@@ -437,7 +437,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
 
     let right = match &app.connection {
         Connection::Live => Span::styled("connected", styles.own),
-        Connection::Syncing => Span::styled("synchro initiale…", styles.muted),
+        Connection::Syncing => Span::styled("syncing…", styles.muted),
         Connection::Connecting => Span::styled("connecting…", styles.muted),
         Connection::Offline(reason) => Span::styled(format!("offline: {reason}"), styles.danger),
         Connection::Preview => Span::styled("preview", styles.muted),
@@ -2984,9 +2984,9 @@ mod tests {
         app.composer = "  \t \n ".to_string();
         assert_eq!(app.act(Action::Send), Effect::None);
         assert_eq!(app.mode, Mode::Insert, "still typing");
-        // The draft is dropped either way: the daemon would ignore it, and
-        // leaving it on screen implies there is something to resend.
-        assert!(app.composer.is_empty());
+        // Refusing an empty send leaves the draft intact so whitespace/blank
+        // lines are not silently discarded.
+        assert_eq!(app.composer, "  \t \n ");
     }
 
     #[test]
@@ -3336,7 +3336,7 @@ mod tests {
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
         let rendered = terminal.backend().to_string();
         assert!(
-            rendered.contains("synchro initiale"),
+            rendered.contains("syncing…"),
             "the header should say the initial sync is running: {rendered}"
         );
 
@@ -5224,6 +5224,24 @@ mod tests {
         app.act(Action::Quit);
         assert!(!app.show_help);
         assert!(!app.should_quit, "q closes help, it does not quit");
+    }
+
+    #[test]
+    fn esc_clears_help_filter_before_closing_palette() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.open_help();
+        app.act(Action::Search);
+        app.help_filter = "mark".to_string();
+
+        // Esc clears the active filter first while keeping the palette open.
+        app.act(Action::Esc);
+        assert!(app.show_help, "first Esc clears filter instead of closing");
+        assert!(!app.help_filter_mode);
+        assert!(app.help_filter.is_empty());
+
+        // A second Esc closes the palette.
+        app.act(Action::Esc);
+        assert!(!app.show_help, "second Esc closes the palette");
     }
 
     #[test]

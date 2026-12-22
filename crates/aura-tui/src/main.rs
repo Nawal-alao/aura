@@ -305,6 +305,7 @@ fn run(
     if let Some(username) = &config.username {
         app.login_user = username.clone();
     }
+    app.homeserver = config.homeserver.clone();
     if app.reply_glyph != ReplyGlyph::Box && config.reply_glyph.trim() == "box" {
         tracing::info!(glyph = ?app.reply_glyph, "reply glyph demoted for this terminal");
     }
@@ -1345,11 +1346,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
 
 /// Maps a crossterm key to an [`Action`] and applies it.
 fn handle_key(app: &mut App, key: KeyEvent) {
-    app.dirty = true;
-
     // Ctrl-c always quits, in every mode, without waiting for a keymap lookup.
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
+        app.dirty = true;
         return;
     }
 
@@ -1371,6 +1371,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     // overlay never traps the reader.
     if app.theme_picker.is_some() {
         if ui::theme_picker_key(app, &translated) {
+            app.dirty = true;
             return;
         }
         app.theme_picker = None;
@@ -1406,6 +1407,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
     if app.show_help && matches!(&translated, crate::keymap::Key::Named(name) if name == "esc") {
         app.show_help = false;
+        app.dirty = true;
         return;
     }
 
@@ -1434,6 +1436,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         if let crate::keymap::Key::Char(digit @ '1'..='9') = &translated {
             let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
             app.pending = Some(app.resolve_link_picker(index));
+            app.dirty = true;
             return;
         }
         if !answers_list {
@@ -1493,6 +1496,24 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                     app.login_pass.clear();
                     app.login_pass_cursor = 0;
                     app.mode = Mode::Normal;
+                    app.dirty = true;
+                }
+                return;
+            }
+            crate::keymap::Key::Modified { modifier, key } if modifier == "ctrl" && key == "o" => {
+                // Help a reader who has no Matrix account yet: open the
+                // registration page for the configured homeserver in the
+                // system browser. Never automatic, never blocking login.
+                let url = crate::ui::login::signup_url(&app.homeserver);
+                match crate::links::open(&url, &app.link_options.opener) {
+                    Ok(()) => app.say(match aura_core::i18n::system_lang() {
+                        aura_core::i18n::Lang::Fr => format!("ouverture du navigateur pour créer un compte : {url}"),
+                        _ => format!("opening browser to create an account: {url}"),
+                    }),
+                    Err(err) => app.complain(match aura_core::i18n::system_lang() {
+                        aura_core::i18n::Lang::Fr => format!("impossible d'ouvrir le navigateur ({err}). Crée un compte ici : {url}"),
+                        _ => format!("could not open browser ({err}). Create an account at: {url}"),
+                    }),
                 }
                 app.dirty = true;
                 return;
@@ -1510,7 +1531,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             _ => {}
         }
         if handle_text_entry(app, &translated) {
-            return;
+            app.dirty = true;
         }
         return;
     }
@@ -1528,6 +1549,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             .as_ref()
             .is_some_and(|form| form.picker.is_some());
         if picker_open {
+            let mut changed = true;
             match &translated {
                 crate::keymap::Key::Char('j') => {
                     if let Some(picker) = app.create.as_mut().and_then(|form| form.picker.as_mut())
@@ -1563,7 +1585,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                         form.picker = None;
                     }
                 }
-                _ => {}
+                _ => {
+                    changed = false;
+                }
+            }
+            if changed {
+                app.dirty = true;
             }
             return;
         }
@@ -1572,11 +1599,13 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             crate::keymap::Key::Named(n) if n == "tab" => {
                 if let Some(form) = app.create.as_mut() {
                     form.move_focus(true);
+                    app.dirty = true;
                 }
             }
             crate::keymap::Key::Named(n) if n == "backtab" => {
                 if let Some(form) = app.create.as_mut() {
                     form.move_focus(false);
+                    app.dirty = true;
                 }
             }
             crate::keymap::Key::Named(n) if n == "enter" => {
@@ -1584,13 +1613,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                     Some(ui::CreateFocus::Visibility) => {
                         if let Some(form) = app.create.as_mut() {
                             form.toggle_visibility();
+                            app.dirty = true;
                         }
                     }
-                    Some(ui::CreateFocus::Parent) => app.open_parent_picker(),
+                    Some(ui::CreateFocus::Parent) => {
+                        app.open_parent_picker();
+                        app.dirty = true;
+                    }
                     _ => {
                         if let Some(request) = app.submit_create() {
                             app.pending = Some(ui::Effect::CreateRoom(request));
                         }
+                        app.dirty = true;
                     }
                 }
             }
@@ -1599,18 +1633,20 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 // the reader is back in the room they were reading.
                 app.create = None;
                 app.mode = Mode::Normal;
+                app.dirty = true;
             }
             _ => {
-                handle_text_entry(app, &translated);
+                if handle_text_entry(app, &translated) {
+                    app.dirty = true;
+                }
             }
         }
         return;
     }
 
-    // The `/` prompt walks its suggestions with the arrows and takes the
-    // selected one with Tab, mirroring the `:` line. Those keys are not bound
-    // in Insert mode, so they are intercepted here rather than in the keymap,
-    // which cannot see whether a search prompt is the thing on screen.
+    // The `/` search prompt shares `Mode::Insert` with the composer, so it must
+    // own its control keys instead of inheriting composer bindings (Ctrl-u,
+    // Ctrl-w, Ctrl-r, Ctrl-p, Alt-y, Alt-d, Alt-/, Shift-Enter, Backtab).
     if app.search.is_some() {
         match &translated {
             crate::keymap::Key::Named(n) if n == "tab" => {
@@ -1625,15 +1661,28 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.act(crate::keymap::Action::Down);
                 return;
             }
-            _ => {}
+            crate::keymap::Key::Named(n) if n == "enter" => {
+                app.act(crate::keymap::Action::Send);
+                return;
+            }
+            crate::keymap::Key::Named(n) if n == "esc" => {
+                app.act(crate::keymap::Action::Esc);
+                return;
+            }
+            _ => {
+                if handle_text_entry(app, &translated) {
+                    app.dirty = true;
+                }
+                return;
+            }
         }
     }
 
     // Text entry is checked before the keymap, so typing a literal character
-    // inserts text instead of triggering the binding for that character. Only
-    // characters and Backspace are intercepted; Esc, Enter and Ctrl combos must
-    // still reach the keymap.
+    // inserts text instead of triggering the binding for that character.
+    // Esc, Enter and composer-bound Ctrl combos reach the keymap.
     if handle_text_entry(app, &translated) {
+        app.dirty = true;
         return;
     }
 
@@ -1644,10 +1693,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         match &translated {
             crate::keymap::Key::Char('q') => {
                 app.should_quit = true;
+                app.dirty = true;
                 return;
             }
             crate::keymap::Key::Char('r') => {
                 app.pending = Some(ui::Effect::Resync);
+                app.dirty = true;
                 return;
             }
             _ => {}
@@ -1657,6 +1708,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     if let Some(action) = app.keymap.lookup(app.mode, &translated) {
         let effect = app.act(action);
         app.pending = Some(effect);
+        app.dirty = true;
     }
 }
 
@@ -1752,6 +1804,7 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
         }
     };
 
+    let is_composer = matches!(slot, TextSlot::Composer);
     let eaten = match key {
         Key::Char(c) => {
             text.insert(*cursor, *c);
@@ -1770,6 +1823,72 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
                 text.remove(previous);
                 *cursor = previous;
             }
+            true
+        }
+        Key::Named(name) if !is_composer && name == "delete" => {
+            let at = (*cursor).min(text.len());
+            if at < text.len() {
+                text.remove(at);
+            }
+            true
+        }
+        Key::Named(name) if !is_composer && name == "left" => {
+            let at = (*cursor).min(text.len());
+            if at > 0 {
+                *cursor = text[..at]
+                    .char_indices()
+                    .next_back()
+                    .map(|(index, _)| index)
+                    .unwrap_or(0);
+            }
+            true
+        }
+        Key::Named(name) if !is_composer && name == "right" => {
+            let at = (*cursor).min(text.len());
+            if let Some(ch) = text[at..].chars().next() {
+                *cursor = at + ch.len_utf8();
+            }
+            true
+        }
+        Key::Named(name) if !is_composer && name == "home" => {
+            *cursor = 0;
+            true
+        }
+        Key::Named(name) if !is_composer && name == "end" => {
+            *cursor = text.len();
+            true
+        }
+        Key::Modified { modifier, key }
+            if !is_composer && modifier == "ctrl" && key == "u" =>
+        {
+            let at = (*cursor).min(text.len());
+            text.drain(..at);
+            *cursor = 0;
+            true
+        }
+        Key::Modified { modifier, key }
+            if !is_composer && modifier == "ctrl" && key == "w" =>
+        {
+            let at = (*cursor).min(text.len());
+            let mut start = at;
+            let mut chars = text[..at].char_indices().rev().peekable();
+            while let Some(&(index, ch)) = chars.peek() {
+                if ch == ' ' || ch == '\t' {
+                    start = index;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            while let Some(&(index, ch)) = chars.peek() {
+                if ch == ' ' || ch == '\t' {
+                    break;
+                }
+                start = index;
+                chars.next();
+            }
+            text.replace_range(start..at, "");
+            *cursor = start;
             true
         }
         _ => false,
@@ -1835,12 +1954,30 @@ fn sanitize_paste(text: &str, multiline: bool) -> String {
 /// composer takes newlines as they came; the one-line prompts flatten them. With
 /// no prompt open the paste goes to the composer and opens it, the way `p`
 /// does -- a reader who pastes text is usually starting a message.
-fn handle_paste(app: &mut App, text: &str) {
-    app.dirty = true;
+/// Returns true when a modal or overlay currently owns focus, so a stray
+/// bracketed paste does not leak into the composer behind it.
+fn modal_blocks_composer_paste(app: &App) -> bool {
+    app.mode == Mode::Create
+        || app.mode == Mode::Login
+        || app.mode == Mode::Command
+        || app.show_help
+        || app.theme_picker.is_some()
+        || app.link_picker.is_some()
+        || app.space_browser.is_some()
+        || app.recovery.key().is_some()
+}
 
+fn handle_paste(app: &mut App, text: &str) {
     let slot = active_text_slot(app);
+    if slot.is_none() && modal_blocks_composer_paste(app) {
+        return;
+    }
     if matches!(slot.as_ref(), None | Some(TextSlot::Composer)) {
-        app.insert_pasted(&sanitize_paste(text, true));
+        let cleaned = sanitize_paste(text, true);
+        if !cleaned.is_empty() {
+            app.insert_pasted(&cleaned);
+            app.dirty = true;
+        }
         return;
     }
 
@@ -1851,6 +1988,7 @@ fn handle_paste(app: &mut App, text: &str) {
     if cleaned.is_empty() {
         return;
     }
+    app.dirty = true;
 
     {
         let (buffer, cursor) = match slot {
@@ -3016,5 +3154,65 @@ mod tests {
             Some(""),
             "nothing typed, nothing inserted"
         );
+    }
+
+    #[test]
+    fn paste_is_isolated_behind_modal_non_text_controls() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.open_create(false, String::new());
+        if let Some(form) = app.create.as_mut() {
+            form.focus = crate::ui::CreateFocus::Visibility;
+        }
+        app.dirty = false;
+        handle_paste(&mut app, "leaked secret");
+        assert!(app.composer.is_empty(), "paste must not leak into composer");
+        assert_eq!(app.mode, crate::keymap::Mode::Create);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn search_prompt_owns_line_editing_and_ignores_composer_shortcuts() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.composer = "keep my draft".into();
+        app.composer_cursor = app.composer.len();
+        handle_key(&mut app, press(KeyCode::Char('/')));
+        for c in "hello world".chars() {
+            handle_key(&mut app, press(KeyCode::Char(c)));
+        }
+        // Ctrl-w deletes a word inside search, NOT inside the composer.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.search.as_deref(), Some("hello "));
+        assert_eq!(app.composer, "keep my draft");
+
+        // Ctrl-u clears the search prompt, NOT the composer.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.search.as_deref(), Some(""));
+        assert_eq!(app.composer, "keep my draft");
+
+        // Ctrl-p (Insert Paste) and Ctrl-r (Insert Undo) are ignored in search.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.composer, "keep my draft");
+        assert!(app.search.is_some());
+    }
+
+    #[test]
+    fn unbound_key_does_not_mark_app_dirty() {
+        let mut app = App::new(aura_theme::Theme::default(), Default::default());
+        app.dirty = false;
+        handle_key(&mut app, press(KeyCode::Char('z')));
+        assert!(!app.dirty, "an unbound key must not force a redraw");
     }
 }

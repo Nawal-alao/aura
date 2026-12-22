@@ -1061,6 +1061,8 @@ pub struct App {
     pub login_user_cursor: usize,
     pub login_pass_cursor: usize,
     pub login_focus: LoginFocus,
+    /// Homeserver URL this TUI was configured for (shown/used on the login screen).
+    pub homeserver: String,
 
     /// Configuration: whether the first-sync banner is enabled.
     pub sync_banner: bool,
@@ -1187,6 +1189,7 @@ impl App {
             login_user_cursor: 0,
             login_pass_cursor: 0,
             login_focus: LoginFocus::User,
+            homeserver: "https://matrix.org".to_string(),
         }
     }
 
@@ -1441,11 +1444,17 @@ impl App {
             let merged: Vec<Message> = timeline.drain(..).chain(incoming).collect();
             let mut seen: HashMap<String, usize> = HashMap::with_capacity(merged.len());
             let mut rows: Vec<Message> = Vec::with_capacity(merged.len());
-            for message in merged {
+            for mut message in merged {
                 match seen.get(&message.event_id) {
                     Some(&index) => {
-                        for reaction in message.reactions {
-                            rows[index].attach(reaction);
+                        if message.decrypted && !rows[index].decrypted {
+                            let reactions = std::mem::take(&mut rows[index].reactions);
+                            message.reactions = reactions;
+                            rows[index] = message;
+                        } else {
+                            for reaction in message.reactions {
+                                rows[index].attach(reaction);
+                            }
                         }
                     }
                     None => {
@@ -1540,9 +1549,18 @@ impl App {
                     return self.act(action);
                 }
             }
-            // `?`, `esc` and `q` all back out of the popup. A reader's instinct
-            // on a `q`-to-close popup is right far more often than a wish to
-            // quit the app mid-help, and `Q`/Ctrl-c still get out.
+            // `?` and `q` close the popup. `esc` clears the active filter first
+            // (matching the palette header) and closes the popup on a second
+            // press. A reader's instinct on a `q`-to-close popup is right far
+            // more often than a wish to quit the app mid-help, and `Q`/Ctrl-c
+            // still get out.
+            Action::Esc if self.help_filter_mode => {
+                self.help_filter.clear();
+                self.help_filter_cursor = 0;
+                self.help_filter_mode = false;
+                self.help_selected = 0;
+                self.help_scroll = 0;
+            }
             Action::ToggleHelp | Action::Esc | Action::Quit => self.close_help(),
             Action::ForceQuit => self.should_quit = true,
             _ => {}
@@ -2568,14 +2586,23 @@ impl App {
             // in the chain, so a backfilled copy of an event the TUI already has
             // is the one dropped -- but its annotations are not dropped with it,
             // since the two copies can have been annotated independently before
-            // they met here.
+            // they met here. If the duplicate carries a readable body that the
+            // kept row lacks (a late-arriving key, or a backfill that decrypted
+            // what the live pass could not), upgrade the kept row in place rather
+            // than letting an undecryptable placeholder win by arrival order.
             let mut seen: HashMap<String, usize> = HashMap::with_capacity(merged.len());
             let mut rows: Vec<Message> = Vec::with_capacity(merged.len());
-            for message in merged {
+            for mut message in merged {
                 match seen.get(&message.event_id) {
                     Some(&index) => {
-                        for reaction in message.reactions {
-                            rows[index].attach(reaction);
+                        if message.decrypted && !rows[index].decrypted {
+                            let reactions = std::mem::take(&mut rows[index].reactions);
+                            message.reactions = reactions;
+                            rows[index] = message;
+                        } else {
+                            for reaction in message.reactions {
+                                rows[index].attach(reaction);
+                            }
                         }
                     }
                     None => {
@@ -2939,7 +2966,7 @@ impl App {
                 if action == "reset" {
                     let password = parts.next().unwrap_or_default().trim();
                     if password.is_empty() {
-                        self.complain("usage: :identity reset <password>".to_string());
+                        self.complain(aura_core::i18n::t(aura_core::i18n::Msg::UsageIdentityReset).to_string());
                         self.dirty = true;
                         Effect::None
                     } else {
@@ -2948,7 +2975,7 @@ impl App {
                         }
                     }
                 } else {
-                    self.complain("usage: :identity reset <password>".to_string());
+                    self.complain(aura_core::i18n::t(aura_core::i18n::Msg::UsageIdentityReset).to_string());
                     self.dirty = true;
                     Effect::None
                 }
@@ -2994,7 +3021,7 @@ impl App {
                 let had_leave = self.pending_leave.take().is_some();
                 let had_media = self.pending_media_open.take().is_some();
                 if had_leave || had_media {
-                    self.say("cancelled".to_string());
+                    self.say(match aura_core::i18n::system_lang(){aura_core::i18n::Lang::Fr=>"annulé".to_string(), _=>"cancelled".to_string()});
                     self.dirty = true;
                 }
                 Effect::None
@@ -3030,7 +3057,7 @@ impl App {
                     name,
                     forget: false,
                 });
-                self.ask("leave? type :yes to confirm".to_string());
+                self.ask(aura_core::i18n::t(aura_core::i18n::Msg::ConfirmLeave).to_string());
                 self.dirty = true;
                 Effect::None
             }
@@ -3050,7 +3077,7 @@ impl App {
                     name,
                     forget: true,
                 });
-                self.ask("forget? type :yes to leave and erase it".to_string());
+                self.ask(aura_core::i18n::t(aura_core::i18n::Msg::ConfirmForget).to_string());
                 self.dirty = true;
                 Effect::None
             }
@@ -3249,7 +3276,7 @@ impl App {
                 // else: back out, open nothing, and say so.
                 if self.link_picker.take().is_some() {
                     self.mode = Mode::Normal;
-                    self.say("cancelled".to_string());
+                    self.say(match aura_core::i18n::system_lang(){aura_core::i18n::Lang::Fr=>"annulé".to_string(), _=>"cancelled".to_string()});
                     self.dirty = true;
                     return Effect::None;
                 }
@@ -3287,7 +3314,11 @@ impl App {
                 // gone on long enough to say so.
                 if !self.pending_joins.is_empty() {
                     let aliases = self.cancel_joins();
-                    self.say(format!("cancelled joining {}", aliases.join(", ")));
+                    let list = aliases.join(", ");
+                    self.say(match aura_core::i18n::system_lang() {
+                        aura_core::i18n::Lang::Fr => format!("annulation de la connexion à {list}"),
+                        _ => format!("cancelled joining {list}"),
+                    });
                     return Effect::CancelJoin(aliases);
                 }
                 Effect::None
@@ -3967,18 +3998,20 @@ impl App {
             return Effect::None;
         };
 
-        let body = std::mem::take(&mut self.composer);
-        self.composer_cursor = 0;
-        if body.trim().is_empty() {
+        if self.composer.trim().is_empty() {
             return Effect::None;
         }
+        let body = std::mem::take(&mut self.composer);
+        self.composer_cursor = 0;
         // Undo takes back typing, never a message: once the draft is on its way
         // to the daemon the stack has nothing left to restore it from.
         self.composer_undo.clear();
 
-        // Back to Normal on a real send only: the user is done typing and
-        // leaving the cursor in the composer would invite a second message.
+        // Back to Normal and out of the composer pane on a real send, matching
+        // `Action::Esc` so the UI never sits in a hybrid `(Composer, Normal)`
+        // state.
         self.mode = Mode::Normal;
+        self.pane = Pane::Rooms;
         match self.composer_note.take() {
             // The target room and event are the ones recorded when the edit or
             // reply started, not whichever room is selected now.
