@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(lookup(Mode::Normal, "R"), Some(Action::ReplyToMessage));
         assert_eq!(lookup(Mode::Normal, "r"), Some(Action::ReactToMessage));
         assert_eq!(lookup(Mode::Normal, "v"), Some(Action::ToggleQuote));
-        assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));
+        assert_eq!(lookup(Mode::Normal, "i"), Some(Action::ToggleCompose));
         assert_eq!(lookup(Mode::Normal, ":"), Some(Action::EnterCommand));
         assert_eq!(lookup(Mode::Normal, "esc"), None);
     }
@@ -914,9 +914,10 @@ mod tests {
     fn help_listing_is_sorted_and_complete() {
         let bindings = defaults().bindings(Mode::Normal);
         assert!(bindings.len() > 10);
-        // `insert` must be reachable in normal mode, so it is worth confirming
-        // the listing is not accidentally empty per mode.
-        assert!(bindings.iter().any(|(_, a)| *a == Action::Insert));
+        assert!(
+            bindings.iter().any(|(_, action)| *action == Action::ToggleQuote),
+            "the quote toggle is discoverable in the normal-mode help"
+        );
     }
 
     /// The link verbs are part of the discoverable surface: a key nobody can

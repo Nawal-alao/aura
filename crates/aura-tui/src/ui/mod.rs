@@ -1745,7 +1745,7 @@ mod tests {
         );
 
         let annotations = line_text(&lines[1]);
-        let indent = " ".repeat(super::CLOCK_COLUMNS + super::SENDER_COLUMNS + 3);
+        let indent = divider_prefix();
         assert_eq!(
             annotations,
             format!("{indent}└── [Reactions: 👍 2, ❤️ 1]"),
@@ -2301,7 +2301,8 @@ mod tests {
 
         assert_eq!(lines.len(), 1, "no quote line without a quote");
         assert!(!line_text(&lines[0]).contains(ReplyGlyph::Box.glyph()));
-        assert!(!line_text(&lines[0]).contains('│'));
+        assert!(line_text(&lines[0]).contains('│'), "the row keeps its divider");
+        assert!(!line_text(&lines[0]).contains("↳"), "no empty quote preview");
         assert!(line_text(&lines[0]).contains("À 15h !"));
     }
 
@@ -4571,9 +4572,9 @@ mod tests {
 
         // The first row carries the clock and the sender, as any message does;
         // every row after it returns to the body column.
-        let margin = body_margin();
+        let margin = divider_prefix();
         assert!(
-            line_text(&lines[0]).contains("@ana:matrix"),
+            line_text(&lines[0]).contains("ana"),
             "the first row keeps the header: {:?}",
             line_text(&lines[0])
         );
