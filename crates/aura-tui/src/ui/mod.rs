@@ -4892,18 +4892,19 @@ mod tests {
             "",
             &mut LinkCollection::default(),
         );
-        let quote_rows = |lines: &[Line<'static>]| {
+        let quote_rows = |lines: &[Line<'static>]| -> Vec<String> {
             lines
                 .iter()
                 .filter(|line| line_text(line).contains("│ │"))
+                .map(line_text)
                 .collect::<Vec<_>>()
         };
         let visible_quote = quote_rows(&collapsed);
         assert_eq!(visible_quote.len(), 2, "the collapsed citation is two rows");
         assert!(
-            line_text(visible_quote[1]).contains("[v]"),
+            visible_quote[1].contains("[v]"),
             "the truncation advertises its toggle: {}",
-            line_text(visible_quote[1])
+            visible_quote[1]
         );
 
         let (expanded, _, _) = render_timeline(
@@ -4926,7 +4927,7 @@ mod tests {
             "the expanded citation shows its remaining rows"
         );
         assert!(
-            line_text(expanded_quote.last().unwrap()).contains("[v]"),
+            expanded_quote.last().unwrap().contains("[v]"),
             "the expanded citation keeps a collapse affordance"
         );
     }
