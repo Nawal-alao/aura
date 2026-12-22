@@ -1780,15 +1780,14 @@ mod tests {
     }
 
     /// A reply built by this client has no fallback text on the wire; the
-    /// quote has to come from the target sitting right above it.
-    ///
-    /// The quote is a reference with no owner: it leads with the blank margin
-    /// and the arrow, and carries no clock or sender. The header -- clock and
-    /// sender -- goes with the answer on the next line.
+    /// quote has to come from the target sitting right above it. Its heading
+    /// shares a row with the clock and sender, and the answer follows below.
     #[test]
-    fn a_reply_puts_the_quote_first_and_the_header_on_the_answer() {
+    fn a_reply_puts_the_quote_and_header_before_its_answer() {
         let mut timeline = VecDeque::new();
-        timeline.push_back(row("$m1", 1, "On se voit à quelle heure ?"));
+        let mut target = row("$m1", 1, "On se voit à quelle heure ?");
+        target.sender = "@bob:matrix.org".into();
+        timeline.push_back(target);
         timeline.push_back(reply_row("$m2", 2, "À 15h devant le café !", "$m1"));
 
         let styles = Styles::new(&Theme::default());
@@ -1801,20 +1800,19 @@ mod tests {
             "the target row, a blank separator, the quote line and the answer"
         );
 
-        let indent = divider_prefix();
         let quote_line = line_text(&lines[2]);
+        let header = format!(
+            "{} {} │",
+            super::clock_label(2),
+            super::pad_to("ana", super::SENDER_COLUMNS)
+        );
         assert!(
-            quote_line.starts_with(&format!("{indent}↳ ana : ")),
-            "the compact preview follows the divider, got: {quote_line:?}"
+            quote_line.starts_with(&format!("{header} ↳ bob : ")),
+            "the compact preview shares the clock and sender row, got: {quote_line:?}"
         );
         assert!(
             quote_line.contains("On se voit à quelle heure ?"),
             "the preview keeps the quoted text, got: {quote_line}"
-        );
-        // No clock or sender header on the quote: it is a reference, not a row.
-        assert!(
-            !quote_line.contains(&super::clock_label(2)),
-            "the quote carries no clock, got: {quote_line:?}"
         );
         assert_eq!(
             lines[2]
@@ -1835,27 +1833,20 @@ mod tests {
         );
 
         let answer_line = line_text(&lines[3]);
-        assert!(
-            answer_line.starts_with(&super::clock_label(2)),
-            "the answer's first line opens with the clock, got: {answer_line:?}"
-        );
-        assert!(
-            answer_line.contains("ana"),
-            "the answer's first line names the sender, got: {answer_line}"
-        );
+        assert!(answer_line.starts_with(&divider_prefix()));
         assert!(answer_line.contains("À 15h devant le café !"));
         assert!(
             !quote_line.contains("À 15h"),
             "the answer does not share the quote's line"
         );
-
-        // The cursor covers the header line, not the quote above it.
-        let (_, cursor_line) = render_messages(&timeline, &styles, &theme, 0, Some("$m2"), "");
-        assert_eq!(
-            cursor_line,
-            Some(3),
-            "the cursor covers the line that names the writer"
+        assert!(
+            !answer_line.contains(&super::clock_label(2)),
+            "the answer body does not repeat the header"
         );
+
+        // The cursor covers the reply's combined heading and quote row.
+        let (_, cursor_line) = render_messages(&timeline, &styles, &theme, 0, Some("$m2"), "");
+        assert_eq!(cursor_line, Some(2), "the cursor covers the reply heading");
     }
 
     /// A quote that does not fit ends on an ellipsis, at the end of the second
@@ -2099,7 +2090,9 @@ mod tests {
     #[test]
     fn a_reply_is_pushed_off_the_message_above_it() {
         let mut timeline = VecDeque::new();
-        timeline.push_back(row("$m1", 1, "On se voit à quelle heure ?"));
+        let mut target = row("$m1", 1, "On se voit à quelle heure ?");
+        target.sender = "@bob:matrix.org".into();
+        timeline.push_back(target);
         timeline.push_back(reply_row("$m2", 2, "À 15h !", "$m1"));
 
         let styles = Styles::new(&Theme::default());
@@ -2137,6 +2130,8 @@ mod tests {
             line_text(&lines[0]).contains("↳ bob : à 15h"),
             "the preview uses the short author name"
         );
+        assert!(line_text(&lines[0]).starts_with(&super::clock_label(2)));
+        assert!(line_text(&lines[1]).starts_with(&divider_prefix()));
     }
 
     /// The quoted text is secondary content: brighter than the clock and the
@@ -2200,11 +2195,10 @@ mod tests {
         }
     }
 
-    /// A normal message right after a reply from the same person keeps the
-    /// usual grouping: the reply already showed the name, so the follow-up can
-    /// drop it back to the blank margin.
+    /// A reply in a same-sender run stays grouped: its quote is directly above
+    /// the answer, and neither row repeats the sender header.
     #[test]
-    fn a_normal_message_after_a_reply_keeps_grouping() {
+    fn a_reply_in_a_sender_group_omits_the_repeated_header() {
         let mut timeline = VecDeque::new();
         timeline.push_back(row("$m1", 1, "On se voit à quelle heure ?"));
         timeline.push_back(reply_row("$m2", 2, "À 15h !", "$m1"));
@@ -2225,11 +2219,20 @@ mod tests {
             &mut LinkCollection::default(),
         );
 
-        // target(0), blank(1), quote(2), answer header(3), follow-up(4).
-        // The quote is one row here: the reference line measures the room
-        // its words have, which at this width is all of them.
+        // The target, then the grouped reply's quote and body, then its
+        // follow-up. Neither reply row repeats the sender header.
         let indent = divider_prefix();
-        let follow = line_text(&lines[4]);
+        assert_eq!(lines.len(), 4);
+        let quote = line_text(&lines[1]);
+        assert!(quote.starts_with(&indent), "got: {quote:?}");
+        assert!(quote.contains("↳ ana : On se voit"));
+        assert!(!quote.contains(&super::clock_label(2)));
+        let answer = line_text(&lines[2]);
+        assert!(answer.starts_with(&indent), "got: {answer:?}");
+        assert!(answer.contains("À 15h !"));
+        assert!(!answer.contains(&super::clock_label(2)));
+
+        let follow = line_text(&lines[3]);
         assert!(follow.contains("parfait"), "got: {follow:?}");
         assert!(
             follow.starts_with(&indent),
@@ -4859,6 +4862,54 @@ mod tests {
     }
 
     #[test]
+    fn timeline_divider_is_single_foreground_rule_and_breaks_between_groups() {
+        let mut first = row("$m1", 1, &"mot ".repeat(30));
+        first.sender = "@ana:matrix.org".into();
+        let mut second = row("$m2", 2, "suite");
+        second.sender = "@ana:matrix.org".into();
+        let mut third = row("$m3", 3, "autre groupe");
+        third.sender = "@bob:matrix.org".into();
+        let timeline = VecDeque::from([first, second, third]);
+
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(50),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+
+        let blank_rows: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line_text(line).is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(blank_rows.len(), 1, "groups have one blank separator");
+        assert!(blank_rows[0] > 1, "the first message wraps");
+
+        for (index, line) in lines.iter().enumerate() {
+            let dividers: Vec<_> = line
+                .spans
+                .iter()
+                .filter(|span| span.content.as_ref() == "│")
+                .collect();
+            if blank_rows.contains(&index) {
+                assert!(dividers.is_empty(), "the rule stops at group gaps");
+            } else {
+                assert_eq!(dividers.len(), 1, "one divider on row {index}");
+                assert_eq!(dividers[0].style, styles.divider);
+                assert_eq!(dividers[0].style.bg, None, "no divider background");
+            }
+        }
+    }
+
+    #[test]
     fn colliding_short_names_show_the_full_matrix_ids() {
         let mut first = row("$m1", 1, "premier");
         first.sender = "@same:matrix.org".into();
@@ -5037,8 +5088,8 @@ mod tests {
         );
     }
 
-    /// A new calendar day opens a centred rule, and the rule sets the sender run
-    /// back to zero so the first row of the day carries its header.
+    /// A new calendar day has breathing room on both sides and resets the
+    /// sender run so the first row of the day carries its header.
     #[test]
     fn a_new_day_opens_a_separator() {
         let mut timeline = VecDeque::new();
@@ -5059,7 +5110,11 @@ mod tests {
             &mut LinkCollection::default(),
         );
 
-        let separator = line_text(&lines[1]);
+        let separator = line_text(&lines[2]);
+        assert!(
+            line_text(&lines[1]).is_empty(),
+            "a blank line precedes the date separator"
+        );
         assert!(
             separator.contains('─'),
             "a rule opens the new day: {separator:?}"
@@ -5076,11 +5131,11 @@ mod tests {
             separator.chars().count()
         );
         assert!(
-            line_text(&lines[2]).is_empty(),
-            "the new group follows the date rule after one blank row"
+            line_text(&lines[3]).is_empty(),
+            "a blank line follows the date separator"
         );
         assert!(
-            line_text(&lines[3]).contains("ana"),
+            line_text(&lines[4]).contains("ana"),
             "the first row of the day keeps its header"
         );
     }

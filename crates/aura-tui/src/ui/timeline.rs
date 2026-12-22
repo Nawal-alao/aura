@@ -396,7 +396,7 @@ fn skeleton_lines(
 
         let mut spans = vec![
             Span::raw(indent.clone()),
-            Span::styled("│", app.styles.rule),
+            Span::styled("│", app.styles.divider),
             Span::raw(" "),
         ];
         if moving {
@@ -1142,7 +1142,7 @@ pub(crate) fn render_timeline(
     };
     let continuation_prefix = vec![
         Span::raw(" ".repeat(prefix_before_rule)),
-        Span::styled("│", styles.rule),
+        Span::styled("│", styles.divider),
         Span::raw(" "),
     ];
 
@@ -1171,16 +1171,18 @@ pub(crate) fn render_timeline(
             if let Some(previous) = prev_day
                 && previous != day
             {
+                if !lines.is_empty() && !lines.last().is_some_and(is_blank_line) {
+                    lines.push(Line::from(""));
+                }
                 lines.push(date_separator(render_width, &date_label(day), styles));
+                lines.push(Line::from(""));
                 prev_sender = None;
             }
             prev_day = Some(day);
         }
 
         // A run of messages from one person, close in time, shares one header.
-        // A reply never joins a run: its quote line carries the header itself.
         let grouped = options.group_senders
-            && message.reply.is_none()
             && prev_sender == Some(message.sender.as_str())
             && message.timestamp >= prev_timestamp
             && message.timestamp - prev_timestamp <= GROUP_WINDOW;
@@ -1208,6 +1210,12 @@ pub(crate) fn render_timeline(
                 Span::styled(format!("{sender_field} "), sender_style),
             )
         };
+        let header_prefix = vec![
+            clock_span.clone(),
+            sender_span.clone(),
+            Span::styled("│", styles.divider),
+            Span::raw(" "),
+        ];
 
         let mut body_lines = if !message.decrypted {
             // Permanent-looking but actionable: a missing key is often recoverable
@@ -1247,23 +1255,17 @@ pub(crate) fn render_timeline(
             styles,
         );
 
-        // A reply opens with its reference line, which has no owner: a blank
-        // gutter the width of the clock and sender field, an arrow, then the
-        // quoted line. Nothing here names a writer, so the quote cannot be
-        // mistaken for the answer itself.
-        //
-        // It is the *answer's* heading, so it is pushed off the message above
-        // by a blank row: glued to the previous message it read as a footnote
-        // to it, and a reply answered the wrong message at a glance.
         let quote = reply_quote(message, messages);
+        let has_quote = quote.is_some();
         let starts_group = options.group_senders && !grouped;
         if !lines.is_empty()
-            && (starts_group || (!options.group_senders && quote.is_some()))
+            && (starts_group || (!options.group_senders && has_quote))
             && !lines.last().is_some_and(is_blank_line)
         {
             lines.push(Line::from(""));
         }
-        if let Some(quote) = quote {
+        let message_line_idx = lines.len();
+        if let Some(quote) = quote.as_ref() {
             let author = if quote.author == "you" {
                 quote.author.clone()
             } else {
@@ -1273,29 +1275,33 @@ pub(crate) fn render_timeline(
                     .unwrap_or_else(|| short_sender(&quote.author).to_string())
             };
             let glyph_style = styles.reply_glyph(None, options.reply_glyph_colour);
+            let prefix = if grouped {
+                continuation_prefix.as_slice()
+            } else {
+                header_prefix.as_slice()
+            };
             lines.push(reply_preview_line(
-                &quote,
+                quote,
                 &author,
                 glyph_style,
                 &options.reply_glyph,
                 styles,
                 body_width,
-                &continuation_prefix,
+                prefix,
             ));
         }
 
-        // The header -- clock and sender -- goes with the answer, on the first
-        // line of the body, never on the quote line above. A normal message
-        // lands the same way, so the two cases share one path.
-        let header_line_idx = lines.len();
+        // A reply's preview owns the header row; its answer starts in the body
+        // column below. Grouped replies omit the header just like other rows.
+        let body_line_idx = lines.len();
+        let header_line_idx = if has_quote && !grouped {
+            message_line_idx
+        } else {
+            body_line_idx
+        };
         for (index, md_line) in body_lines.into_iter().enumerate() {
-            let mut spans = if index == 0 {
-                vec![
-                    clock_span.clone(),
-                    sender_span.clone(),
-                    Span::styled("│", styles.rule),
-                    Span::raw(" "),
-                ]
+            let mut spans = if index == 0 && !has_quote {
+                header_prefix.clone()
             } else {
                 continuation_prefix.clone()
             };
@@ -1303,10 +1309,10 @@ pub(crate) fn render_timeline(
             lines.push(Line::from(spans));
         }
 
-        // The cursor highlight covers the header line -- the one that names
-        // whoever wrote the row -- not a reply's quote line above it.
-        if cursor_line.is_none() && selected && lines.len() > header_line_idx {
-            cursor_line = Some(header_line_idx);
+        // Selection starts at the first visible row for this message: its
+        // header, or a reply's combined header and quote preview.
+        if cursor_line.is_none() && selected && lines.len() > message_line_idx {
+            cursor_line = Some(message_line_idx);
         }
 
         // Inline image: the caption row was just drawn; the image takes the
@@ -1346,7 +1352,8 @@ pub(crate) fn render_timeline(
             lines.push(Line::from(spans));
         }
 
-        // Thread marker rides the header line, alongside the name it belongs to.
+        // Thread marker rides the header, or the body when the group already
+        // showed the sender.
         if message.thread_root.is_some()
             && let Some(header_line) = lines.get_mut(header_line_idx)
         {
@@ -1663,6 +1670,13 @@ mod tests {
             assert_eq!(cells[PREFIX_COLUMNS - 2].0, "│", "the divider continues");
             assert_eq!(cells[PREFIX_COLUMNS - 1].0, " ", "the body has a gutter");
             assert_eq!(cells[PREFIX_COLUMNS].0, "█", "the bar starts at the body");
+            let divider = line
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == "│")
+                .expect("one divider per row");
+            assert!(divider.style.fg.is_some(), "the divider has a quiet color");
+            assert_eq!(divider.style.bg, None, "the divider has no background");
         }
     }
 }
