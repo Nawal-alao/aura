@@ -4228,10 +4228,16 @@ mod tests {
             1,
             "rooms share one heading:\n{rendered}"
         );
+        let sidebar_rows = rendered.lines().skip(2).collect::<Vec<_>>();
         let ordered_rows = [
             "Spaces", "EspaceA", "EnfantA", "EspaceB", "Rooms", "Libre", "LibreB",
         ]
-        .map(|name| rendered.find(name).expect("row is rendered"));
+        .map(|name| {
+            sidebar_rows
+                .iter()
+                .position(|line| line.contains(name))
+                .expect("row is rendered")
+        });
         assert!(
             ordered_rows.windows(2).all(|pair| pair[0] < pair[1]),
             "headings preserve the daemon's tree order:\n{rendered}"
