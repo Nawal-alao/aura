@@ -28,6 +28,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test TUI package
+        run: cargo test --locked -p aura-matrix-tui
+
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 
