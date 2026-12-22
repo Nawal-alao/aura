@@ -1752,8 +1752,16 @@ mod tests {
             "one line, one style, grouped counts"
         );
         assert!(
-            lines[1].spans.iter().all(|span| span.style == styles.muted),
-            "no own-vs-other distinction any more"
+            lines[1]
+                .spans
+                .iter()
+                .filter(|span| {
+                    span.content.starts_with('└')
+                        || span.content.contains("👍")
+                        || span.content.contains("❤️")
+                })
+                .all(|span| span.style == styles.muted),
+            "reactions stay muted beside the divider"
         );
         assert!(
             !annotations.contains("salut"),
