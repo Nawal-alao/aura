@@ -5569,7 +5569,8 @@ mod tests {
         terminal
             .draw(|frame| draw_timeline(frame, &mut app, Rect::new(0, 0, 80, 10)))
             .unwrap();
-        let first_line = buffer_text(&terminal)
+        let rendered = buffer_text(&terminal);
+        let first_line = rendered
             .lines()
             .next()
             .expect("the timeline has a first row");
