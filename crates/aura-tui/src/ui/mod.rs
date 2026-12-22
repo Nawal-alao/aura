@@ -706,7 +706,7 @@ pub(crate) fn compact(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, ComposerNote, Connection, Effect, Message, Pane, Tone, compact};
+    use super::{App, ComposerNote, Connection, Effect, Message, Pane, Tone, compact, draw_timeline};
     use crate::keymap::{Action, Key, Mode};
     use crate::markdown::LinkDisplay;
     use crate::style::Styles;

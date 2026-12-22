@@ -287,7 +287,7 @@ mod tests {
         space.opens_block = true;
         let mut child = room("!c", "Enfant", 0, 0);
         child.depth = 1;
-        let mut libre = room("!d", "Libre", 0, 0);
+        let libre = room("!d", "Libre", 0, 0);
         let mut autre = room("!e", "Autre", 0, 0);
         let mut app = app_with(vec![space, child, libre, autre]);
 
