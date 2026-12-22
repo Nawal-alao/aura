@@ -207,7 +207,7 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
                 ("Ctrl-c", "quit"),
             ]
         }
-    } else if app.search.is_some() {
+    } else if app.search.is_some() || mode == crate::keymap::Mode::Search {
         vec![
             ("enter", "search"),
             ("tab", "complete"),
@@ -250,25 +250,42 @@ pub(super) fn draw_hint_bar(frame: &mut Frame, app: &App, area: Rect) {
         vec![
             ("enter", "send"),
             ("shift-enter", "newline"),
-            ("ctrl-u/w", "erase"),
-            ("ctrl-r", "undo"),
+            ("ctrl-u/w", "kill/delete word"),
+            ("ctrl-r/alt-y/ctrl-p", "undo/yank/paste"),
             ("esc", "normal"),
             ("Ctrl-c", "quit"),
         ]
-    } else {
+    } else if app.show_first_sync_banner {
         vec![
+            ("r", "retry sync"),
+            ("q/Ctrl-c", "quit"),
+        ]
+    } else {
+        let mut normal = vec![
             ("i", "compose"),
             ("/", "search"),
             (":", "command"),
-            ("j/k", "rooms"),
+        ];
+        if app.pane == crate::ui::Pane::Timeline {
+            normal.extend([
+                ("j/k", "messages"),
+                ("h/l", "focus panes"),
+            ]);
+        } else {
+            normal.extend([
+                ("j/k", "rooms"),
+                ("h/l", "focus panes"),
+                ("enter", "open room"),
+            ]);
+        }
+        normal.extend([
             ("?", "help"),
             // Both are real, for different reasons. `q` is the keymap binding
             // in Normal mode; Ctrl-c is handled before the keymap so it quits
-            // in every mode. The earlier bar showed only Ctrl-c, which reads
-            // as "the only way out is a control chord" -- and the preview
-            // banner already said `q`.
+            // in every mode.
             ("q/Ctrl-c", "quit"),
-        ]
+        ]);
+        normal
     };
 
     // `n` only means "next match" while a search is active to walk; on a

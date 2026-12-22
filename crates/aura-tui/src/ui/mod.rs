@@ -18,6 +18,7 @@ mod room_info;
 mod shimmer;
 mod sidebar;
 mod space;
+mod statusline;
 pub(crate) mod spinner;
 #[cfg(test)]
 pub(crate) mod test_util;
@@ -40,7 +41,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use aura_core::CreateRoom;
@@ -312,13 +313,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.refresh_search();
 
     let area = frame.area();
-    let styles = app.styles;
-
-    // Paint the whole background first, otherwise terminal padding between
-    // cells shows through as the default background and the UI looks broken on
-    // light themes.
-    let backdrop = Block::default().style(styles.background);
-    frame.render_widget(backdrop, area);
 
     // The composer's own width is what its text wraps at, and that is what its
     // height follows. The same one-cell border the composer draws is taken off
@@ -329,7 +323,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .constraints(composer::vertical_constraints(app, composer_width))
         .split(area);
 
-    draw_header(frame, app, rows[0]);
+    if app.frameless {
+        statusline::track(app);
+        statusline::draw_bufferline(frame, app, rows[0]);
+    } else {
+        draw_header(frame, app, rows[0]);
+    }
 
     // Show first-sync welcome screen instead of body when appropriate.
     if app.show_first_sync_banner {
@@ -355,7 +354,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
 
-    help::draw_hint_bar(frame, app, rows[last]);
+    // Sign-in and dialogs keep the hint bar, which lists their own keys.
+    let dialog = matches!(app.mode, Mode::Login | Mode::Create)
+        || app.show_help
+        || app.search.is_some();
+    if app.frameless && !dialog {
+        statusline::draw_lualine(frame, app, rows[last]);
+    } else {
+        help::draw_hint_bar(frame, app, rows[last]);
+    }
 
     if app.mode == Mode::Login {
         // The overlay covers the timeline; painting images under it would put
@@ -3283,38 +3290,28 @@ mod tests {
     ///
     /// A translucent terminal (compositor alpha is common under Omarchy) shows
     /// through any cell left at `Color::Reset`, so text lands on whatever blur
-    /// the window manager put behind the terminal instead of on the theme. The
-    /// backdrop paints the whole screen first, which is what makes the UI work
-    /// on such a terminal; this guards against any later widget -- most easily
-    /// the `Clear` in the help popup -- clearing a patch back to the default.
+    /// Framed panels draw no opaque interior: the terminal's transparency must
+    /// show through, including on the rooms panel. This guards against a future
+    /// change that would re-add a background fill behind the rooms list.
     #[test]
-    fn every_drawn_cell_has_an_opaque_background() {
+    fn framed_panels_are_transparent() {
         let mut app = app_with(vec![room("!a", "Ana", 3, 1)]);
-        app.show_help = true;
-        app.search = Some("h".to_string());
-
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let transparent: Vec<String> = buffer
-            .content()
-            .iter()
-            .enumerate()
-            .filter(|(_, cell)| cell.bg == ratatui::style::Color::Reset)
-            .map(|(index, cell)| format!("{index}: {:?}", cell.symbol()))
-            .collect();
-        assert!(
-            transparent.is_empty(),
-            "{} cells have no background, so a transparent terminal would \
-             show through: {}",
-            transparent.len(),
-            transparent
-                .iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+        // The rooms panel's top-left border corner must carry no background so
+        // the terminal shows through it.
+        let corner_bg = (0..buffer.area.height).find_map(|row| {
+            (0..buffer.area.width).find_map(|column| {
+                let cell = &buffer[(column, row)];
+                (cell.symbol() == "┌").then_some(cell.bg)
+            })
+        });
+        assert_eq!(
+            corner_bg,
+            Some(ratatui::style::Color::Reset),
+            "the rooms panel border must be transparent"
         );
     }
 
@@ -4206,12 +4203,12 @@ mod tests {
         let rendered = terminal.backend().to_string();
 
         assert_eq!(
-            rendered.matches("[Spaces]").count(),
+            rendered.matches("Spaces").count(),
             2,
             "each top-level space gets its own heading:\n{rendered}"
         );
         assert_eq!(
-            rendered.matches("[Rooms]").count(),
+            rendered.matches("Rooms").count(),
             1,
             "the rooms in no space share one, not one each:\n{rendered}"
         );
@@ -5566,7 +5563,11 @@ mod tests {
     /// A popup owns the window: the sidebar behind it is pulled toward the theme
     /// background, while the popup's own accent border stays at full strength.
     #[test]
-    fn a_popup_dims_the_backdrop_but_not_its_border() {
+    /// Framed panels draw no opaque interior: the terminal's transparency must
+    /// show through, including on the rooms panel, even behind a popup. The
+    /// popup's own border still carries the live accent colour.
+    #[test]
+    fn framed_panels_stay_transparent_behind_a_popup() {
         let theme = Theme::default();
         let build = || {
             let mut space = room("!s:matrix.org", "Café", 0, 0);
@@ -5580,15 +5581,9 @@ mod tests {
             super::popup_width(area),
             super::popup_max_height(area),
         );
-        // The sidebar cell to the left of and below the popup's title, clear of
-        // the centred box.
+        // A sidebar cell inside the panel, clear of its border.
         let col = 5;
         let row = popup.y + popup.height / 2;
-        let surface = Color::Rgb(theme.surface.r, theme.surface.g, theme.surface.b);
-        let scrimmed = {
-            let mixed = theme.surface.mix(theme.background, crate::style::SCRIM_MIX);
-            Color::Rgb(mixed.r, mixed.g, mixed.b)
-        };
 
         let mut plain = build();
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
@@ -5597,8 +5592,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             bg_at(&terminal, col, row),
-            Some(surface),
-            "with no popup the sidebar wears the theme surface"
+            Some(Color::Reset),
+            "with no popup the sidebar panel is transparent"
         );
 
         let mut opened = build();
@@ -5613,8 +5608,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             bg_at(&terminal, col, row),
-            Some(scrimmed),
-            "with a popup the sidebar is pulled toward the background"
+            Some(Color::Reset),
+            "with a popup the sidebar panel stays transparent"
         );
         // The popup's bottom border, nowhere near the title, keeps the accent.
         let bottom = popup.y + popup.height - 1;

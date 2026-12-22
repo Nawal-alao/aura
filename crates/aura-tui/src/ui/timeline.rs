@@ -126,16 +126,15 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
         None => "timeline".to_string(),
     };
 
-    // Frameless moves the whole panel -- chrome and all -- onto the recessed
-    // surface the other panels sit on; framed keeps it on the window
-    // background, flush with the page.
-    let (fill, body_style) = if app.frameless {
-        (crate::ui::panel::Fill::Surface, styles.surface)
+    // Frameless panels sit on a recessed surface; framed panels are transparent
+    // and flush with the page, so the terminal's transparency shows through.
+    let body_style = if app.frameless {
+        styles.surface
     } else {
-        (crate::ui::panel::Fill::Background, styles.background)
+        styles.background
     };
 
-    let inner = crate::ui::panel::draw(frame, app, area, &title, focused, fill);
+    let inner = crate::ui::panel::draw(frame, app, area, &title, focused);
 
     // Real messages when the daemon has sent any, and the room's preview
     // otherwise. The fallback matters for a TUI that attaches mid-sync: showing
@@ -216,6 +215,8 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
     let start = body.len() - window - skipped;
+    // Keep the stored offset honest so hints/overlays reflect the real view.
+    app.scrollback = skipped as u16;
 
     // The cursor's line, patched into the visible window so a selection that
     // scrolled out of view simply stops being highlighted rather than dragging
@@ -268,6 +269,22 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     frame.render_widget(Paragraph::new(visible).style(body_style), inner);
+
+    // When the reader has scrolled away from the newest messages, mark it so
+    // "where am I?" has an answer on screen and not just in muscle memory.
+    if skipped > 0 && inner.height > 0 {
+        let label = format!(" ↑ {} ", skipped);
+        let width = UnicodeWidthStr::width(label.as_str()) as u16;
+        if width < inner.width {
+            let area = Rect {
+                x: inner.x + inner.width - width,
+                y: inner.y,
+                width,
+                height: 1,
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(label, styles.muted))), area);
+        }
+    }
 
     // The links the render found become the app's, so a keypress later does not
     // have to parse the message again to learn where its links were.

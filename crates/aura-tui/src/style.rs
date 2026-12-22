@@ -190,6 +190,26 @@ pub struct Styles {
 }
 
 impl Styles {
+    /// The three lualine sections for a mode: the coloured block, the
+    /// secondary block and the filler.
+    pub(crate) fn lualine(&self, mode: crate::keymap::Mode) -> (Style, Style, Style) {
+        use crate::keymap::Mode;
+        let color = match mode {
+            Mode::Insert => self.theme.own,
+            Mode::Command => self.theme.yellow,
+            _ => self.theme.accent,
+        };
+        let a = Style::default()
+            .bg(rgb(color))
+            .fg(rgb(self.theme.background))
+            .add_modifier(Modifier::BOLD);
+        let b = Style::default().bg(rgb(self.theme.surface_alt)).fg(rgb(color));
+        let c = Style::default()
+            .bg(rgb(self.theme.surface))
+            .fg(rgb(self.theme.muted));
+        (a, b, c)
+    }
+
     pub fn new(theme: &Theme) -> Self {
         let background = Style::default()
             .bg(rgb(theme.background))
@@ -420,6 +440,7 @@ impl Styles {
             crate::keymap::Mode::Normal => self.mode_normal,
             crate::keymap::Mode::Insert => self.mode_insert,
             crate::keymap::Mode::Command => self.mode_command,
+            crate::keymap::Mode::Search => self.mode_command,
             crate::keymap::Mode::Login | crate::keymap::Mode::Create => self.mode_insert,
         }
     }
@@ -491,13 +512,27 @@ fn lift(color: Rgb, theme: &Theme, minimum: f32) -> Rgb {
     candidate
 }
 
+/// A small convenience for the lualine: take `self`'s background and
+/// `other`'s foreground, keeping `self`'s modifiers.
+pub(crate) trait StyleExt {
+    fn patch(self, other: Style) -> Style;
+}
+
+impl StyleExt for Style {
+    fn patch(self, other: Style) -> Style {
+        let bg = other.bg.or(self.bg).unwrap_or(Color::Reset);
+        let fg = other.fg.or(self.fg).unwrap_or(Color::Reset);
+        Style::default().bg(bg).fg(fg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Styles;
     use aura_theme::{Rgb, Theme};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
-    use ratatui::style::{Color, Modifier};
+    use ratatui::style::{Color, Modifier, Style};
 
     fn styles(theme: &Theme) -> Styles {
         Styles::new(theme)

@@ -264,7 +264,7 @@ impl Default for Config {
             sync_banner: true,
             sync_timeout_s: default_sync_timeout(),
             ascii_icons: false,
-            frameless: false,
+            frameless: true,
         }
     }
 }

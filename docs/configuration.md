@@ -37,7 +37,7 @@ animations = true
 sync_banner = true
 sync_timeout_s = 60
 ascii_icons = false
-frameless = false
+frameless = true
 ```
 
 | Key | Type | Default | Meaning |
@@ -59,7 +59,7 @@ frameless = false
 | `sync_banner` | bool | `true` | Show the ASCII welcome banner with sync steps on a fresh login. |
 | `sync_timeout_s` | int | `60` | How long the first sync may take before the welcome screen shows an error and a retry key. `0` = no timeout. |
 | `ascii_icons` | bool | `false` | Replace ambiguous-width symbols (emoji, ZWJ, variation selectors) with ASCII. Useful on terminals that mis-measure them. |
-| `frameless` | bool | `false` | Draw the body panels without borders, separating them by surface colour instead. Overlays keep their borders. |
+| `frameless` | bool | `true` | Draw the body panels without borders, separating them by surface colour instead. The top gains a bufferline of open rooms and the bottom a lualine (mode, room, unread count, connection state). Overlays keep their borders. `:set frameless [on|off]` toggles it live. |
 
 
 

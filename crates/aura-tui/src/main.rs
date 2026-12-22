@@ -1644,37 +1644,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    // The `/` search prompt shares `Mode::Insert` with the composer, so it must
-    // own its control keys instead of inheriting composer bindings (Ctrl-u,
-    // Ctrl-w, Ctrl-r, Ctrl-p, Alt-y, Alt-d, Alt-/, Shift-Enter, Backtab).
-    if app.search.is_some() {
-        match &translated {
-            crate::keymap::Key::Named(n) if n == "tab" => {
-                app.act(crate::keymap::Action::Complete);
-                return;
-            }
-            crate::keymap::Key::Named(n) if n == "up" => {
-                app.act(crate::keymap::Action::Up);
-                return;
-            }
-            crate::keymap::Key::Named(n) if n == "down" => {
-                app.act(crate::keymap::Action::Down);
-                return;
-            }
-            crate::keymap::Key::Named(n) if n == "enter" => {
-                app.act(crate::keymap::Action::Send);
-                return;
-            }
-            crate::keymap::Key::Named(n) if n == "esc" => {
-                app.act(crate::keymap::Action::Esc);
-                return;
-            }
-            _ => {
-                if handle_text_entry(app, &translated) {
-                    app.dirty = true;
-                }
-                return;
-            }
+    // Search prompt uses a dedicated mode/keymap, but keep text entry first so
+    // typing stays natural.
+    if app.mode == Mode::Search && app.search.is_some() {
+        if handle_text_entry(app, &translated) {
+            app.dirty = true;
+            return;
         }
     }
 
@@ -1687,9 +1662,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     // First-sync welcome screen: q quits, r retries the sync.
-    // Don't intercept keys when the composer is active (handle_text_entry
-    // already consumes them, but this is a safety net).
-    if app.show_first_sync_banner && !(app.mode == Mode::Insert && app.pane == ui::Pane::Composer) {
+    // Don't intercept keys while a text prompt/composer is active.
+    if app.show_first_sync_banner
+        && !matches!(app.mode, Mode::Insert | Mode::Search | Mode::Command | Mode::Login | Mode::Create)
+        && !app.show_help
+    {
         match &translated {
             crate::keymap::Key::Char('q') => {
                 app.should_quit = true;
@@ -1732,7 +1709,7 @@ fn active_text_slot(app: &App) -> Option<TextSlot> {
     if app.show_help && app.help_filter_mode {
         return Some(TextSlot::HelpFilter);
     }
-    if app.search.is_some() {
+    if app.mode == Mode::Search && app.search.is_some() {
         return Some(TextSlot::Search);
     }
     if app.mode == Mode::Command && app.command_line.is_some() {

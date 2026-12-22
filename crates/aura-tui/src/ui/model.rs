@@ -776,6 +776,8 @@ pub struct App {
     /// Ids rather than indexes: the list reorders on every publish, and an
     /// index would silently fold a different space after the next one.
     pub collapsed_spaces: HashSet<String>,
+    /// Rooms opened this session, shown as bufferline tabs.
+    pub buffers: Vec<String>,
     /// The list the reader picks a link from, when a message carried several.
     pub link_picker: Option<LinkPicker>,
     /// The space hierarchy the reader opened with `S`, when one is up.
@@ -1099,6 +1101,7 @@ impl App {
             connection: Connection::Connecting,
             selected_room: 0,
             collapsed_spaces: HashSet::new(),
+            buffers: Vec::new(),
             pending_prefix: None,
             link_picker: None,
             space_browser: None,
@@ -3248,26 +3251,33 @@ impl App {
                 self.should_quit = true;
                 Effect::None
             }
-            Action::Insert => {
+            Action::Insert | Action::ToggleCompose => {
                 // Entering Insert mode is the whole point of `i`: the composer
                 // takes focus *and* keys become text.
                 self.pane = Pane::Composer;
                 self.mode = Mode::Insert;
                 Effect::FocusComposer
             }
-            Action::Append | Action::NewLine => {
-                // Enter on an open composer is a newline rather than a send: the
-                // composer grows to three rows, so a paragraph is a thing a
-                // reader can type and this is how they reach it. Sending stays
-                // on Enter from Normal mode, and `:send` from the command line.
-                if self.pane == Pane::Composer {
+            Action::Append => {
+                // `a` focuses the composer but keeps the draft intact.
+                self.pane = Pane::Composer;
+                self.mode = Mode::Insert;
+                Effect::FocusComposer
+            }
+            Action::NewLine => {
+                // `o` opens the composer on a fresh line (like vim's o for input).
+                self.pane = Pane::Composer;
+                self.mode = Mode::Insert;
+                if self.pane == Pane::Composer && !self.composer.is_empty() {
+                    // keep current draft and add a line break at cursor
+                }
+                if !self.composer.is_empty() {
                     self.note_composer_edit();
                     let cursor = self.composer_cursor.min(self.composer.len());
-                    self.composer.insert(cursor, '\n');
-                    self.composer_cursor = cursor + 1;
-                } else {
-                    self.pane = Pane::Composer;
-                    self.mode = Mode::Insert;
+                    if cursor == 0 || self.composer.as_bytes().get(cursor - 1) != Some(&b'\n') {
+                        self.composer.insert(cursor, '\n');
+                        self.composer_cursor = cursor + 1;
+                    }
                 }
                 Effect::FocusComposer
             }
@@ -3486,7 +3496,7 @@ impl App {
                 Effect::None
             }
             Action::Search => {
-                self.mode = Mode::Insert;
+                self.mode = Mode::Search;
                 self.pane = Pane::Timeline;
                 // Prefill with the committed query, so `/` then a few keys
                 // refines the last search the way vim's `/` does.
@@ -3524,10 +3534,8 @@ impl App {
                 Some(room) => Effect::MarkRead(room.room_id.clone()),
                 None => Effect::None,
             },
-            // Enter on an open `/` prompt submits the search; only the
-            // composer sends. The two share a mode and a key, so the open
-            // prompt is what tells them apart.
-            Action::Send if self.search.is_some() => self.submit_search(),
+            // Search prompt submit (explicit action in Search mode/keymap).
+            Action::SubmitSearch => self.submit_search(),
             Action::SearchNext => self.jump_search(true),
             Action::SearchPrev => self.jump_search(false),
             Action::Send => self.send_composer(),
@@ -4203,6 +4211,7 @@ impl App {
             Mode::Normal => "normal",
             Mode::Insert => "insert",
             Mode::Command => "command",
+            Mode::Search => "search",
             Mode::Login => "login",
             Mode::Create => "create",
         }

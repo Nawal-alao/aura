@@ -31,6 +31,8 @@ pub enum Mode {
     Insert,
     Login,
     Command,
+    /// The `/` prompt is open: keystrokes edit the search query.
+    Search,
     /// The create-room dialog is up: keystrokes go to its fields, not the
     /// timeline behind it.
     Create,
@@ -44,6 +46,7 @@ impl Mode {
             Self::Insert => "INSERT",
             Self::Login => "LOGIN",
             Self::Command => "COMMAND",
+            Self::Search => "SEARCH",
             Self::Create => "CREATE",
         }
     }
@@ -132,6 +135,9 @@ pub enum Action {
     Yank,
     Paste,
     Undo,
+
+    // prompts
+    SubmitSearch,
 
     // message verbs (vim-flavoured, chat semantics)
     EditMessage,
@@ -222,8 +228,9 @@ impl Action {
             Self::SearchNext => "next match",
             Self::SearchPrev => "previous match",
             Self::EnterCommand => "open the command line",
-            Self::Accept => "accept",
+            Self::Accept => "run command / confirm selection",
             Self::Complete => "complete",
+            Self::SubmitSearch => "search",
             Self::ToggleHelp => "toggle help",
             Self::ToggleRoomInfo => "toggle the room info pane",
             Self::ShrinkPane => "narrow the focused pane",
@@ -321,6 +328,7 @@ impl Action {
             | Self::ToggleReaction
             | Self::Yank => Messages,
             Self::ToggleSpace => Navigation,
+            Self::ToggleCompose => Navigation,
             Self::OpenLink | Self::CopyLink => Messages,
             Self::Insert
             | Self::Append
@@ -331,9 +339,8 @@ impl Action {
             | Self::KillLine
             | Self::Paste
             | Self::Undo
-            | Self::ToggleCompose
             | Self::Accept => Composer,
-            Self::Search | Self::SearchNext | Self::SearchPrev => Search,
+            Self::Search | Self::SearchNext | Self::SearchPrev | Self::SubmitSearch => Search,
             Self::EnterCommand
             | Self::Complete
             | Self::Esc
@@ -433,6 +440,7 @@ impl Keymap {
         self.apply(Mode::Normal, &overlay.normal);
         self.apply(Mode::Insert, &overlay.insert);
         self.apply(Mode::Command, &overlay.command);
+        self.apply(Mode::Search, &overlay.search);
     }
 
     /// Every binding, for `aura keymap`.
@@ -520,6 +528,7 @@ pub fn defaults() -> Keymap {
     // `O` opens the attachment on the cursor's row with the system viewer.
     map.bind(Mode::Normal, Key::Char('O'), Action::OpenAttachment);
     map.bind(Mode::Normal, Key::Char('L'), Action::OpenLogin);
+    map.bind(Mode::Normal, Key::Char('i'), Action::ToggleCompose);
     map.bind(
         Mode::Normal,
         Key::Modified {
@@ -700,6 +709,14 @@ pub fn defaults() -> Keymap {
     map.bind(Mode::Command, Key::Named("up".into()), Action::Up);
     map.bind(Mode::Command, Key::Named("down".into()), Action::Down);
 
+    // Search prompt (`/`): same controls as command mode, but Enter submits
+    // the search instead of running a command.
+    map.bind(Mode::Search, Key::Named("esc".into()), Action::Esc);
+    map.bind(Mode::Search, Key::Named("enter".into()), Action::SubmitSearch);
+    map.bind(Mode::Search, Key::Named("tab".into()), Action::Complete);
+    map.bind(Mode::Search, Key::Named("up".into()), Action::Up);
+    map.bind(Mode::Search, Key::Named("down".into()), Action::Down);
+
     map
 }
 
@@ -711,6 +728,7 @@ pub struct KeymapConfig {
     pub normal: BTreeMapConfig,
     pub insert: BTreeMapConfig,
     pub command: BTreeMapConfig,
+    pub search: BTreeMapConfig,
 }
 
 /// Builds the defaults, then layers `path` on top.

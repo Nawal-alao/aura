@@ -118,7 +118,7 @@ Everything has a default, so the file is optional. It lives at
 theme = "auto"
 
 # Draw the body panels (room list, timeline, room info) without borders.
-frameless = false
+frameless = true
 
 # Show a link's destination domain beside its label, and pick the opener.
 link_domain_hint = true

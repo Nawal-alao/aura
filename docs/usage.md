@@ -79,6 +79,27 @@ the whole session.
 
 ## The TUI
 
+Aura draws in one of two layouts:
+
+**Framed** (borders around each panel) — the classic look, with the room list,
+timeline and room info each inside their own bordered box.
+
+**Frameless** (the default since 0.1.0+; `frameless = true`) — the body panels
+lose their borders and sit on a recessed surface, like a Neovim window layout.
+Three parts replace the old chrome:
+
+- **Bufferline** (top): one tab per room you have actually opened. `j`/`k` in
+  the room list does not open a tab — you open one only when you enter a room
+  (`Enter`). Tabs scroll sideways and never cover each other.
+- **Lualine** (bottom): the mode block (coloured, e.g. yellow in Command mode),
+  then the open room, the unread count (`🔔` + number), the connection state,
+  and `x/y` position. The right side shows the logged-in user.
+- **Neo-tree style room list**: spaces show a folder icon (`󰀠` closed / `󰀴`
+  open) and a chevron (`▶` collapsed / `▼` expanded); direct messages and group
+  rooms keep distinct glyphs; unread counts line up on the right edge; nested
+  rooms indent with `│` rails and `└╴` elbows. `:set frameless off` restores
+  borders.
+
 The mode indicator in the status bar tells you where you are. There are four
 modes:
 

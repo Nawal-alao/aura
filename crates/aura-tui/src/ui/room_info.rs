@@ -13,7 +13,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::style::Styles;
 use crate::ui::App;
-use crate::ui::panel::{self, Fill};
+use crate::ui::panel;
 
 /// Width the pane claims when open. Fixed rather than proportional: the fields
 /// are short, and a wider window should give the extra room to the messages.
@@ -37,7 +37,7 @@ pub(super) fn draw_room_info(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
     // The room info pane is never the active pane (it has no keyboard focus of
     // its own), so its chrome is always drawn unfocused.
-    let inner = panel::draw(frame, app, area, "room info", false, Fill::Surface);
+    let inner = panel::draw(frame, app, area, "room info", false);
 
     let Some(room) = app.selected() else {
         frame.render_widget(

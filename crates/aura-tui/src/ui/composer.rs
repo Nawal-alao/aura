@@ -238,18 +238,35 @@ fn draw_composer(
     if !note.is_empty() {
         title.push(Span::styled(note.clone(), styles.muted));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(if focused {
-            styles.focus_border
-        } else {
-            styles.normal_border
-        })
-        .style(styles.background)
-        .title(Line::from(title));
+    let title_line = title.clone();
+    // Frameless: the same one-cell inset, painted as a surface, no outline.
+    let block = if app.frameless {
+        Block::default()
+            .padding(ratatui::widgets::Padding::uniform(1))
+            .style(styles.surface)
+    } else {
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(if focused {
+                styles.focus_border
+            } else {
+                styles.normal_border
+            })
+            .style(styles.background)
+            .title(Line::from(title))
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if app.frameless && area.height > 0 {
+        let header = Rect {
+            x: inner.x,
+            width: inner.width,
+            height: 1,
+            ..area
+        };
+        frame.render_widget(Paragraph::new(Line::from(title_line)), header);
+    }
     if inner.width == 0 || inner.height == 0 {
         return;
     }
