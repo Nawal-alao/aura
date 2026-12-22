@@ -28,6 +28,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test reaction divider rendering
+        run: cargo test --locked -p aura-matrix-tui reactions_render_grouped_under_the_message_they_annotate
+
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 
