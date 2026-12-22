@@ -1,0 +1,42 @@
+name: Remote release build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Linux release binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Archive release binaries
+        run: tar -czf aura-linux-x86_64.tar.gz -C target/release aura aura-daemon aura-tui
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aura-linux-x86_64
+          path: aura-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
