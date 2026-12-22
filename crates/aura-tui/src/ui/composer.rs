@@ -505,6 +505,7 @@ pub(super) fn draw_suggestions(frame: &mut Frame, app: &App, area: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use super::{COMPOSER_INDENT, COMPOSER_MARKER_WIDTH};
     use crate::keymap::{Action, Mode};
     use crate::ui::model::COMPOSER_UNDO;
     use crate::ui::test_util::*;
