@@ -56,6 +56,9 @@ pub(super) fn shows_suggestions(app: &App) -> bool {
 /// being a document; past that the timeline should own the space, and the
 /// composer scrolls inside its box.
 const COMPOSER_LINES: u16 = 3;
+const COMPOSER_MARKER: &str = ">";
+const COMPOSER_MARKER_WIDTH: usize = 2;
+const COMPOSER_INDENT: &str = "  ";
 
 /// The composer's height for the text currently in it.
 ///
@@ -75,31 +78,33 @@ fn composer_height(app: &App, width: u16) -> u16 {
     (rows as u16).clamp(1, COMPOSER_LINES)
 }
 
-/// How many rows `text` occupies once wrapped at `width`, accounting for an
-/// inline `prefix` drawn before the first visual row (e.g. `reply to Ana: `).
+/// How many rows `text` occupies once wrapped at `width`, accounting for the
+/// marker and an inline note on its first visual row.
 fn wrapped_rows_with_prefix(text: &str, prefix: &str, width: usize) -> usize {
     if width == 0 {
         return 1;
     }
     let prefix_width = UnicodeWidthStr::width(prefix);
-    let first_width = width.saturating_sub(prefix_width).max(1);
+    let first_width = width
+        .saturating_sub(COMPOSER_MARKER_WIDTH + prefix_width)
+        .max(1);
+    let continuation_width = width.saturating_sub(COMPOSER_MARKER_WIDTH).max(1);
     let mut total = 0usize;
     for (line_idx, line) in text.split('\n').enumerate() {
         if line_idx == 0 {
-            total += wrap_first_line(line, first_width, width).len();
+            total += wrap_first_line(line, first_width, continuation_width).len();
         } else {
-            total += wrap_source(line, width).len();
+            total += wrap_source(line, continuation_width).len();
         }
     }
     total.max(1)
 }
 
 /// Wraps the first source line with a narrower `first_width` (to leave room for
-/// the inline `reply to ...: ` / `editing: ` prefix) and full `width` on any
-/// continuation rows.
-fn wrap_first_line(source: &str, first_width: usize, width: usize) -> Vec<Vec<char>> {
-    if first_width >= width {
-        return wrap_source(source, width);
+/// the prompt marker and inline note) and `continuation_width` on later rows.
+fn wrap_first_line(source: &str, first_width: usize, continuation_width: usize) -> Vec<Vec<char>> {
+    if first_width >= continuation_width {
+        return wrap_source(source, continuation_width);
     }
     let mut first_rows = wrap_source(source, first_width);
     let first = first_rows.remove(0);
@@ -107,7 +112,7 @@ fn wrap_first_line(source: &str, first_width: usize, width: usize) -> Vec<Vec<ch
     let rest: String = source.chars().skip(consumed_chars).collect();
     let mut out = vec![first];
     if !rest.is_empty() {
-        out.extend(wrap_source(&rest, width));
+        out.extend(wrap_source(&rest, continuation_width));
     }
     out
 }
@@ -157,7 +162,7 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
 /// Which prompt is open, and what is in it.
 ///
 /// `marker` distinguishes them: a `:` command and a `/` search are questions
-/// with their own glyph, and the composer is the only one with none.
+/// with their own glyph, while the message composer has its persistent `>`.
 fn prompt_parts(app: &App) -> (&'static str, String, usize, bool) {
     if let Some(query) = &app.search {
         ("/", query.clone(), app.search_cursor, true)
@@ -272,10 +277,12 @@ fn draw_composer(
     }
 
     // An empty draft shows a placeholder only when unfocused, so entering
-    // Insert mode clears the hint and parks the blinking cursor in the box.
+    // Insert mode clears the hint and parks the blinking cursor after `>`.
     if !focused && text.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
+                Span::styled(">", styles.accent),
+                Span::raw(" "),
                 Span::styled(note, styles.muted),
                 Span::styled("press i to write a message", styles.faint),
             ])),
@@ -286,27 +293,37 @@ fn draw_composer(
 
     let width = inner.width as usize;
     let note_width = UnicodeWidthStr::width(note.as_str());
-    let first_width = width.saturating_sub(note_width).max(1);
+    let first_width = width
+        .saturating_sub(COMPOSER_MARKER_WIDTH + note_width)
+        .max(1);
+    let continuation_width = width.saturating_sub(COMPOSER_MARKER_WIDTH).max(1);
     // The rows the draft occupies once wrapped, each tagged with the byte in
     // `text` where it begins. The offsets tie a row back to the caret: the
     // caret is a byte index, and the box has to scroll to the row holding it
-    // rather than to the last row of the draft. Row 0 reserves `note_width` so
-    // the inline `editing:` / `reply to ...:` prefix never pushes text past the
-    // border or misaligns the cursor.
+    // rather than to the last row of the draft. Row 0 reserves space for the
+    // marker and inline note so neither pushes text past the border or
+    // misaligns the cursor.
     let mut rows: Vec<Line<'static>> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     let mut at = 0usize;
     for (line, source) in text.split('\n').enumerate() {
-        let wrapped = if line == 0 && note_width > 0 {
-            wrap_first_line(source, first_width, width)
+        let wrapped = if line == 0 {
+            wrap_first_line(source, first_width, continuation_width)
         } else {
-            wrap_source(source, width)
+            wrap_source(source, continuation_width)
         };
         for (index, chars) in wrapped.into_iter().enumerate() {
             starts.push(at);
-            let mut spans: Vec<Span<'static>> = Vec::with_capacity(chars.len() + 1);
+            let first_row = line == 0 && index == 0;
+            let mut spans: Vec<Span<'static>> = Vec::with_capacity(chars.len() + 2);
+            if first_row {
+                spans.push(Span::styled(COMPOSER_MARKER, styles.accent));
+                spans.push(Span::raw(" "));
+            } else {
+                spans.push(Span::raw(COMPOSER_INDENT));
+            }
             // The note rides on the very first row of a draft, not on every one.
-            if line == 0 && index == 0 && !note.is_empty() {
+            if first_row && !note.is_empty() {
                 spans.push(Span::styled(note.clone(), styles.muted));
             }
             for ch in chars {
@@ -338,12 +355,12 @@ fn draw_composer(
 
     // Park the real cursor where the next character lands: a blinking caret is
     // the only way to know a text area is live. The column is the row's own text
-    // up to the caret (plus the inline `note` prefix on row 0), so a caret on
-    // any line -- not only the last -- lands in the right cell.
+    // up to the caret (plus the marker and inline note on row 0, or the
+    // continuation indent on later rows), so a caret on any line lands right.
     if !focused {
         return;
     }
-    let prefix_cells = if caret_row == 0 { note_width } else { 0 };
+    let prefix_cells = COMPOSER_MARKER_WIDTH + if caret_row == 0 { note_width } else { 0 };
     let cells = (prefix_cells + UnicodeWidthStr::width(&text[starts[caret_row]..caret]))
         .min(width.saturating_sub(1));
     frame.set_cursor_position((
@@ -512,8 +529,8 @@ mod tests {
         app.composer = "un".into();
         assert_eq!(super::composer_height(&app, width), 1, "a word is one row");
 
-        // Twenty cells of text at a width of twenty is two rows.
-        app.composer = "a".repeat(40);
+        // Two 18-cell rows of text fit the 20-cell box after the `> ` marker.
+        app.composer = "a".repeat(36);
         assert_eq!(
             super::composer_height(&app, width),
             2,
@@ -888,10 +905,10 @@ mod tests {
         assert_eq!(app.composer_undo.len(), 1, "and adds no step");
     }
 
-    /// Entering Insert mode clears the empty-draft placeholder and parks the
-    /// cursor in the composer so the user sees a live, blank input box.
+    /// The message marker stays visible while its placeholder is replaced by
+    /// the live composer, and the cursor starts just after the marker.
     #[test]
-    fn placeholder_disappears_when_composer_is_focused() {
+    fn composer_marker_persists_when_focused_and_cursor_starts_after_it() {
         let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
         app.pane = Pane::Composer;
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
@@ -900,17 +917,46 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         assert!(
-            buffer_text(&terminal).contains("press i to write a message"),
-            "the unfocused empty composer shows its hint"
+            buffer_text(&terminal).contains("> press i to write a message"),
+            "the unfocused composer keeps its marker before the hint"
         );
 
         app.act(Action::Insert);
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
+        let rendered = buffer_text(&terminal);
         assert!(
-            !buffer_text(&terminal).contains("press i to write a message"),
+            rendered.lines().any(|line| line.contains("> ")),
+            "the marker remains visible for an empty draft"
+        );
+        assert!(
+            !rendered.contains("press i to write a message"),
             "the placeholder disappears once Insert mode is active"
+        );
+        let pos = terminal.get_cursor_position().unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, pos.y)].symbol())
+            .collect();
+        let marker_column = row.find("> ").expect("marker is on the cursor row");
+        assert_eq!(pos.x as usize, marker_column + COMPOSER_MARKER_WIDTH);
+        assert_eq!(
+            fg_at(&terminal, marker_column as u16, pos.y),
+            app.styles.accent.fg,
+            "the prompt marker uses the accent color"
+        );
+
+        app.composer = "hello".into();
+        app.composer_cursor = app.composer.len();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            buffer_text(&terminal)
+                .lines()
+                .any(|line| line.contains("> hello")),
+            "typed text follows the persistent marker"
         );
         assert!(
             !app.focus_composer,
@@ -918,9 +964,8 @@ mod tests {
         );
     }
 
-    /// When replying or editing, the inline `note` prefix takes real columns on
-    /// row 0: both the height estimate and the wrapping must reserve those
-    /// columns, and the cursor must land after the prefix (not on top of it).
+    /// When replying or editing, the prompt marker and inline `note` take real
+    /// columns on row 0: wrapping and the cursor must reserve both.
     #[test]
     fn composer_reserves_note_width_for_wrapping_and_cursor() {
         let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
@@ -940,7 +985,7 @@ mod tests {
             "height counts the reply note prefix on row 0"
         );
 
-        // Cursor on an empty draft with a reply note sits right after `note`.
+        // Cursor on an empty draft with a reply note sits after `> ` and `note`.
         app.composer.clear();
         app.composer_cursor = 0;
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
@@ -958,8 +1003,35 @@ mod tests {
         let note_col = unicode_width::UnicodeWidthStr::width(&row_text[..note_byte]);
         assert_eq!(
             pos.x,
-            (note_col + note.len()) as u16,
+            (note_col + COMPOSER_MARKER_WIDTH + note.len()) as u16,
             "cursor must sit after the reply note prefix, not on top of it (row={row_text:?})"
+        );
+    }
+
+    #[test]
+    fn composer_continuation_lines_indent_under_the_message_text() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.act(Action::Insert);
+        app.composer = "first\nsecond".into();
+        app.composer_cursor = app.composer.len();
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.lines().any(|line| line.contains("> first")),
+            "the first line starts with the prompt marker"
+        );
+        let second = rendered
+            .lines()
+            .find(|line| line.contains("second"))
+            .expect("the second source line is visible");
+        let second_column = second.find("second").unwrap();
+        assert!(
+            second[..second_column].ends_with(COMPOSER_INDENT),
+            "continuation text aligns after the marker: {second:?}"
         );
     }
 
