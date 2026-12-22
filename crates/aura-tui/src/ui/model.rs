@@ -819,6 +819,8 @@ pub struct App {
     /// at the wrong row, and an event id is the only stable identity a message
     /// has across those changes.
     pub cursor: Option<String>,
+    /// Event id of the blockquote currently expanded with `v`, if any.
+    pub expanded_quote: Option<String>,
     /// Whether the user moved the cursor themselves, so new messages stop
     /// pulling it.
     ///
@@ -1111,6 +1113,7 @@ impl App {
             scrollback: 0,
             view_follows_cursor: false,
             cursor: None,
+            expanded_quote: None,
             cursor_pinned: false,
             timelines: HashMap::new(),
             pending_reactions: VecDeque::new(),
@@ -3603,6 +3606,7 @@ impl App {
             Action::ReplyToMessage => self.reply_to_cursor_message(false),
             Action::ReplyInThread => self.reply_to_cursor_message(true),
             Action::OpenAttachment => self.open_cursor_attachment(),
+            Action::ToggleQuote => self.toggle_quote(),
             Action::ReactToMessage => self.react_to_cursor_message(),
             // The same toggle as `r`, reachable while typing; `Backtab` is not
             // a character, so it is not eaten by text entry in Insert mode.
@@ -3765,6 +3769,27 @@ impl App {
                 Effect::None
             }
         }
+    }
+
+    pub(crate) fn toggle_quote(&mut self) -> Effect {
+        let Some((_, message)) = self.cursor_message() else {
+            self.say("no message selected — point at one with j/k, then press v");
+            return Effect::None;
+        };
+        if !crate::markdown::contains_blockquote(&message.body) {
+            self.say("no quoted passage in this message");
+            return Effect::None;
+        }
+
+        let event_id = message.event_id.clone();
+        if self.expanded_quote.as_deref() == Some(&event_id) {
+            self.expanded_quote = None;
+            self.say("quote collapsed");
+        } else {
+            self.expanded_quote = Some(event_id);
+            self.say("quote expanded");
+        }
+        Effect::None
     }
 
     /// The daemon held an attachment back because its type is risky to open

@@ -1767,6 +1767,10 @@ mod tests {
         " ".repeat(super::PREFIX_COLUMNS)
     }
 
+    fn divider_prefix() -> String {
+        format!("{}│ ", " ".repeat(super::PREFIX_COLUMNS - 2))
+    }
+
     /// A reply built by this client has no fallback text on the wire; the
     /// quote has to come from the target sitting right above it.
     ///
@@ -1789,38 +1793,33 @@ mod tests {
             "the target row, a blank separator, the quote line and the answer"
         );
 
-        let indent = body_margin();
+        let indent = divider_prefix();
         let quote_line = line_text(&lines[2]);
         assert!(
-            quote_line.starts_with(&format!("{indent}{} ", ReplyGlyph::Box.glyph())),
-            "the quote leads with the blank margin and the opening glyph, got: {quote_line:?}"
+            quote_line.starts_with(&format!("{indent}↳ ana : ")),
+            "the compact preview follows the divider, got: {quote_line:?}"
         );
         assert!(
-            quote_line.contains("@ana:matrix.org: \"On se voit à quelle heure ?\""),
-            "the quote still names who said it, got: {quote_line}"
+            quote_line.contains("On se voit à quelle heure ?"),
+            "the preview keeps the quoted text, got: {quote_line}"
         );
         // No clock or sender header on the quote: it is a reference, not a row.
         assert!(
             !quote_line.contains(&super::clock_label(2)),
             "the quote carries no clock, got: {quote_line:?}"
         );
-        // The glyph takes the quoted author's own colour, quieted toward the
-        // background; the quoted text is the theme's grey.
-        let glyph_style = styles.reply_glyph(
-            styles.sender("@ana:matrix.org").fg,
-            ReplyGlyphColour::Sender,
+        assert_eq!(
+            lines[2]
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == "↳")
+                .map(|span| span.style),
+            Some(styles.reply_glyph(None, ReplyGlyphColour::Sender)),
+            "the reply marker uses a subdued style"
         );
         assert!(
-            lines[2].spans.iter().any(|span| span.style == glyph_style),
-            "the glyph carries the quoted author's colour, quieted"
-        );
-        assert!(
-            lines[2].spans.iter().any(|span| span.style == styles.quote),
-            "the quoted text is drawn in the quote colour, not the dim grey"
-        );
-        assert!(
-            lines[2].spans.iter().any(|span| span.style == styles.quote),
-            "the quoted text is drawn in the quote colour, not the dim grey"
+            lines[2].spans.iter().any(|span| span.style == styles.muted),
+            "the author and quoted text are muted"
         );
         assert!(
             lines[1].spans.iter().all(|span| span.content.is_empty()),
@@ -1833,7 +1832,7 @@ mod tests {
             "the answer's first line opens with the clock, got: {answer_line:?}"
         );
         assert!(
-            answer_line.contains("@ana:matrix"),
+            answer_line.contains("ana"),
             "the answer's first line names the sender, got: {answer_line}"
         );
         assert!(answer_line.contains("À 15h devant le café !"));
@@ -2009,11 +2008,20 @@ mod tests {
         let theme = Theme::default();
         let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
 
-        let quieted_own = styles.reply_glyph(styles.own.fg, ReplyGlyphColour::Sender);
         assert!(
-            lines[0].spans.iter().any(|span| span.style == quieted_own),
-            "the glyph takes the own colour: {:?}",
-            lines[0].spans
+            line_text(&lines[0]).contains("↳ you : à 15h"),
+            "the preview keeps the own-message attribution: {}",
+            line_text(&lines[0])
+        );
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .filter(
+                    |span| span.content.as_ref() == " you : " || span.content.as_ref() == "à 15h",
+                )
+                .all(|span| span.style == styles.muted),
+            "author and quote are muted rather than sender-coloured"
         );
     }
 
@@ -2118,8 +2126,8 @@ mod tests {
         let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
         assert_eq!(lines.len(), 2, "quote and answer, no leading blank row");
         assert!(
-            line_text(&lines[0]).contains(&format!("{} @bob:matrix.org", ReplyGlyph::Box.glyph())),
-            "the quote leads with the opening glyph"
+            line_text(&lines[0]).contains("↳ bob : à 15h"),
+            "the preview uses the short author name"
         );
     }
 
@@ -2212,7 +2220,7 @@ mod tests {
         // target(0), blank(1), quote(2), answer header(3), follow-up(4).
         // The quote is one row here: the reference line measures the room
         // its words have, which at this width is all of them.
-        let indent = body_margin();
+        let indent = divider_prefix();
         let follow = line_text(&lines[4]);
         assert!(follow.contains("parfait"), "got: {follow:?}");
         assert!(
@@ -2240,10 +2248,7 @@ mod tests {
 
         let quote_line = line_text(&lines[2]);
         assert!(
-            quote_line.contains(&format!(
-                "{} you: \"je fais les courses\"",
-                ReplyGlyph::Box.glyph()
-            )),
+            quote_line.contains("↳ you : je fais les courses"),
             "got: {quote_line}"
         );
     }
@@ -2271,10 +2276,7 @@ mod tests {
             "quote line and answer line, no separator before a first message"
         );
         assert!(
-            line_text(&lines[0]).contains(&format!(
-                "{} @bob:matrix.org: \"On se voit à quelle heure ?\"",
-                ReplyGlyph::Box.glyph()
-            )),
+            line_text(&lines[0]).contains("↳ bob : On se voit à quelle heure ?"),
             "got: {}",
             line_text(&lines[0])
         );
@@ -4740,6 +4742,7 @@ mod tests {
             reply_glyph: ReplyGlyph::Box,
             reply_glyph_colour: ReplyGlyphColour::Sender,
             ascii_icons: false,
+            expanded_quote: None,
         }
     }
 
@@ -4769,7 +4772,7 @@ mod tests {
         );
 
         assert!(lines.len() > 1, "the body must wrap, got one line");
-        let indent = body_margin();
+        let indent = divider_prefix();
         for line in &lines[1..] {
             let text = line_text(line);
             assert!(
@@ -4803,15 +4806,193 @@ mod tests {
         );
 
         assert!(
-            line_text(&lines[0]).contains("@ana"),
+            line_text(&lines[0]).contains("ana"),
             "the first row names the sender"
         );
+        assert_eq!(lines.len(), 2, "a message group has no blank row inside it");
         let second = line_text(&lines[1]);
         assert!(second.contains("deuxieme"));
         assert!(
             !second.contains("@ana"),
             "the second row must not repeat the name: {second:?}"
         );
+    }
+
+    #[test]
+    fn a_new_sender_starts_a_group_after_one_blank_line() {
+        let mut first = row("$m1", 1, "premier");
+        first.sender = "@travis:matrix.org".into();
+        let mut second = row("$m2", 2, "suivant");
+        second.sender = "@andypiper:matrix.org".into();
+        let timeline = VecDeque::from([first, second]);
+
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(80),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+
+        assert_eq!(lines.len(), 3);
+        assert!(
+            line_text(&lines[1]).is_empty(),
+            "groups have one blank separator"
+        );
+        assert!(line_text(&lines[0]).contains("travis"));
+        assert!(line_text(&lines[2]).contains("andypiper"));
+        assert!(!line_text(&lines[0]).contains("@matrix.org"));
+    }
+
+    #[test]
+    fn colliding_short_names_show_the_full_matrix_ids() {
+        let mut first = row("$m1", 1, "premier");
+        first.sender = "@same:matrix.org".into();
+        let mut second = row("$m2", 1 + super::GROUP_WINDOW + 1, "suivant");
+        second.sender = "@same:elsewhere.org".into();
+        let timeline = VecDeque::from([first, second]);
+
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(100),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let rendered = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("@same:matrix.org"), "{rendered}");
+        assert!(rendered.contains("@same:elsewhere.org"), "{rendered}");
+    }
+
+    #[test]
+    fn citations_collapse_to_two_rows_and_can_be_expanded() {
+        let mut message = row("$quoted", 1, "");
+        message.body = "> first line\n>\n> second line\n>\n> third line".into();
+        let timeline = VecDeque::from([message]);
+        let styles = Styles::new(&Theme::default());
+
+        let (collapsed, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(80),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let quote_rows = |lines: &[Line<'static>]| {
+            lines
+                .iter()
+                .filter(|line| line_text(line).contains("│ │"))
+                .collect::<Vec<_>>()
+        };
+        let visible_quote = quote_rows(&collapsed);
+        assert_eq!(visible_quote.len(), 2, "the collapsed citation is two rows");
+        assert!(
+            line_text(visible_quote[1]).contains("[v]"),
+            "the truncation advertises its toggle: {}",
+            line_text(visible_quote[1])
+        );
+
+        let (expanded, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            RenderOptions {
+                expanded_quote: Some("$quoted"),
+                ..timeline_options(80)
+            },
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let expanded_quote = quote_rows(&expanded);
+        assert!(
+            expanded_quote.len() > 2,
+            "the expanded citation shows its remaining rows"
+        );
+        assert!(
+            line_text(expanded_quote.last().unwrap()).contains("[v]"),
+            "the expanded citation keeps a collapse affordance"
+        );
+    }
+
+    #[test]
+    fn a_literal_divider_is_not_treated_as_a_markdown_citation() {
+        let mut message = row("$literal", 1, "");
+        message.body = "│ first\n│ second\n│ third".into();
+        let timeline = VecDeque::from([message]);
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(80),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let rendered = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("first"), "{rendered}");
+        assert!(rendered.contains("second"), "{rendered}");
+        assert!(rendered.contains("third"), "{rendered}");
+        assert!(!rendered.contains("[v]"), "plain text has no quote toggle");
+    }
+
+    #[test]
+    fn v_toggles_the_selected_messages_citation() {
+        let mut app = app_with(vec![room("!a", "room", 0, 0)]);
+        let mut message = row("$quoted", 1, "");
+        message.body = "> first\n>\n> second\n>\n> third".into();
+        app.timelines.insert("!a".into(), VecDeque::from([message]));
+        app.cursor = Some("$quoted".into());
+        app.pane = Pane::Timeline;
+
+        app.act(Action::ToggleQuote);
+        assert_eq!(app.expanded_quote.as_deref(), Some("$quoted"));
+        app.act(Action::ToggleQuote);
+        assert_eq!(app.expanded_quote, None);
+    }
+
+    #[test]
+    fn timeline_rows_never_exceed_one_hundred_columns() {
+        let mut long = row("$long", 1, &"word ".repeat(120));
+        long.sender = "@very-long-collision:matrix.org".into();
+        let mut other = row("$other", 2, "another sender");
+        other.sender = "@very-long-collision:elsewhere.org".into();
+        let timeline = VecDeque::from([long, other]);
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(140),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        for line in &lines {
+            let width = UnicodeWidthStr::width(line_text(line).as_str());
+            assert!(width <= 100, "row has {width} columns: {}", line_text(line));
+        }
     }
 
     /// A gap longer than the grouping window brings the header back, so two
@@ -4837,8 +5018,12 @@ mod tests {
         );
 
         assert!(
-            line_text(&lines[1]).contains("@ana"),
+            line_text(&lines[2]).contains("ana"),
             "a row arriving after a long gap names the sender again"
+        );
+        assert!(
+            line_text(&lines[1]).is_empty(),
+            "a new group is separated by a blank row"
         );
     }
 
@@ -4881,7 +5066,11 @@ mod tests {
             separator.chars().count()
         );
         assert!(
-            line_text(&lines[2]).contains("@ana"),
+            line_text(&lines[2]).is_empty(),
+            "the new group follows the date rule after one blank row"
+        );
+        assert!(
+            line_text(&lines[3]).contains("ana"),
             "the first row of the day keeps its header"
         );
     }

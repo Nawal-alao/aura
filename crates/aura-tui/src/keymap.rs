@@ -146,6 +146,7 @@ pub enum Action {
     ReplyToMessage,
     ReplyInThread,
     OpenAttachment,
+    ToggleQuote,
     ToggleReaction,
     MarkRead,
 
@@ -222,6 +223,7 @@ impl Action {
             Self::ReplyToMessage => "reply",
             Self::ReplyInThread => "reply in thread",
             Self::OpenAttachment => "open attachment",
+            Self::ToggleQuote => "expand or collapse quote",
             Self::ToggleReaction => "toggle your reaction",
             Self::MarkRead => "mark the room read",
             Self::Search => "search the timeline",
@@ -323,6 +325,7 @@ impl Action {
             | Self::ReplyToMessage
             | Self::ReplyInThread
             | Self::OpenAttachment
+            | Self::ToggleQuote
             | Self::EditMessage
             | Self::DeleteMessage
             | Self::ToggleReaction
@@ -525,6 +528,7 @@ pub fn defaults() -> Keymap {
     // `t` starts (or continues) a thread on the message under the cursor, next
     // to the flat `R` reply so the two answers are one keystroke apart.
     map.bind(Mode::Normal, Key::Char('t'), Action::ReplyInThread);
+    map.bind(Mode::Normal, Key::Char('v'), Action::ToggleQuote);
     // `O` opens the attachment on the cursor's row with the system viewer.
     map.bind(Mode::Normal, Key::Char('O'), Action::OpenAttachment);
     map.bind(Mode::Normal, Key::Char('L'), Action::OpenLogin);
@@ -782,6 +786,7 @@ mod tests {
         assert_eq!(lookup(Mode::Normal, "pagedown"), Some(Action::PageDown));
         assert_eq!(lookup(Mode::Normal, "R"), Some(Action::ReplyToMessage));
         assert_eq!(lookup(Mode::Normal, "r"), Some(Action::ReactToMessage));
+        assert_eq!(lookup(Mode::Normal, "v"), Some(Action::ToggleQuote));
         assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));
         assert_eq!(lookup(Mode::Normal, ":"), Some(Action::EnterCommand));
         assert_eq!(lookup(Mode::Normal, "esc"), None);
