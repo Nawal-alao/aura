@@ -227,7 +227,7 @@ pub fn summarise(facts: Vec<RoomFacts>) -> Vec<RoomSummary> {
         })
     });
 
-    let mut selected = Vec::with_capacity(MAX_ROOMS);
+    let mut selected: Vec<usize> = Vec::with_capacity(MAX_ROOMS);
     let mut selected_ids = HashSet::with_capacity(MAX_ROOMS);
     let mut selected_candidates = HashSet::with_capacity(MAX_ROOMS);
     let mut required_parent_ids = HashSet::new();
