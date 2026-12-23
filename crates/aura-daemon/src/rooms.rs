@@ -82,11 +82,16 @@ pub struct RoomFacts {
     /// The room is an `m.space` container: a heading in the sidebar, not a
     /// place people talk.
     pub is_space: bool,
+    /// The room is a synthetic parent row the reader has not joined.
+    pub unjoined: bool,
     /// Parent spaces, best candidate first: the room's own verified
     /// [`m.space.parent`](https://spec.matrix.org/v1.8/client-server-api/#mspaceparent)
     /// edges first (see [`verified_parents`]), then a fallback filled from the
     /// spaces' `m.space.child` lists (see [`apply_child_edges`]).
     pub parents: Vec<String>,
+    /// Parent ids declared by this room for which the reader is not a member,
+    /// so the SDK cannot verify the other side of the relationship.
+    pub unjoined_parents: Vec<String>,
 }
 
 impl RoomFacts {
@@ -165,6 +170,7 @@ impl RoomFacts {
             encrypted: self.encrypted,
             join_rule: self.join_rule.clone().unwrap_or_default(),
             is_space: self.is_space,
+            unjoined: self.unjoined,
             // Only parents that survived the cap have a name in `names`; a
             // parent the sidebar never drew is dropped here too, so the info
             // pane cannot name a space the room list does not show.
@@ -186,15 +192,26 @@ impl RoomFacts {
 /// Left rooms are dropped entirely: a room the user has left should not reappear
 /// in the room list, and the SDK keeps it around for a while.
 ///
-/// The cap runs before the tree is built on purpose: which rooms make the list
-/// is a relevance question (mentions, unread, recency) and must not change just
-/// because a space happened to group them. Nesting then only arranges the
-/// survivors, and a room whose parent was culled is promoted to top level
-/// rather than left dangling under a heading that is not there.
+/// The cap starts with the existing relevance order (mentions, unread, recency).
+/// A space needed by a selected child is retained as structural context; if
+/// that would exceed the cap, the least-relevant unprotected room is displaced.
+/// A room whose parent is unavailable is promoted to the root rather than left
+/// dangling under a heading that is not there.
 pub fn summarise(facts: Vec<RoomFacts>) -> Vec<RoomSummary> {
-    let mut kept: Vec<RoomFacts> = facts.into_iter().filter(|facts| !facts.left).collect();
-
-    kept.sort_by(|a, b| {
+    let facts: Vec<RoomFacts> = facts.into_iter().filter(|facts| !facts.left).collect();
+    let by_id: HashMap<&str, usize> = facts
+        .iter()
+        .enumerate()
+        .map(|(index, fact)| (fact.room_id.as_str(), index))
+        .collect();
+    let mut candidates: Vec<usize> = facts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, fact)| (!fact.unjoined).then_some(index))
+        .collect();
+    candidates.sort_by(|left, right| {
+        let a = &facts[*left];
+        let b = &facts[*right];
         // Mute first, before mentions. A user who muted a room has already said
         // "don't interrupt me for this", and a loud muted room sitting above an
         // active DM makes the whole list untrustworthy. The room stays visible
@@ -210,8 +227,109 @@ pub fn summarise(facts: Vec<RoomFacts>) -> Vec<RoomSummary> {
         })
     });
 
-    kept.truncate(MAX_ROOMS);
-    nest(&kept)
+    let mut selected = Vec::with_capacity(MAX_ROOMS);
+    let mut selected_ids = HashSet::with_capacity(MAX_ROOMS);
+    let mut selected_candidates = HashSet::with_capacity(MAX_ROOMS);
+    let mut required_parent_ids = HashSet::new();
+    for candidate in candidates {
+        let candidate_id = facts[candidate].room_id.clone();
+        if selected_candidates.contains(&candidate_id) {
+            continue;
+        }
+
+        let ancestors = parent_chain(candidate, &facts, &by_id);
+        if selected_ids.contains(&candidate_id) {
+            selected_candidates.insert(candidate_id);
+            required_parent_ids.extend(ancestors.iter().map(|index| facts[*index].room_id.clone()));
+            continue;
+        }
+
+        let ancestor_ids: HashSet<&str> = ancestors
+            .iter()
+            .map(|index| facts[*index].room_id.as_str())
+            .collect();
+        let mut missing: Vec<usize> = ancestors
+            .iter()
+            .copied()
+            .filter(|index| !selected_ids.contains(&facts[*index].room_id))
+            .collect();
+
+        while selected.len() + missing.len() + 1 > MAX_ROOMS {
+            let Some(evict) = selected.iter().rposition(|index| {
+                let room_id = facts[*index].room_id.as_str();
+                selected_candidates.contains(room_id)
+                    && !required_parent_ids.contains(room_id)
+                    && !ancestor_ids.contains(room_id)
+            }) else {
+                break;
+            };
+            let evicted_id = facts[selected.remove(evict)].room_id.clone();
+            selected_ids.remove(&evicted_id);
+            selected_candidates.remove(&evicted_id);
+
+            required_parent_ids.clear();
+            for room_id in &selected_candidates {
+                if let Some(index) = by_id.get(room_id.as_str()) {
+                    required_parent_ids.extend(
+                        parent_chain(*index, &facts, &by_id)
+                            .into_iter()
+                            .map(|parent| facts[parent].room_id.clone()),
+                    );
+                }
+            }
+            selected.retain(|index| {
+                selected_candidates.contains(&facts[*index].room_id)
+                    || required_parent_ids.contains(&facts[*index].room_id)
+            });
+            selected_ids = selected
+                .iter()
+                .map(|index| facts[*index].room_id.clone())
+                .collect();
+            missing = ancestors
+                .iter()
+                .copied()
+                .filter(|index| !selected_ids.contains(&facts[*index].room_id))
+                .collect();
+        }
+
+        if selected.len() + missing.len() + 1 > MAX_ROOMS {
+            continue;
+        }
+        for parent in missing.into_iter().rev() {
+            selected_ids.insert(facts[parent].room_id.clone());
+            selected.push(parent);
+        }
+        selected_ids.insert(candidate_id.clone());
+        selected_candidates.insert(candidate_id);
+        required_parent_ids.extend(ancestors.iter().map(|index| facts[*index].room_id.clone()));
+        selected.push(candidate);
+    }
+
+    nest(
+        &selected
+            .into_iter()
+            .map(|index| facts[index].clone())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn parent_chain(index: usize, facts: &[RoomFacts], by_id: &HashMap<&str, usize>) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::from([facts[index].room_id.as_str()]);
+    let mut current = index;
+    while let Some(parent) = facts[current]
+        .parents
+        .iter()
+        .find_map(|parent| by_id.get(parent.as_str()).copied())
+    {
+        let parent_fact = &facts[parent];
+        if !parent_fact.is_space || !visited.insert(parent_fact.room_id.as_str()) {
+            break;
+        }
+        chain.push(parent);
+        current = parent;
+    }
+    chain
 }
 
 /// The first verified parent of `facts` that survived the cap, if any.
@@ -559,6 +677,8 @@ pub async fn collect_facts(room: &Room, activity: &Activity) -> RoomFacts {
         _ => (None, remembered_activity),
     };
 
+    let (parents, unjoined_parents) = verified_parents(room).await;
+
     RoomFacts {
         room_id,
         name: room.name(),
@@ -581,7 +701,9 @@ pub async fn collect_facts(room: &Room, activity: &Activity) -> RoomFacts {
         encrypted: room.encryption_state().is_encrypted(),
         join_rule: join_rule_label(room),
         is_space: room.is_space(),
-        parents: verified_parents(room).await,
+        unjoined: false,
+        parents,
+        unjoined_parents,
     }
 }
 
@@ -606,20 +728,19 @@ fn join_rule_label(room: &Room) -> Option<String> {
     Some(label.to_string())
 }
 
-/// The spaces this room should sit under, best candidate first.
+/// The spaces this room should sit under, separated by whether the SDK could
+/// verify membership and the other side of the relationship.
 ///
-/// The SDK implements the spec's verification for us: a parent counts only
-/// when it names this room as a child (`m.space.child`), or when the author of
-/// the `m.space.parent` event had the power to write that child edge. A parent
-/// that fails both checks is dropped -- a stray `m.space.parent` must not be
-/// able to park someone else's room inside a space they control the look of.
+/// An `Unverifiable` parent is retained as metadata-only. An `Illegitimate`
+/// relationship is still rejected, so a stray event cannot silently refile a
+/// room under a space its sender cannot control.
 ///
 /// Verified relationships rank above power-backed ones, and each tier sorts by
 /// room id: the SDK returns parents "in no particular order", and a sidebar
 /// that reshuffles between publishes would throw the user's selection around.
 /// (The spec's canonical-parent tie-break is not exposed by the SDK;
 /// alphabetical is at least stable.)
-async fn verified_parents(room: &Room) -> Vec<String> {
+async fn verified_parents(room: &Room) -> (Vec<String>, Vec<String>) {
     let stream = match room.parent_spaces().await {
         Ok(stream) => stream,
         Err(error) => {
@@ -628,13 +749,14 @@ async fn verified_parents(room: &Room) -> Vec<String> {
                 room_id = %room.room_id(),
                 "could not read m.space.parent"
             );
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
     };
     tokio::pin!(stream);
 
     let mut verified = Vec::new();
     let mut power_backed = Vec::new();
+    let mut unverified = Vec::new();
     while let Some(result) = stream.next().await {
         match result {
             Ok(ParentSpace::Reciprocal(parent)) => {
@@ -643,11 +765,10 @@ async fn verified_parents(room: &Room) -> Vec<String> {
             Ok(ParentSpace::WithPowerlevel(parent)) => {
                 power_backed.push(parent.room_id().to_string());
             }
-            // Illegitimate: the parent does not list this room and the edge's
-            // author could not have made it. Unverifiable: we are not in the
-            // parent, so there is nothing to check against -- and a room we
-            // are not in cannot appear in our sidebar anyway.
-            Ok(ParentSpace::Illegitimate(_)) | Ok(ParentSpace::Unverifiable(_)) => {}
+            Ok(ParentSpace::Unverifiable(parent)) => {
+                unverified.push(parent.to_string());
+            }
+            Ok(ParentSpace::Illegitimate(_)) => {}
             Err(error) => {
                 tracing::warn!(%error, room_id = %room.room_id(), "could not verify a parent space");
             }
@@ -657,7 +778,28 @@ async fn verified_parents(room: &Room) -> Vec<String> {
     verified.sort();
     power_backed.sort();
     verified.extend(power_backed);
-    verified
+    unverified.sort();
+    (verified, unverified)
+}
+
+/// Resolves an unjoined parent's display name through the homeserver summary.
+///
+/// A room id is not a useful fallback label here: if the server does not reveal
+/// a name or canonical alias, the child stays in the root Rooms section.
+pub async fn unjoined_parent_name(
+    client: &Client,
+    room_id: &str,
+) -> anyhow::Result<Option<String>> {
+    use matrix_sdk::ruma::RoomOrAliasId;
+
+    let target = <&RoomOrAliasId>::try_from(room_id)
+        .map_err(|error| anyhow::anyhow!("{room_id} is not a room id: {error}"))?;
+    let summary = client.get_room_preview(target, Vec::new()).await?;
+    Ok(summary
+        .name
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| summary.canonical_alias.as_ref().map(ToString::to_string))
+        .filter(|name| !name.trim().is_empty()))
 }
 
 /// Every `m.space.child` edge in the account's rooms: child id -> space id.
@@ -725,6 +867,65 @@ pub fn apply_child_edges(facts: &mut [RoomFacts], edges: &HashMap<String, String
     }
 }
 
+/// Adds a synthetic row only when an unjoined parent's server metadata exposed
+/// a readable name. Otherwise the child remains in the Rooms section.
+pub fn add_unjoined_parent_spaces(
+    facts: &mut Vec<RoomFacts>,
+    parent_names: &HashMap<String, Option<String>>,
+) {
+    let known: HashMap<String, bool> = facts
+        .iter()
+        .map(|fact| (fact.room_id.clone(), fact.is_space))
+        .collect();
+    let mut synthetic = HashMap::new();
+
+    for child in facts.iter_mut().filter(|fact| !fact.unjoined) {
+        for parent_id in &child.unjoined_parents {
+            match known.get(parent_id) {
+                Some(true) => {
+                    if !child.parents.contains(parent_id) {
+                        child.parents.push(parent_id.clone());
+                    }
+                    continue;
+                }
+                Some(false) => continue,
+                None => {}
+            }
+
+            let Some(Some(name)) = parent_names.get(parent_id) else {
+                continue;
+            };
+            if !child.parents.contains(parent_id) {
+                child.parents.push(parent_id.clone());
+            }
+            synthetic
+                .entry(parent_id.clone())
+                .or_insert_with(|| RoomFacts {
+                    room_id: parent_id.clone(),
+                    name: Some(name.clone()),
+                    heroes: Vec::new(),
+                    left: false,
+                    muted: false,
+                    joined_members: 0,
+                    unread_messages: 0,
+                    unread_notifications: 0,
+                    mentions: 0,
+                    last_activity: 0,
+                    preview: None,
+                    topic: None,
+                    encrypted: false,
+                    join_rule: None,
+                    is_space: true,
+                    unjoined: true,
+                    parents: Vec::new(),
+                    unjoined_parents: Vec::new(),
+                });
+        }
+    }
+
+    facts.extend(synthetic.into_values());
+}
+
 /// Tracks the last activity timestamp per room across syncs.
 ///
 /// The SDK does not expose a "last message" timestamp on [`matrix_sdk::Room`],
@@ -768,8 +969,9 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::{
-        Activity, MAX_ROOMS, PREVIEW_CHARS, RoomFacts, apply_child_edges, build_status,
-        clear_room_counts, label_heroes, nest, summarise, truncate,
+        Activity, MAX_ROOMS, PREVIEW_CHARS, RoomFacts, add_unjoined_parent_spaces,
+        apply_child_edges, build_status, clear_room_counts, label_heroes, nest, summarise,
+        truncate,
     };
     use aura_core::{Phase, RoomCounts, RoomKind, RoomSummary, Status, SyncStep};
     use matrix_sdk::ruma::OwnedUserId;
@@ -792,7 +994,9 @@ mod tests {
             encrypted: false,
             join_rule: None,
             is_space: false,
+            unjoined: false,
             parents: Vec::new(),
+            unjoined_parents: Vec::new(),
         }
     }
 
@@ -898,6 +1102,100 @@ mod tests {
         // A root is the last of nothing, so it always ends its own (empty)
         // sibling set.
         assert!(last("!space:matrix.org"));
+    }
+
+    #[test]
+    fn a_named_unjoined_parent_is_synthesized_and_kept_out_of_joined_rooms() {
+        let parent_id = "!parent:matrix.org";
+        let mut child = facts("!child:matrix.org", 0);
+        child.unjoined_parents = vec![parent_id.to_string()];
+        let mut facts = vec![child];
+        add_unjoined_parent_spaces(
+            &mut facts,
+            &HashMap::from([(parent_id.to_string(), Some("Grand salon".to_string()))]),
+        );
+
+        assert_eq!(facts.len(), 2);
+        let parent = facts
+            .iter()
+            .find(|fact| fact.room_id == parent_id)
+            .expect("the accessible parent is included");
+        assert!(parent.is_space);
+        assert!(parent.unjoined, "the synthetic row is never a joined space");
+
+        let rooms = summarise(facts);
+        let parent = rooms
+            .iter()
+            .find(|room| room.room_id == parent_id)
+            .expect("the parent survives as a visible row");
+        let child = rooms
+            .iter()
+            .find(|room| room.room_id == "!child:matrix.org")
+            .expect("the joined child remains visible");
+        assert_eq!(parent.name, "Grand salon");
+        assert!(parent.unjoined);
+        assert_eq!(child.depth, 1, "the joined child sits beneath the parent");
+        assert_eq!(child.spaces, ["Grand salon"]);
+    }
+
+    #[test]
+    fn an_unreadable_parent_does_not_move_its_child_out_of_rooms() {
+        let parent_id = "!private:matrix.org";
+        let mut child = facts("!child:matrix.org", 0);
+        child.unjoined_parents = vec![parent_id.to_string()];
+        let mut facts = vec![child];
+        add_unjoined_parent_spaces(&mut facts, &HashMap::from([(parent_id.to_string(), None)]));
+
+        let rooms = summarise(facts);
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].room_id, "!child:matrix.org");
+        assert_eq!(rooms[0].depth, 0);
+    }
+
+    #[test]
+    fn a_joined_parent_remains_a_verified_space() {
+        let parent_id = "!parent:matrix.org";
+        let mut parent = as_space(parent_id);
+        parent.name = Some("Joined".to_string());
+        let mut child = facts("!child:matrix.org", 0);
+        child.unjoined_parents = vec![parent_id.to_string()];
+        let mut facts = vec![parent, child];
+        add_unjoined_parent_spaces(&mut facts, &HashMap::new());
+
+        assert_eq!(facts.len(), 2, "no synthetic duplicate is created");
+        let rooms = summarise(facts);
+        let parent = rooms.iter().find(|room| room.room_id == parent_id).unwrap();
+        assert!(parent.is_space);
+        assert!(!parent.unjoined);
+    }
+
+    #[test]
+    fn a_parent_needed_by_a_child_is_reserved_within_the_room_cap() {
+        let parent_id = "!parent:matrix.org";
+        let mut child = facts("!child:matrix.org", MAX_ROOMS as u64);
+        child.unjoined_parents = vec![parent_id.to_string()];
+        let mut all = vec![child];
+        all.extend(
+            (0..MAX_ROOMS - 1)
+                .map(|index| facts(&format!("!room{index}:matrix.org"), index as u64)),
+        );
+        add_unjoined_parent_spaces(
+            &mut all,
+            &HashMap::from([(parent_id.to_string(), Some("Grand salon".to_string()))]),
+        );
+
+        let rooms = summarise(all);
+        assert_eq!(rooms.len(), MAX_ROOMS);
+        let parent = rooms
+            .iter()
+            .find(|room| room.room_id == parent_id)
+            .expect("the structural parent is reserved");
+        assert!(parent.unjoined);
+        let child = rooms
+            .iter()
+            .find(|room| room.room_id == "!child:matrix.org")
+            .expect("the selected child remains in the list");
+        assert_eq!(child.depth, 1);
     }
 
     /// The vertical rail of a tree. A nested row has to know whether an uncle

@@ -47,7 +47,7 @@ pub enum Connection {
 }
 
 /// How far PageUp/PageDown move, in lines.
-pub(crate) const PAGE: u16 = 10;
+pub(crate) const PAGE: usize = 10;
 
 /// How long a plain confirmation stays on the bottom line.
 ///
@@ -95,6 +95,11 @@ impl PendingJoin {
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSpaceJoin {
+    pub room_id: String,
 }
 
 /// How long a room may take to answer before the skeleton shows.
@@ -793,6 +798,10 @@ pub struct App {
     /// reuses this, carrying `forget: true` so the same `:yes` also erases the
     /// room.
     pub pending_leave: Option<PendingLeave>,
+    /// A nonjoined parent space waiting for explicit `:yes` confirmation.
+    pub pending_space_join: Option<PendingSpaceJoin>,
+    /// Confirmed parent-space joins, which must not navigate to a timeline.
+    pub space_joins_in_progress: HashSet<String>,
     /// The create dialog, when one is up.
     pub create: Option<CreateForm>,
     /// An attachment the daemon would not open without a word, as
@@ -809,7 +818,7 @@ pub struct App {
     /// is deliberately single-key.
     pub pending_prefix: Option<char>,
     /// Scroll offset from the bottom, 0 meaning "pinned to the newest message".
-    pub scrollback: u16,
+    pub scrollback: usize,
     /// Latched by a cursor motion and consumed by the render pass, which is the
     /// only place the window height is known. When it is set and the cursor
     /// lands outside the visible window, the view re-anchors on it.
@@ -1114,6 +1123,8 @@ impl App {
             link_picker: None,
             space_browser: None,
             pending_leave: None,
+            pending_space_join: None,
+            space_joins_in_progress: HashSet::new(),
             create: None,
             pending_media_open: None,
             scrollback: 0,
@@ -1712,6 +1723,9 @@ impl App {
                 .space_browser
                 .as_ref()
                 .is_some_and(|browser| browser.preview.is_some()),
+            Action::JoinUnjoinedSpace => self
+                .selected()
+                .is_some_and(|room| room.is_space && room.unjoined),
             _ => true,
         }
     }
@@ -2765,6 +2779,9 @@ impl App {
         if room.is_space {
             return;
         }
+        if step < 0 && self.older_loads.contains(&room.room_id) {
+            return;
+        }
         let Some(timeline) = self.timelines.get(&room.room_id) else {
             return;
         };
@@ -3062,33 +3079,36 @@ impl App {
             }
             "logout" => Effect::Logout,
             "yes" => {
-                // The second half of a `:leave`, a `:forget` or a risky
-                // attachment open. Anything else cancels, so the confirmation is
-                // not a trap.
+                // Anything other than an explicit pending operation is not
+                // confirmed, so a stale prompt cannot trigger an action.
                 match self.pending_leave.take() {
                     Some(pending) => Effect::Leave {
                         room_id: pending.room_id,
                         name: pending.name,
                         forget: pending.forget,
                     },
-                    None => match self.pending_media_open.take() {
-                        Some((mxc_uri, file_name)) => Effect::OpenMedia {
-                            mxc_uri,
-                            file_name,
-                            force: true,
+                    None => match self.pending_space_join.take() {
+                        Some(pending) => Effect::JoinSpace(pending.room_id),
+                        None => match self.pending_media_open.take() {
+                            Some((mxc_uri, file_name)) => Effect::OpenMedia {
+                                mxc_uri,
+                                file_name,
+                                force: true,
+                            },
+                            None => {
+                                self.complain("nothing to confirm".to_string());
+                                self.dirty = true;
+                                Effect::None
+                            }
                         },
-                        None => {
-                            self.complain("nothing to confirm".to_string());
-                            self.dirty = true;
-                            Effect::None
-                        }
                     },
                 }
             }
             "no" => {
                 let had_leave = self.pending_leave.take().is_some();
+                let had_space = self.pending_space_join.take().is_some();
                 let had_media = self.pending_media_open.take().is_some();
-                if had_leave || had_media {
+                if had_leave || had_space || had_media {
                     self.say(match aura_core::i18n::system_lang(){aura_core::i18n::Lang::Fr=>"annulé".to_string(), _=>"cancelled".to_string()});
                     self.dirty = true;
                 }
@@ -3125,6 +3145,8 @@ impl App {
                     name,
                     forget: false,
                 });
+                self.pending_space_join = None;
+                self.pending_media_open = None;
                 self.ask(aura_core::i18n::t(aura_core::i18n::Msg::ConfirmLeave).to_string());
                 self.dirty = true;
                 Effect::None
@@ -3145,6 +3167,8 @@ impl App {
                     name,
                     forget: true,
                 });
+                self.pending_space_join = None;
+                self.pending_media_open = None;
                 self.ask(aura_core::i18n::t(aura_core::i18n::Msg::ConfirmForget).to_string());
                 self.dirty = true;
                 Effect::None
@@ -3507,6 +3531,38 @@ impl App {
                 self.open_space_browser(&room.room_id, &room.name);
                 Effect::BrowseSpace(room.room_id)
             }
+            Action::JoinUnjoinedSpace => {
+                let Some(room) = self
+                    .selected()
+                    .filter(|room| room.is_space && room.unjoined)
+                    .cloned()
+                else {
+                    self.complain("selected row is not an unjoined space".to_string());
+                    self.dirty = true;
+                    return Effect::None;
+                };
+                self.pending_leave = None;
+                self.pending_media_open = None;
+                self.pending_space_join = Some(PendingSpaceJoin {
+                    room_id: room.room_id,
+                });
+                let question = match aura_core::i18n::system_lang() {
+                    aura_core::i18n::Lang::Fr => {
+                        format!(
+                            "rejoindre l’espace « {} » ? tape :yes pour confirmer (:no annule)",
+                            room.name
+                        )
+                    }
+                    aura_core::i18n::Lang::En => {
+                        format!(
+                            "join space \"{}\"? type :yes to confirm (:no cancels)",
+                            room.name
+                        )
+                    }
+                };
+                self.ask(question);
+                Effect::None
+            }
             // A link under the cursor is acted on, not the message: with one
             // link the verb applies straight away, with several the reader
             // picks one off a short list. Both paths end in an `Effect`, so the
@@ -3642,7 +3698,7 @@ impl App {
             Action::Top => {
                 // `g` jumps to the oldest message we hold, and asks for the page
                 // before it: the reader clearly wants the start of the room.
-                self.scrollback = u16::MAX;
+                self.scrollback = usize::MAX;
                 if self.pane == Pane::Timeline {
                     self.move_cursor_to_first();
                     self.wants_older = true;
@@ -3856,6 +3912,8 @@ impl App {
             || "this attachment".to_string(),
             |name| format!("\"{name}\""),
         );
+        self.pending_leave = None;
+        self.pending_space_join = None;
         self.pending_media_open = Some((mxc_uri, file_name));
         self.ask(format!(
             "{label} can run or render as a document — type :yes to open it anyway"

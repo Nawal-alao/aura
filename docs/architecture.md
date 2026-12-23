@@ -129,7 +129,7 @@ directory beside the state when `XDG_RUNTIME_DIR` is unset).
 | `reaction` | An annotation folded into the row it targets. |
 | `verification-started` / `-emoji` / `-done` / `-cancelled` | SAS flow progress. |
 | `history` / `history-failed` | A room's recent messages / a failure. |
-| `history-page` | Older messages, plus whether more exist. |
+| `history-page` / `history-page-failed` | Older messages and whether more exist / a retryable page-fetch failure. |
 | `space-hierarchy` / `space-hierarchy-failed` | A space's rooms / a failure. |
 | `room-preview` / `room-preview-failed` | A room description / a failure. |
 | `media-ready` / `media-failed` | An attachment's path / a failure. |

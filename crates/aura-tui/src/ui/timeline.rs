@@ -119,13 +119,15 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let panel_title = (!app.frameless).then_some(title.as_str());
     let mut inner = crate::ui::panel::draw(frame, app, area, panel_title, focused);
 
-    if app.selected().is_some_and(|room| room.is_space) {
+    if let Some(room) = app.selected().filter(|room| room.is_space) {
         app.links.clear();
         app.image_placements.clear();
-        frame.render_widget(
-            Paragraph::new("Entrée : plier/déplier · S : parcourir").style(styles.faint),
-            inner,
-        );
+        let hint = if room.unjoined {
+            "Entrée : plier/déplier · S : parcourir · U : rejoindre"
+        } else {
+            "Entrée : plier/déplier · S : parcourir"
+        };
+        frame.render_widget(Paragraph::new(hint).style(styles.faint), inner);
         return;
     }
 
@@ -236,7 +238,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     // A pane shorter than its own content still has to draw something, so the
     // window start is clamped rather than allowed to underflow.
     let window = body.len().min(available);
-    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let skipped = app.scrollback.min(body.len().saturating_sub(window));
     let start = body.len() - window - skipped;
 
     // A motion can leave the cursor outside the window: a page hop, a jump to
@@ -250,7 +252,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
             if line < start {
                 // Cursor above the window: pull the view up to it, cursor on
                 // the top line.
-                app.scrollback = (body.len() - window - line) as u16;
+                app.scrollback = body.len() - window - line;
             } else if line >= start + window {
                 // Cursor below the window: push the view down to it, cursor on
                 // the bottom line. `start + window` is the row after the last
@@ -260,17 +262,17 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
                     .saturating_add(1)
                     .saturating_sub(window)
                     .min(body.len().saturating_sub(window));
-                app.scrollback = (body.len() - window - anchored) as u16;
+                app.scrollback = body.len() - window - anchored;
             }
         }
         // Consumed here, whether or not the cursor needed moving: the motion
         // that latched it has already been answered.
         app.view_follows_cursor = false;
     }
-    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let skipped = app.scrollback.min(body.len().saturating_sub(window));
     let start = body.len() - window - skipped;
     // Keep the stored offset honest so hints/overlays reflect the real view.
-    app.scrollback = skipped as u16;
+    app.scrollback = skipped;
 
     // The cursor's line, patched into the visible window so a selection that
     // scrolled out of view simply stops being highlighted rather than dragging
@@ -1022,7 +1024,7 @@ pub(crate) fn render_messages(
     messages: &VecDeque<Message>,
     styles: &Styles,
     theme: &Theme,
-    height: usize,
+    _height: usize,
     cursor: Option<&str>,
     search_query: &str,
 ) -> (Vec<Line<'static>>, Option<usize>) {
@@ -1031,7 +1033,7 @@ pub(crate) fn render_messages(
         messages,
         styles,
         theme,
-        height,
+        _height,
         RenderOptions::PLAIN,
         None,
         cursor,
@@ -1168,7 +1170,7 @@ pub(crate) fn render_timeline(
     messages: &VecDeque<Message>,
     styles: &Styles,
     theme: &Theme,
-    height: usize,
+    _height: usize,
     options: RenderOptions<'_>,
     images: Option<&ImageCache>,
     cursor: Option<&str>,
@@ -1414,27 +1416,10 @@ pub(crate) fn render_timeline(
         }
     }
 
-    // Trimming from the front keeps the newest visible
-    if height > 0 && lines.len() > height * 2 {
-        let trimmed = lines.len() - height * 2;
-        lines.drain(..trimmed);
-        cursor_line = cursor_line.and_then(|index| index.checked_sub(trimmed));
-        slots = slots
-            .into_iter()
-            .filter_map(|mut slot| {
-                if slot.line < trimmed {
-                    None
-                } else {
-                    slot.line -= trimmed;
-                    Some(slot)
-                }
-            })
-            .collect();
-    }
-
+    // Keep the full line map: cursor_line and scrollback must use the same
+    // coordinates, including older rows that may become visible after a move.
     // The query glows wherever it appears -- body, quote, reaction line --
-    // because all of them are text the reader sees. Applied after trimming so
-    // only rows that will be drawn pay for the scan.
+    // because all of them are text the reader sees.
     if !search_query.is_empty() {
         for line in &mut lines {
             highlight_query(line, search_query, styles.search_match);
@@ -1608,7 +1593,11 @@ pub(crate) fn highlight_query(line: &mut Line, query: &str, style: Style) {
 #[cfg(test)]
 mod tests {
     use super::{PREFIX_COLUMNS, SKELETON_LENGTHS, skeleton_lines};
-    use crate::ui::test_util::app_with;
+    use crate::keymap::Action;
+    use crate::ui::test_util::{app_with, buffer_text, reply_row, room, row};
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use ratatui::style::Color;
     use ratatui::text::Line;
     use std::time::Duration;
@@ -1645,6 +1634,102 @@ mod tests {
         app.truecolor = true;
         app.animations = moving;
         skeleton_lines(&app, at, 8, TEXT_WIDTH)
+    }
+
+    #[test]
+    fn unjoined_space_timeline_shows_join_confirmation_key() {
+        let mut space = room("!s", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                super::draw_timeline(frame, &mut app, area);
+            })
+            .unwrap();
+
+        assert!(
+            terminal.backend().to_string().contains("U : rejoindre"),
+            "an unjoined space has an explicit join affordance"
+        );
+    }
+
+    #[test]
+    fn cursor_message_stays_visible_in_a_long_mixed_timeline() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..24 {
+            let event_id = format!("$m{index:02}");
+            let timestamp = 1_704_067_200_u64 + (index as u64 / 4) * 86_400 + index as u64;
+            let body = format!(
+                "target{index:02} message très long qui dépasse la largeur de cette petite fenêtre \
+                 et doit continuer sur plusieurs lignes pour vérifier le positionnement du curseur\n\
+                 > citation avec un passage lui aussi assez long pour être replié ou développé\n\
+                 > deuxième ligne de la citation"
+            );
+            let mut message = if index % 4 == 3 {
+                reply_row(
+                    &event_id,
+                    timestamp,
+                    &body,
+                    &format!("$m{:02}", index - 1),
+                )
+            } else {
+                row(&event_id, timestamp, &body)
+            };
+            message.sender = if index / 2 % 2 == 0 {
+                "@ana:matrix.org".to_string()
+            } else {
+                "@bob:matrix.org".to_string()
+            };
+            if index == 2 {
+                message.thread_root = Some("$m00".to_string());
+            }
+            app.push_message(message, "!a");
+        }
+        app.select_room("!a");
+        app.expanded_quote = Some("$m02".to_string());
+        app.move_cursor_to(2);
+
+        let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("target02"),
+            "the selected message must be in the small viewport:\n{rendered}"
+        );
+
+        app.act(Action::Up);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            buffer_text(&terminal).contains("target01"),
+            "after k, the newly selected message stays visible"
+        );
+
+        app.sidebar_divider = Some(0);
+        crate::handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 40,
+                row: 5,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            buffer_text(&terminal).contains("target00"),
+            "the mouse wheel follows the same cursor reveal rule"
+        );
     }
 
     #[test]

@@ -109,6 +109,8 @@ pub enum Effect {
     /// to a room id the reader never typed -- so the effect carries what was
     /// asked for rather than what was found.
     Join(String),
+    /// Join a parent space without navigating to it as a conversation.
+    JoinSpace(String),
     /// Call off a join still in flight, by the aliases it was asked for.
     ///
     /// A list because Esc cancels every join on screen at once; the daemon
@@ -1375,7 +1377,7 @@ mod tests {
 
         app.act(Action::Top);
         assert_eq!(app.cursor.as_deref(), Some("$m1"), "g points at the oldest");
-        assert_eq!(app.scrollback, u16::MAX, "g shows the oldest lines");
+        assert_eq!(app.scrollback, usize::MAX, "g shows the oldest lines");
     }
 
     /// A page hop moves the cursor with the view, so the selection is still on
@@ -2528,6 +2530,58 @@ mod tests {
     }
 
     #[test]
+    fn older_page_arrival_keeps_the_selected_message_at_the_same_screen_line() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..20 {
+            app.push_message(
+                row(
+                    &format!("$m{index}"),
+                    1_700_000_000 + index,
+                    &format!("message-{index}"),
+                ),
+                "!a",
+            );
+        }
+        app.select_room("!a");
+        app.move_cursor(-14);
+        app.act(Action::Up);
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+        assert!(app.is_animating());
+        assert_eq!(app.cursor.as_deref(), Some("$m4"));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(buffer_text(&terminal).contains("chargement des anciens messages…"));
+        let selected_row = |rendered: &str| {
+            rendered
+                .lines()
+                .position(|line| line.contains("message-4"))
+                .expect("selected message is visible")
+        };
+        let before = selected_row(&buffer_text(&terminal));
+
+        app.merge_history_page(
+            "!a",
+            vec![
+                row("$older-2", 1_699_000_000, "older-2"),
+                row("$older-1", 1_698_000_000, "older-1"),
+            ],
+            true,
+        );
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let after = selected_row(&buffer_text(&terminal));
+
+        assert_eq!(
+            after, before,
+            "replacing the spinner with a page of dated rows preserves the cursor's screen position"
+        );
+    }
+
+    #[test]
     fn older_history_is_requested_five_messages_before_the_top() {
         let mut app = app_with(vec![room("!a", "a", 0, 0)]);
         for index in 0..10 {
@@ -2557,14 +2611,33 @@ mod tests {
         app.move_cursor(-5);
         assert_eq!(app.take_older_request().as_deref(), Some("!a"));
         assert!(app.is_animating(), "an older page animates the open room");
+        let waiting_cursor = app.cursor.clone();
+        app.act(Action::Up);
+        assert_eq!(
+            app.cursor, waiting_cursor,
+            "the selection stays put until the older page arrives"
+        );
 
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
+        let rendered = buffer_text(&terminal);
         assert!(
-            buffer_text(&terminal).contains("chargement des anciens messages…"),
+            rendered.contains("chargement des anciens messages…"),
             "the older-page spinner is inside the timeline"
+        );
+        let status_row = rendered
+            .lines()
+            .position(|line| line.contains("chargement des anciens messages…"))
+            .unwrap();
+        let first_message_row = rendered
+            .lines()
+            .position(|line| line.contains("line"))
+            .unwrap();
+        assert!(
+            status_row < first_message_row,
+            "the spinner is the first line above conversation messages"
         );
 
         app.older_page_failed("!a", "network down".into());
@@ -2945,7 +3018,7 @@ mod tests {
         for index in 0..50 {
             app.push_message(message("@b", &format!("line {index}"), true), "!a");
         }
-        app.scrollback = u16::MAX;
+        app.scrollback = usize::MAX;
 
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("terminal");
         terminal
@@ -4352,6 +4425,55 @@ mod tests {
             Some("Ana is not a space"),
             "the reader is told the key did nothing useful"
         );
+    }
+
+    #[test]
+    fn an_unjoined_space_requires_confirmation_before_joining() {
+        let mut space = room("!s:matrix.org", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+
+        assert_eq!(app.act(Action::JoinUnjoinedSpace), Effect::None);
+        assert!(
+            app.status_line
+                .as_deref()
+                .is_some_and(|line| line.contains("Grand salon") && line.contains(":yes"))
+        );
+        assert_eq!(
+            app.pending_space_join
+                .as_ref()
+                .map(|pending| pending.room_id.as_str()),
+            Some("!s:matrix.org"),
+            "the parent waits for explicit confirmation"
+        );
+        assert_eq!(
+            app.selected().map(|selected| selected.room_id.as_str()),
+            Some("!s:matrix.org"),
+            "asking to join does not move the cursor"
+        );
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "yes");
+        assert_eq!(
+            app.act(Action::Accept),
+            Effect::JoinSpace("!s:matrix.org".to_string()),
+            "confirmation joins the space without requesting conversation navigation"
+        );
+    }
+
+    #[test]
+    fn declining_an_unjoined_space_join_clears_the_confirmation() {
+        let mut space = room("!s:matrix.org", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+        app.act(Action::JoinUnjoinedSpace);
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "no");
+        assert_eq!(app.act(Action::Accept), Effect::None);
+        assert!(app.pending_space_join.is_none());
     }
 
     /// The cursor cannot sit on a row the tree has just folded away: folding

@@ -68,6 +68,14 @@ impl Focus {
     }
 }
 
+#[derive(Debug, Default)]
+struct ParentNameCache {
+    generation: u64,
+    names: HashMap<String, Option<String>>,
+    pending: HashSet<String>,
+    queued: Vec<String>,
+}
+
 /// State shared by the sync loop and the status publisher.
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -117,6 +125,11 @@ pub struct Shared {
     /// Reading every room's space-child list is the other O(rooms) scan in the
     /// publish path; state changes are rare, so the result is worth keeping.
     edges: Mutex<HashMap<String, String>>,
+    /// Names requested from the homeserver for declared, unjoined parents.
+    ///
+    /// `None` is cached too: private or nameless spaces must not trigger a
+    /// request on every sync response.
+    parent_names: Mutex<ParentNameCache>,
     /// Set when the cached [`Shared::edges`] may be stale.
     edges_dirty: AtomicBool,
     /// Set when the next publish must re-read every room (a login, a resync).
@@ -438,6 +451,55 @@ impl Shared {
         self.edges_dirty.store(false, Ordering::Relaxed);
     }
 
+    fn queue_parent_name_lookups(&self, parent_ids: impl IntoIterator<Item = String>) {
+        let mut cache = self
+            .parent_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for parent_id in parent_ids {
+            if !cache.names.contains_key(&parent_id) && cache.pending.insert(parent_id.clone()) {
+                cache.queued.push(parent_id);
+            }
+        }
+    }
+
+    fn take_parent_name_lookups(&self) -> Vec<(String, u64)> {
+        let mut cache = self
+            .parent_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let generation = cache.generation;
+        std::mem::take(&mut cache.queued)
+            .into_iter()
+            .map(|parent_id| (parent_id, generation))
+            .collect()
+    }
+
+    fn parent_names_snapshot(&self) -> HashMap<String, Option<String>> {
+        self.parent_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .names
+            .clone()
+    }
+
+    fn finish_parent_name_lookup(
+        &self,
+        parent_id: String,
+        generation: u64,
+        name: Option<String>,
+    ) -> bool {
+        let mut cache = self
+            .parent_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.generation != generation || !cache.pending.remove(&parent_id) {
+            return false;
+        }
+        cache.names.insert(parent_id, name);
+        true
+    }
+
     /// Invalidates the cached edges, for a state change that may have moved a room.
     pub fn mark_edges_dirty(&self) {
         self.edges_dirty.store(true, Ordering::Relaxed);
@@ -482,6 +544,16 @@ impl Shared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        {
+            let mut parent_names = self
+                .parent_names
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            parent_names.generation = parent_names.generation.wrapping_add(1);
+            parent_names.names.clear();
+            parent_names.pending.clear();
+            parent_names.queued.clear();
+        }
         self.mark_edges_dirty();
         // The focus names a room of the account that just left, and the read
         // watermark would let the new account's first unread event in the same
@@ -970,6 +1042,7 @@ async fn publish_forever(
             Ok(false) => {}
             Err(error) => tracing::warn!(%error, "could not publish status"),
         }
+        spawn_parent_name_lookups(&client, &shared);
 
         // Wake on a real change, or on the age of `last_sync` alone. The timeout
         // is what keeps the bar's "last heard from" honest on a quiet account
@@ -978,6 +1051,25 @@ async fn publish_forever(
             () = shared.wait_dirty() => {}
             () = tokio::time::sleep(LAST_SYNC_REFRESH) => {}
         }
+    }
+}
+
+fn spawn_parent_name_lookups(client: &Client, shared: &Arc<Shared>) {
+    for (parent_id, generation) in shared.take_parent_name_lookups() {
+        let client = client.clone();
+        let shared = Arc::clone(shared);
+        tokio::spawn(async move {
+            let name = match rooms::unjoined_parent_name(&client, &parent_id).await {
+                Ok(name) => name,
+                Err(error) => {
+                    tracing::debug!(%error, parent_id, "could not fetch unjoined parent summary");
+                    None
+                }
+            };
+            if shared.finish_parent_name_lookup(parent_id, generation, name) {
+                shared.mark_dirty();
+            }
+        });
     }
 }
 
@@ -1039,6 +1131,19 @@ pub async fn publish_once(
     };
 
     let mut facts = shared.facts_snapshot();
+    let joined_ids: HashSet<String> = facts
+        .iter()
+        .filter(|fact| !fact.unjoined)
+        .map(|fact| fact.room_id.clone())
+        .collect();
+    shared.queue_parent_name_lookups(
+        facts
+            .iter()
+            .flat_map(|fact| fact.unjoined_parents.iter())
+            .filter(|parent_id| !joined_ids.contains(parent_id.as_str()))
+            .cloned(),
+    );
+    rooms::add_unjoined_parent_spaces(&mut facts, &shared.parent_names_snapshot());
     rooms::apply_child_edges(&mut facts, &edges);
 
     // A publish that takes real time is the signature of the daemon heating the
@@ -1175,6 +1280,52 @@ mod tests {
         assert!(
             !shared.set_focus(Some("!a:matrix.org".into()), true),
             "re-announcing the same focus is not a change, so it must not wake the publisher"
+        );
+    }
+
+    #[test]
+    fn parent_name_lookups_are_deduplicated_cached_and_session_scoped() {
+        let shared = Shared::default();
+        let parent = "!parent:matrix.org".to_string();
+
+        shared.queue_parent_name_lookups([parent.clone(), parent.clone()]);
+        let queued = shared.take_parent_name_lookups();
+        assert_eq!(queued.len(), 1, "the same parent is only requested once");
+        let (parent_id, generation) = queued.into_iter().next().unwrap();
+        assert!(
+            shared.finish_parent_name_lookup(parent_id.clone(), generation, None),
+            "an inaccessible/private result is cached too"
+        );
+
+        shared.queue_parent_name_lookups([parent.clone()]);
+        assert!(
+            shared.take_parent_name_lookups().is_empty(),
+            "a cached negative result is not fetched again every sync"
+        );
+
+        let next = "!other:matrix.org".to_string();
+        shared.queue_parent_name_lookups([next.clone()]);
+        let (stale_id, stale_generation) = shared
+            .take_parent_name_lookups()
+            .into_iter()
+            .next()
+            .unwrap();
+        shared.reset_for_session();
+        assert!(
+            !shared.finish_parent_name_lookup(stale_id, stale_generation, Some("Old".into())),
+            "an in-flight result from the prior account is ignored"
+        );
+
+        shared.queue_parent_name_lookups([next.clone()]);
+        let (new_id, new_generation) = shared
+            .take_parent_name_lookups()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(shared.finish_parent_name_lookup(new_id, new_generation, Some("New".to_string())));
+        assert_eq!(
+            shared.parent_names_snapshot().get(&next),
+            Some(&Some("New".to_string()))
         );
     }
 
@@ -1511,7 +1662,9 @@ mod tests {
             encrypted: false,
             join_rule: None,
             is_space: false,
+            unjoined: false,
             parents: vec![],
+            unjoined_parents: vec![],
         }
     }
 

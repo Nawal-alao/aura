@@ -158,6 +158,8 @@ pub enum Action {
     ToggleSpace,
     /// Browse the hierarchy of the space under the cursor.
     BrowseSpace,
+    /// Ask to join a parent space the reader has not joined.
+    JoinUnjoinedSpace,
     /// Join the room previewed in the space browser.
     JoinFromPreview,
 
@@ -240,6 +242,7 @@ impl Action {
             Self::ToggleCompose => "focus the composer",
             Self::ToggleSpace => "fold the space",
             Self::BrowseSpace => "browse the rooms of a space",
+            Self::JoinUnjoinedSpace => "join the unjoined space (confirm)",
             Self::JoinFromPreview => "join the previewed room",
             Self::NewRoom => "create a room",
             Self::NewSpace => "create a space",
@@ -318,6 +321,7 @@ impl Action {
             | Self::ShrinkPane
             | Self::GrowPane
             | Self::BrowseSpace
+            | Self::JoinUnjoinedSpace
             | Self::JoinFromPreview
             | Self::NewRoom
             | Self::NewSpace => Navigation,
@@ -564,6 +568,7 @@ pub fn defaults() -> Keymap {
     // `S` opens the space under the cursor: the initial of "space", and free
     // where most of the lowercase letters are already chat verbs.
     map.bind(Mode::Normal, Key::Char('S'), Action::BrowseSpace);
+    map.bind(Mode::Normal, Key::Char('U'), Action::JoinUnjoinedSpace);
     // `C` creates a room, the way a chat client's "compose new" key would; the
     // lowercase `c` is already "mark read". Ctrl-n is the vim/readline "new"
     // reflex beside it, and creates a space.
@@ -954,15 +959,17 @@ mod tests {
         );
     }
 
-    /// The browser's verbs are part of the discoverable surface too: `S` opens a
-    /// space and `J` joins the room it is previewing, both under navigation so a
-    /// reader looking for "where do I go" finds them.
+    /// Space verbs are part of the discoverable surface too: `S` opens the
+    /// browser, `U` asks to join an unjoined parent, and `J` joins a preview.
     #[test]
-    fn the_space_browser_verbs_are_bound_and_listed() {
+    fn the_space_verbs_are_bound_and_listed() {
         assert_eq!(map(Mode::Normal, "S"), Some(Action::BrowseSpace));
+        assert_eq!(map(Mode::Normal, "U"), Some(Action::JoinUnjoinedSpace));
         assert_eq!(map(Mode::Normal, "J"), Some(Action::JoinFromPreview));
         assert_eq!(Action::BrowseSpace.category(), Category::Navigation);
+        assert_eq!(Action::JoinUnjoinedSpace.category(), Category::Navigation);
         assert_eq!(Action::JoinFromPreview.category(), Category::Navigation);
+        assert!(!Action::JoinUnjoinedSpace.describe().is_empty());
         assert!(!Action::JoinFromPreview.describe().is_empty());
     }
 

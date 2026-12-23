@@ -69,6 +69,13 @@ pub struct RoomSummary {
     /// rules as any other room. What differs is what the sidebar draws.
     #[serde(default)]
     pub is_space: bool,
+    /// True for a parent space declared by a room the reader has joined, but
+    /// which the reader has not joined themselves.
+    ///
+    /// Such a row is metadata-only: it can be folded and browsed, but must
+    /// never be treated like an open conversation.
+    #[serde(default)]
+    pub unjoined: bool,
     /// The spaces this room is listed under, best candidate first.
     ///
     /// Published rather than derived in the TUI because only the daemon can

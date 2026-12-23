@@ -27,6 +27,10 @@ kernel when the holder exits, so a crash does **not** leave a stale lock — a
 `test -S` on the socket path can be fooled by a leftover socket file, but the lock
 cannot. If you are sure you want a fresh daemon, stop the running one first.
 
+After replacing the daemon binary, close Aura TUI windows, find the daemon PID
+with `pgrep -a -x aura-daemon`, and stop that specific process with `kill <PID>`.
+The next `aura` launch starts the daemon again.
+
 ### The session was rejected / "press L to log in"
 
 The saved token is gone (password change, device removed, server-side logout).

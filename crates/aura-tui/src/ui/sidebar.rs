@@ -160,11 +160,16 @@ fn room_item<'a>(app: &App, room: &'a RoomSummary, width: u16) -> ListItem<'a> {
         styles.muted
     };
 
+    let display_name = if room.unjoined {
+        format!("{} (non rejoint)", room.name)
+    } else {
+        room.name.clone()
+    };
     let mut spans = vec![
         Span::raw(" "),
         Span::styled(indent, styles.faint),
         Span::styled(chevron, styles.faint),
-        Span::styled(room.name.clone(), name_style),
+        Span::styled(display_name, name_style),
     ];
 
     // Unread counts line up on the right edge, like neo-tree's diagnostics.
@@ -339,6 +344,24 @@ mod tests {
             name_index(libre, "Libre"),
             name_index(autre, "Autre"),
             "two top-level rooms align: {libre} vs {autre}"
+        );
+    }
+
+    #[test]
+    fn an_unjoined_parent_is_marked_in_the_sidebar() {
+        let mut space = room("!s", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("Grand salon (non rejoint)"),
+            "the row must not look like a joined space:\n{rendered}"
         );
     }
 
