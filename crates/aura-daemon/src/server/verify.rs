@@ -140,11 +140,15 @@ pub(super) async fn cancel_verification(
 }
 
 /// Confirms the SAS emoji match during verification.
+///
+/// This only confirms our side. The flow is done when the other side confirms too;
+/// `watch_sas` emits [`Event::VerificationDone`] once the SAS reaches the real
+/// `Done` state.
 pub(super) async fn confirm_verification(
     client: &Client,
     user_id: &str,
     transaction_id: &str,
-    events: &broadcast::Sender<Event>,
+    _events: &broadcast::Sender<Event>,
 ) -> anyhow::Result<()> {
     let user_id = parse_user(user_id)?;
 
@@ -161,10 +165,6 @@ pub(super) async fn confirm_verification(
     sas.confirm()
         .await
         .with_context(|| "confirming verification")?;
-
-    let _ = events.send(Event::VerificationDone {
-        transaction_id: transaction_id.to_string(),
-    });
 
     Ok(())
 }
@@ -245,51 +245,90 @@ fn announce_started(
 
 /// Forwards a started SAS flow's emoji and outcome to the clients.
 ///
-/// Two listeners rather than one: the emoji are shown once, at the key exchange,
-/// and the flow ends separately. A single stream would have to be replayed for a
-/// client that attached in between, which the emoji are not worth.
+/// A single task so we can read the current state first, then follow changes.
+/// This avoids missing the emoji or the terminal state when we subscribe late
+/// (the other device may already have advanced the flow).
 fn watch_sas(sas: SasVerification, transaction_id: String, events: broadcast::Sender<Event>) {
-    let emoji_events = events.clone();
-    let emoji_transaction = transaction_id.clone();
-    let emoji_sas = sas.clone();
     tokio::spawn(async move {
-        let mut changes = emoji_sas.changes();
+        let mut emoji_sent = false;
+
+        // Read the current state before subscribing so we don't miss a state
+        // that was already reached (e.g. emojis already available).
+        handle_state(sas.state(), &sas, &transaction_id, &events, &mut emoji_sent).await;
+
+        let mut changes = sas.changes();
         while let Some(state) = changes.next().await {
-            if let SasState::KeysExchanged { .. } = state
-                && emoji_sas.can_be_presented()
-                && let Some(emoji) = emoji_sas.emoji()
-            {
-                let emoji: Vec<String> = emoji.iter().map(|e| e.symbol.to_string()).collect();
-                let _ = emoji_events.send(Event::VerificationEmoji {
-                    transaction_id: emoji_transaction.clone(),
-                    emoji,
-                });
+            let done = handle_state(state, &sas, &transaction_id, &events, &mut emoji_sent).await;
+            if done {
                 break;
             }
         }
     });
+}
 
-    tokio::spawn(async move {
-        let mut changes = sas.changes();
-        while let Some(state) = changes.next().await {
-            match state {
-                SasState::Done { .. } => {
-                    let _ = events.send(Event::VerificationDone {
-                        transaction_id: transaction_id.clone(),
+/// Handles one SAS state. Returns `true` when the flow is terminal.
+async fn handle_state(
+    state: SasState,
+    sas: &SasVerification,
+    transaction_id: &str,
+    events: &broadcast::Sender<Event>,
+    emoji_sent: &mut bool,
+) -> bool {
+    match state {
+        // The other device started the SAS and is waiting for us to accept.
+        // Accepting is idempotent-ish at this layer; if we already accepted,
+        // the SDK will just move on.
+        SasState::Started { .. } => {
+            if !sas.we_started() {
+                let _ = sas.accept().await;
+            }
+            false
+        }
+        SasState::KeysExchanged { .. } => {
+            if !*emoji_sent && sas.can_be_presented() {
+                if let Some(emoji) = sas.emoji() {
+                    let emoji: Vec<String> = emoji.iter().map(|e| e.symbol.to_string()).collect();
+                    let _ = events.send(Event::VerificationEmoji {
+                        transaction_id: transaction_id.to_string(),
+                        emoji,
                     });
-                    break;
+                    *emoji_sent = true;
                 }
-                SasState::Cancelled(cancel_info) => {
-                    let _ = events.send(Event::VerificationCancelled {
-                        transaction_id: transaction_id.clone(),
-                        reason: cancel_info.reason().to_string(),
+            }
+            // Also emit emoji if it became presentable later; can_be_presented()
+            // may flip after the state was first seen.
+            if !*emoji_sent && sas.can_be_presented() {
+                if let Some(emoji) = sas.emoji() {
+                    let emoji: Vec<String> = emoji.iter().map(|e| e.symbol.to_string()).collect();
+                    let _ = events.send(Event::VerificationEmoji {
+                        transaction_id: transaction_id.to_string(),
+                        emoji,
                     });
-                    break;
+                    *emoji_sent = true;
                 }
-                _ => {}
+            }
+            false
+        }
+        SasState::Done { .. } => {
+            // Only report done when the SAS is actually done.
+            if sas.is_done() {
+                let _ = events.send(Event::VerificationDone {
+                    transaction_id: transaction_id.to_string(),
+                });
+                true
+            } else {
+                false
             }
         }
-    });
+        SasState::Cancelled(cancel_info) => {
+            let _ = events.send(Event::VerificationCancelled {
+                transaction_id: transaction_id.to_string(),
+                reason: cancel_info.reason().to_string(),
+            });
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Parses a user id from the wire, naming the failure rather than guessing.

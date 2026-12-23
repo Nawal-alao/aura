@@ -823,7 +823,8 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             backup_on_server,
         } => {
             let notice = app.recovery.status(*enabled, *backup_on_server);
-            app.say(notice);
+            // Keep it visible long enough to read.
+            app.ask(notice);
             app.invalidate();
         }
         Event::RecoveryKey { key } => {
@@ -840,7 +841,8 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         }
         Event::RecoveryFailed { reason } => {
             let notice = app.recovery.failed(reason);
-            app.say(notice);
+            // Errors should remain readable.
+            app.complain(notice);
             app.invalidate();
         }
         Event::CrossSigningDone { message } => {
@@ -1533,11 +1535,15 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 let url = crate::ui::login::signup_url(&app.homeserver);
                 match crate::links::open(&url, &app.link_options.opener) {
                     Ok(()) => app.say(match aura_core::i18n::system_lang() {
-                        aura_core::i18n::Lang::Fr => format!("ouverture du navigateur pour créer un compte : {url}"),
+                        aura_core::i18n::Lang::Fr => {
+                            format!("ouverture du navigateur pour créer un compte : {url}")
+                        }
                         _ => format!("opening browser to create an account: {url}"),
                     }),
                     Err(err) => app.complain(match aura_core::i18n::system_lang() {
-                        aura_core::i18n::Lang::Fr => format!("impossible d'ouvrir le navigateur ({err}). Crée un compte ici : {url}"),
+                        aura_core::i18n::Lang::Fr => format!(
+                            "impossible d'ouvrir le navigateur ({err}). Crée un compte ici : {url}"
+                        ),
                         _ => format!("could not open browser ({err}). Create an account at: {url}"),
                     }),
                 }
@@ -1690,7 +1696,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     // First-sync welcome screen: q quits, r retries the sync.
     // Don't intercept keys while a text prompt/composer is active.
     if app.show_first_sync_banner
-        && !matches!(app.mode, Mode::Insert | Mode::Search | Mode::Command | Mode::Login | Mode::Create)
+        && !matches!(
+            app.mode,
+            Mode::Insert | Mode::Search | Mode::Command | Mode::Login | Mode::Create
+        )
         && !app.show_help
     {
         match &translated {
@@ -1861,17 +1870,13 @@ fn handle_text_entry(app: &mut App, key: &Key) -> bool {
             *cursor = text.len();
             true
         }
-        Key::Modified { modifier, key }
-            if !is_composer && modifier == "ctrl" && key == "u" =>
-        {
+        Key::Modified { modifier, key } if !is_composer && modifier == "ctrl" && key == "u" => {
             let at = (*cursor).min(text.len());
             text.drain(..at);
             *cursor = 0;
             true
         }
-        Key::Modified { modifier, key }
-            if !is_composer && modifier == "ctrl" && key == "w" =>
-        {
+        Key::Modified { modifier, key } if !is_composer && modifier == "ctrl" && key == "w" => {
             let at = (*cursor).min(text.len());
             let mut start = at;
             let mut chars = text[..at].char_indices().rev().peekable();

@@ -18,8 +18,8 @@ mod room_info;
 mod shimmer;
 mod sidebar;
 mod space;
-mod statusline;
 pub(crate) mod spinner;
+mod statusline;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod theme;
@@ -357,9 +357,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     // Sign-in and dialogs keep the hint bar, which lists their own keys.
-    let dialog = matches!(app.mode, Mode::Login | Mode::Create)
-        || app.show_help
-        || app.search.is_some();
+    let dialog =
+        matches!(app.mode, Mode::Login | Mode::Create) || app.show_help || app.search.is_some();
     if app.frameless && !dialog {
         statusline::draw_lualine(frame, app, rows[last]);
     } else {
@@ -383,6 +382,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         || app.link_picker.is_some()
         || app.space_browser.is_some()
         || app.theme_picker.is_some()
+        || app.verification.view().is_some()
         || app.recovery.key().is_some()
         || app.create.is_some();
     if popup_open {
@@ -413,6 +413,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.theme_picker.is_some() {
         app.image_placements.clear();
         theme::draw_theme_picker(frame, app, area);
+    }
+
+    // A verification window stays open while a flow is active.
+    if app.verification.view().is_some() {
+        app.image_placements.clear();
+        verification::draw_verification(frame, app, area);
     }
 
     // A recovery key outranks everything: it is shown once, and the reader has

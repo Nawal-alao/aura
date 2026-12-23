@@ -3053,7 +3053,10 @@ impl App {
                 if action == "reset" {
                     let password = parts.next().unwrap_or_default().trim();
                     if password.is_empty() {
-                        self.complain(aura_core::i18n::t(aura_core::i18n::Msg::UsageIdentityReset).to_string());
+                        self.complain(
+                            aura_core::i18n::t(aura_core::i18n::Msg::UsageIdentityReset)
+                                .to_string(),
+                        );
                         self.dirty = true;
                         Effect::None
                     } else {
@@ -3062,7 +3065,9 @@ impl App {
                         }
                     }
                 } else {
-                    self.complain(aura_core::i18n::t(aura_core::i18n::Msg::UsageIdentityReset).to_string());
+                    self.complain(
+                        aura_core::i18n::t(aura_core::i18n::Msg::UsageIdentityReset).to_string(),
+                    );
                     self.dirty = true;
                     Effect::None
                 }
@@ -3111,7 +3116,10 @@ impl App {
                 let had_space = self.pending_space_join.take().is_some();
                 let had_media = self.pending_media_open.take().is_some();
                 if had_leave || had_space || had_media {
-                    self.say(match aura_core::i18n::system_lang(){aura_core::i18n::Lang::Fr=>"annulé".to_string(), _=>"cancelled".to_string()});
+                    self.say(match aura_core::i18n::system_lang() {
+                        aura_core::i18n::Lang::Fr => "annulé".to_string(),
+                        _ => "cancelled".to_string(),
+                    });
                     self.dirty = true;
                 }
                 Effect::None
@@ -3386,7 +3394,10 @@ impl App {
                 // else: back out, open nothing, and say so.
                 if self.link_picker.take().is_some() {
                     self.mode = Mode::Normal;
-                    self.say(match aura_core::i18n::system_lang(){aura_core::i18n::Lang::Fr=>"annulé".to_string(), _=>"cancelled".to_string()});
+                    self.say(match aura_core::i18n::system_lang() {
+                        aura_core::i18n::Lang::Fr => "annulé".to_string(),
+                        _ => "cancelled".to_string(),
+                    });
                     self.dirty = true;
                     return Effect::None;
                 }

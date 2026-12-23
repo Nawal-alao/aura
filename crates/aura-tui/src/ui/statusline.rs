@@ -54,14 +54,22 @@ pub(super) fn draw_bufferline(frame: &mut Frame, app: &App, area: Rect) {
             continue;
         };
         let active = Some(id) == current;
-        let tab = if active { styles.background } else { styles.surface };
+        let tab = if active {
+            styles.background
+        } else {
+            styles.surface
+        };
         let marker = if active { "\u{258e}" } else { " " };
         let name = if active {
             tab.patch(styles.accent)
         } else {
             tab.patch(styles.muted)
         };
-        let dot = if room.counts.unread > 0 { " \u{25cf}" } else { "" };
+        let dot = if room.counts.unread > 0 {
+            " \u{25cf}"
+        } else {
+            ""
+        };
         let parts = [
             Span::styled(marker, tab.patch(styles.accent)),
             Span::styled(format!(" {}", room.name), name),
@@ -99,7 +107,10 @@ pub(super) fn draw_lualine(frame: &mut Frame, app: &App, area: Rect) {
     ];
     let totals = &app.status.totals;
     if totals.unread > 0 {
-        left.push(Span::styled(format!(" \u{f0e0} {} ", compact(totals.unread)), b));
+        left.push(Span::styled(
+            format!(" \u{f0e0} {} ", compact(totals.unread)),
+            b,
+        ));
     }
     left.push(Span::styled("\u{e0b0}", arrow(b, c)));
     if let Some(room) = room {
@@ -119,13 +130,25 @@ pub(super) fn draw_lualine(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Command => "enter run  esc cancel",
         _ => "? help  : command",
     };
+    let status_style = match app.status_tone {
+        crate::ui::Tone::Error => app.styles.danger,
+        crate::ui::Tone::Ask => app.styles.accent,
+        crate::ui::Tone::Info => app.styles.muted,
+    };
+    // The transient status line is the thing the reader needs now (error,
+    // confirmation, prompt). It takes priority over the static shortcuts.
+    let notice = app
+        .status_line
+        .as_deref()
+        .map(|line| Span::styled(format!("{line} "), c.patch(status_style)))
+        .unwrap_or_else(|| Span::styled(format!("{hint}   {state} "), c));
     let position = format!(
         " {}/{} ",
         app.selected_room + 1,
         app.status.rooms.len().max(1)
     );
     let right = vec![
-        Span::styled(format!("{hint}   {state} "), c),
+        notice,
         Span::styled("\u{e0b2}", arrow(b, c)),
         Span::styled(
             match app.status.user_id.as_str() {
@@ -139,8 +162,7 @@ pub(super) fn draw_lualine(frame: &mut Frame, app: &App, area: Rect) {
     ];
 
     let width: usize = right.iter().map(Span::width).sum();
-    frame.render_widget(Paragraph::new(Line::from(left)).style(c), area);
-    // A narrow window keeps the mode and the room rather than the right side.
+    frame.render_widget(Paragraph::new(Line::from(left.clone())).style(c), area);
     if (area.width as usize) > width + 30 {
         let right_area = Rect {
             x: area.x + area.width - width as u16,
@@ -148,5 +170,59 @@ pub(super) fn draw_lualine(frame: &mut Frame, app: &App, area: Rect) {
             ..area
         };
         frame.render_widget(Paragraph::new(Line::from(right)), right_area);
+    } else if let Some(line) = app.status_line.as_deref() {
+        // Narrow window: keep the mode/room on the left, but still show the
+        // status line (it carries errors/confirmations) instead of hiding it.
+        let left_width: usize = left.iter().map(Span::width).sum();
+        let avail = (area.width as usize).saturating_sub(left_width + 1);
+        if avail > 4 {
+            let msg = format!(" {line}");
+            let msg: String = msg.chars().take(avail).collect();
+            let right_area = Rect {
+                x: area.x + area.width - msg.chars().count() as u16,
+                width: msg.chars().count() as u16,
+                ..area
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(msg, c.patch(status_style)))).style(c),
+                right_area,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::Mode;
+    use crate::ui::test_util::{app_with, buffer_text, room};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn lualine_shows_status_line_with_priority() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.mode = Mode::Normal;
+        app.say("copied bob: hello");
+        let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
+        terminal
+            .draw(|frame| draw_lualine(frame, &app, frame.area()))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("copied bob: hello"), "{rendered}");
+        // status takes priority over the hint
+        assert!(!rendered.contains("? help  : command"), "{rendered}");
+    }
+
+    #[test]
+    fn lualine_keeps_status_visible_when_narrow() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.complain("recovery: bad key");
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        terminal
+            .draw(|frame| draw_lualine(frame, &app, frame.area()))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("recovery"), "{rendered}");
     }
 }
