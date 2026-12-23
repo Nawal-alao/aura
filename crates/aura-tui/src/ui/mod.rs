@@ -4426,7 +4426,12 @@ mod tests {
             .position(|line| line.contains("Rooms"))
             .expect("Rooms heading is rendered");
         assert!(
-            sidebar_rows[rooms_heading - 1].trim().is_empty(),
+            sidebar_rows[rooms_heading - 1]
+                .split('│')
+                .nth(1)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
             "a blank line separates Spaces and Rooms:\n{rendered}"
         );
         assert_eq!(
