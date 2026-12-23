@@ -56,6 +56,8 @@ jobs:
           cargo test --locked -p aura-matrix-tui only_the_first_space_and_first_root_room_open_sections
           cargo test --locked -p aura-matrix-daemon children_sort_direct_rooms_before_subspaces_case_insensitively
           cargo test --locked -p aura-matrix-daemon root_spaces_sort_before_rooms_and_root_rooms_keep_relevance_order
+          cargo test --locked -p aura-matrix-daemon the_rail_survives_an_uncle_below_the_branch
+          cargo test --locked -p aura-matrix-daemon the_cap_reserves_a_space_needed_by_a_selected_child
           cargo test --locked -p aura-matrix-daemon names_a_room_from_its_name_then_heroes_then_placeholder
           cargo test --locked -p aura-matrix-daemon unnamed_display_placeholders_do_not_change_which_rooms_survive_the_cap
           cargo test --locked -p aura-matrix-core a_failed_older_page_is_distinct_from_an_exhausted_page

@@ -1249,8 +1249,12 @@ mod tests {
             in_space("!kid2:matrix.org", &["!space:matrix.org"]),
         ];
         let ordered = nest(&kept);
+        let grandkid = ordered
+            .iter()
+            .find(|room| room.room_id == "!grandkid:matrix.org")
+            .expect("the grandchild is in the tree");
         assert_eq!(
-            ordered[2].continuing_rails, 1,
+            grandkid.continuing_rails, 1,
             "its parent has a brother after it, so the rail keeps going"
         );
     }
@@ -1388,17 +1392,16 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_decides_membership_and_nesting_only_arranges_the_survivors() {
-        // Push the space below the cap with activity alone; its child, which
-        // is active, must stay and fall back to top level.
+    fn the_cap_reserves_a_space_needed_by_a_selected_child() {
+        // The child's parent is less active than every filler, but it must stay
+        // so the selected child is not shown as a root room.
         let mut space = as_space("!space:matrix.org");
         space.last_activity = 0;
         let mut child = in_space("!child:matrix.org", &["!space:matrix.org"]);
         child.last_activity = 999;
 
         let mut fillers = Vec::new();
-        // One short of the cap: the cap then takes every filler plus the
-        // active child, and drops only the space at the bottom.
+        // The parent and child together displace the least-relevant filler.
         for index in 0..MAX_ROOMS - 1 {
             fillers.push(facts(&format!("!filler{index}:matrix.org"), 10_000));
         }
@@ -1408,14 +1411,14 @@ mod tests {
         let rooms = summarise(fillers);
         assert_eq!(rooms.len(), MAX_ROOMS);
         assert!(
-            rooms.iter().all(|room| room.room_id != "!space:matrix.org"),
-            "the space was culled by the cap"
+            rooms.iter().any(|room| room.room_id == "!space:matrix.org"),
+            "the selected child's parent is reserved within the cap"
         );
         let child = rooms
             .iter()
             .find(|room| room.room_id == "!child:matrix.org")
             .expect("the active child survived");
-        assert_eq!(child.depth, 0, "and was promoted rather than orphaned");
+        assert_eq!(child.depth, 1, "it stays nested under its parent");
     }
 
     #[test]
