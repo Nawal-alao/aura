@@ -353,7 +353,7 @@ mod tests {
         space.is_space = true;
         space.unjoined = true;
         let mut app = app_with(vec![space]);
-        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
