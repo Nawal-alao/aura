@@ -1242,11 +1242,15 @@ mod tests {
             "the only branch is the last one, no rail"
         );
 
+        let mut kid = in_space("!kid:matrix.org", &["!space:matrix.org"]);
+        kid.name = Some("A kid".to_string());
+        let mut kid2 = in_space("!kid2:matrix.org", &["!space:matrix.org"]);
+        kid2.name = Some("B kid".to_string());
         let kept = vec![
             as_space("!space:matrix.org"),
-            in_space("!kid:matrix.org", &["!space:matrix.org"]),
+            kid,
             in_space("!grandkid:matrix.org", &["!kid:matrix.org"]),
-            in_space("!kid2:matrix.org", &["!space:matrix.org"]),
+            kid2,
         ];
         let ordered = nest(&kept);
         let grandkid = ordered
