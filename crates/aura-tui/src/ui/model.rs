@@ -1456,6 +1456,7 @@ impl App {
         self.older_loads.insert(room_id.clone());
         self.older_load_started
             .insert(room_id.clone(), Instant::now());
+        self.view_follows_cursor = true;
         self.dirty = true;
         Some(room_id)
     }

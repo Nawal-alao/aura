@@ -1609,6 +1609,26 @@ mod tests {
     const FRAME: Duration = Duration::from_millis(66);
     const TEXT_WIDTH: usize = 84;
 
+    fn highlighted_timeline_row(terminal: &Terminal<TestBackend>, app: &crate::ui::App) -> (u16, String) {
+        let buffer = terminal.backend().buffer();
+        let selection_bg = app.styles.selection_focused.bg.unwrap();
+        let timeline_start = app.sidebar_divider.unwrap_or(0).saturating_add(1);
+        (0..buffer.area.height)
+            .find(|&row| {
+                (timeline_start..buffer.area.width)
+                    .any(|column| buffer[(column, row)].bg == selection_bg)
+            })
+            .map(|row| {
+                (
+                    row,
+                    (0..buffer.area.width)
+                        .map(|column| buffer[(column, row)].symbol())
+                        .collect(),
+                )
+            })
+            .expect("the selected message row is highlighted in the timeline")
+    }
+
     /// Expands a row into one (glyph, colour) per column, the shape the
     /// assertions below compare cell by cell.
     fn cells(line: &Line<'_>) -> Vec<(String, Option<Color>)> {
@@ -1708,10 +1728,10 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
 
-        let rendered = buffer_text(&terminal);
         assert!(
-            rendered.contains('Z'),
-            "the selected message must be in the small viewport:\n{rendered}"
+            highlighted_timeline_row(&terminal, &app).1.contains('Z'),
+            "the selected message row must be visible and highlighted:\n{}",
+            buffer_text(&terminal)
         );
 
         app.act(Action::Up);
@@ -1719,8 +1739,9 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         assert!(
-            buffer_text(&terminal).contains('X'),
-            "after k, the newly selected message stays visible"
+            highlighted_timeline_row(&terminal, &app).1.contains('X'),
+            "after k, the newly selected message row stays visible and highlighted:\n{}",
+            buffer_text(&terminal)
         );
 
         app.sidebar_divider = Some(0);
@@ -1737,8 +1758,57 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         assert!(
-            buffer_text(&terminal).contains('Q'),
-            "the mouse wheel follows the same cursor reveal rule"
+            highlighted_timeline_row(&terminal, &app).1.contains('Q'),
+            "the mouse wheel keeps the newly selected message visible and highlighted:\n{}",
+            buffer_text(&terminal)
+        );
+    }
+
+    #[test]
+    fn starting_older_history_keeps_the_cursor_visible_when_the_spinner_appears() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..24 {
+            let marker = if index == 0 { 'Q' } else { 'M' };
+            app.push_message(
+                row(
+                    &format!("$m{index:02}"),
+                    1_704_067_200 + index * 86_400,
+                    &format!("{marker} message assez long pour dépasser la petite fenêtre"),
+                ),
+                "!a",
+            );
+        }
+        app.select_room("!a");
+        app.move_cursor_to_first();
+
+        let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(highlighted_timeline_row(&terminal, &app).1.contains('Q'));
+
+        app.wants_older = true;
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(buffer_text(&terminal).contains("chargement"));
+        let loading_cursor = highlighted_timeline_row(&terminal, &app);
+        assert!(
+            loading_cursor.1.contains('Q'),
+            "the spinner must not push the selected message offscreen:\n{}",
+            buffer_text(&terminal)
+        );
+
+        app.merge_history_page("!a", vec![row("$older", 1_700_000_000, "older")], true);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let arrived_cursor = highlighted_timeline_row(&terminal, &app);
+        assert!(arrived_cursor.1.contains('Q'));
+        assert_eq!(
+            arrived_cursor.0, loading_cursor.0,
+            "the cursor must stay on the same screen row when the page arrives"
         );
     }
 
