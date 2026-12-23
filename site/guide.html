@@ -114,8 +114,9 @@
     .toc-title { margin: 0 0 .7rem; color: var(--good); font-size: .75rem; text-transform: uppercase; letter-spacing: .12em; }
     .toc ol { margin: 0; padding-left: 1.25rem; }
     .toc li { padding: .21rem 0; }
-    .toc a { color: var(--text); font-size: .79rem; text-decoration: none; }
+    .toc a { display: block; margin-left: -.4rem; padding: .15rem .4rem; border-left: 2px solid transparent; color: var(--text); font-size: .79rem; text-decoration: none; }
     .toc a:hover { color: var(--good); }
+    .toc a[aria-current="location"] { border-left-color: var(--good); background: var(--panel-raised); color: var(--good); font-weight: 700; }
     .manual { min-width: 0; }
     .manual section { padding: 1.6rem 0 2.2rem; border-bottom: 1px solid var(--line); scroll-margin-top: 84px; }
     .manual section:first-child { padding-top: 0; }
@@ -771,6 +772,39 @@ aura</code></pre>
       });
       applyTheme();
       initPixelFields();
+
+      const sections = [...document.querySelectorAll(".manual > section[id]")];
+      const tocLinks = [...document.querySelectorAll(".toc a[href^='#']")];
+      const setActiveSection = (id) => {
+        tocLinks.forEach((link) => {
+          if (link.hash === `#${id}`) link.setAttribute("aria-current", "location");
+          else link.removeAttribute("aria-current");
+        });
+      };
+      if (sections.length && tocLinks.length) {
+        const initialSection = sections.find((section) => section.id === window.location.hash.slice(1)) ?? sections[0];
+        setActiveSection(initialSection.id);
+        tocLinks.forEach((link) => link.addEventListener("click", () => setActiveSection(link.hash.slice(1))));
+
+        let sectionUpdatePending = false;
+        const updateActiveSection = () => {
+          sectionUpdatePending = false;
+          const current = sections.reduce((active, section) => (
+            section.getBoundingClientRect().top <= 220 ? section : active
+          ), sections[0]);
+          setActiveSection(current.id);
+        };
+        const scheduleSectionUpdate = () => {
+          if (sectionUpdatePending) return;
+          sectionUpdatePending = true;
+          requestAnimationFrame(updateActiveSection);
+        };
+        window.addEventListener("scroll", scheduleSectionUpdate, { passive: true });
+        window.addEventListener("resize", scheduleSectionUpdate);
+        window.addEventListener("hashchange", scheduleSectionUpdate);
+        window.addEventListener("pageshow", scheduleSectionUpdate);
+        scheduleSectionUpdate();
+      }
 
       const search = document.querySelector("#guide-search");
       const filterButtons = document.querySelectorAll("[data-filter]");
