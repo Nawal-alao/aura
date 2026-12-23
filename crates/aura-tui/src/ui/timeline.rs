@@ -119,10 +119,14 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let panel_title = (!app.frameless).then_some(title.as_str());
     let mut inner = crate::ui::panel::draw(frame, app, area, panel_title, focused);
 
-    if let Some(room) = app.selected().filter(|room| room.is_space) {
+    if let Some(unjoined_space) = app
+        .selected()
+        .filter(|room| room.is_space)
+        .map(|room| room.unjoined)
+    {
         app.links.clear();
         app.image_placements.clear();
-        let hint = if room.unjoined {
+        let hint = if unjoined_space {
             "Entrée : plier/déplier · S : parcourir · U : rejoindre"
         } else {
             "Entrée : plier/déplier · S : parcourir"
