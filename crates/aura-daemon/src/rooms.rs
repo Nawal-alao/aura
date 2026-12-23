@@ -254,7 +254,7 @@ pub fn summarise(facts: Vec<RoomFacts>) -> Vec<RoomSummary> {
             .filter(|index| !selected_ids.contains(&facts[*index].room_id))
             .collect();
 
-        while selected.len() + missing.len() + 1 > MAX_ROOMS {
+        while !missing.is_empty() && selected.len() + missing.len() + 1 > MAX_ROOMS {
             let Some(evict) = selected.iter().rposition(|index| {
                 let room_id = facts[*index].room_id.as_str();
                 selected_candidates.contains(room_id)
