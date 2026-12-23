@@ -709,7 +709,10 @@ pub(crate) fn compact(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, ComposerNote, Connection, Effect, Message, Pane, Tone, compact, draw_timeline};
+    use super::{
+        App, ComposerNote, Connection, Effect, Message, Pane, Tone, compact, draw_timeline,
+        selected_messages,
+    };
     use crate::keymap::{Action, Key, Mode};
     use crate::markdown::LinkDisplay;
     use crate::style::Styles;
@@ -2625,7 +2628,7 @@ mod tests {
         assert!(!app.select_room("!s"), "spaces cannot be opened");
         assert_eq!(app.act(Action::Insert), Effect::None);
         assert!(!crate::ui::composer::shows_prompt(&app));
-        assert!(ui::selected_messages(&app).is_none());
+        assert!(selected_messages(&app).is_none());
 
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal
