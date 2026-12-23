@@ -2230,27 +2230,28 @@ impl App {
             // Show banner if config allows, terminal supports it, and NO_COLOR not set.
             self.show_first_sync_banner = self.config_sync_banner_enabled();
             self.first_sync_error = None;
-        } else if timed_out && was_first_sync {
-            // First sync timed out: show error on banner.
-            self.first_sync_error = Some(format!(
-                "timed out after {}s — the server is unreachable or the session has expired",
-                self.sync_timeout_s
-            ));
-            self.show_first_sync_banner = self.config_sync_banner_enabled();
-        } else if rooms_arrived && was_first_sync {
-            // Rooms arrived during first sync: transition to rooms view.
+        } else if was_first_sync && (rooms_arrived || status.phase == Phase::Live) {
+            // Rooms arrived or the daemon is live: leave the first-sync screen,
+            // even if the local timeout window elapsed while reconnecting.
             self.first_sync_started = None;
             self.first_sync_step = aura_core::SyncStep::Done;
             self.first_sync_rooms_count = now_rooms;
             self.show_first_sync_banner = false;
             self.first_sync_error = None;
-        } else if !is_first_sync_now && was_first_sync {
+        } else if was_first_sync && (!is_first_sync_now || status.phase == Phase::Error) {
             // Exiting first sync (sync completed/failed without rooms).
             self.first_sync_started = None;
             self.first_sync_step = aura_core::SyncStep::Done;
             self.first_sync_rooms_count = now_rooms;
             self.show_first_sync_banner = false;
             self.first_sync_error = None;
+        } else if timed_out && is_first_sync_now {
+            // Still waiting for the first rooms after the timeout window.
+            self.first_sync_error = Some(format!(
+                "timed out after {}s — the server is unreachable or the session has expired",
+                self.sync_timeout_s
+            ));
+            self.show_first_sync_banner = self.config_sync_banner_enabled();
         } else if is_first_sync_now {
             // Still in first sync: update step and room count.
             self.first_sync_step = status.step;
