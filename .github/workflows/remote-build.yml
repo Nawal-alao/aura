@@ -28,6 +28,53 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test Matrix TUI rendering regressions
+        run: |
+          cargo test --locked -p aura-matrix-tui reply
+          cargo test --locked -p aura-matrix-tui divider
+          cargo test --locked -p aura-matrix-tui a_new_day_opens_a_separator
+          cargo test --locked -p aura-matrix-tui the_sidebar_shows_one_heading_per_kind_in_tree_order
+          cargo test --locked -p aura-matrix-tui frameless_falls_back_to_a_rule_when_the_surface_matches_the_page
+          cargo test --locked -p aura-matrix-tui frameless_timeline_starts_with_messages_not_a_room_title
+
+      - name: Test history and sidebar regressions
+        run: |
+          cargo test --locked -p aura-matrix-tui a_page_of_older_messages_lands_in_front_without_moving_the_reader
+          cargo test --locked -p aura-matrix-tui older_page_arrival_keeps_the_selected_message_at_the_same_screen_line
+          cargo test --locked -p aura-matrix-tui a_room_paged_to_its_start_is_not_asked_again
+          cargo test --locked -p aura-matrix-tui older_history_is_requested_five_messages_before_the_top
+          cargo test --locked -p aura-matrix-tui wheel_scrolling_to_five_messages_from_the_top_requests_older_history
+          cargo test --locked -p aura-matrix-tui cursor_message_stays_visible_in_a_long_mixed_timeline
+          cargo test --locked -p aura-matrix-tui starting_older_history_keeps_the_cursor_visible_when_the_spinner_appears
+          cargo test --locked -p aura-matrix-tui older_history_failure_keeps_the_room_retryable_and_shows_the_hint
+          cargo test --locked -p aura-matrix-tui first_history_load_keeps_its_spinner_inside_a_frameless_conversation
+          cargo test --locked -p aura-matrix-tui a_space_never_opens_as_a_room_and_shows_navigation_instead_of_messages
+          cargo test --locked -p aura-matrix-tui open_room_yields_an_effect_carrying_the_id
+          cargo test --locked -p aura-matrix-tui a_space_does_not_create_a_bufferline_tab
+          cargo test --locked -p aura-matrix-tui a_folded_space_shows_the_unread_total_of_all_descendant_rooms
+          cargo test --locked -p aura-matrix-tui set_status_keeps_the_open_room_after_spaces_are_alphabetized
+          cargo test --locked -p aura-matrix-tui only_the_first_space_and_first_root_room_open_sections
+          cargo test --locked -p aura-matrix-daemon children_sort_direct_rooms_before_subspaces_case_insensitively
+          cargo test --locked -p aura-matrix-daemon root_spaces_sort_before_rooms_and_root_rooms_keep_relevance_order
+          cargo test --locked -p aura-matrix-daemon the_rail_survives_an_uncle_below_the_branch
+          cargo test --locked -p aura-matrix-daemon the_cap_reserves_a_space_needed_by_a_selected_child
+          cargo test --locked -p aura-matrix-daemon names_a_room_from_its_name_then_heroes_then_placeholder
+          cargo test --locked -p aura-matrix-daemon unnamed_display_placeholders_do_not_change_which_rooms_survive_the_cap
+          cargo test --locked -p aura-matrix-core a_failed_older_page_is_distinct_from_an_exhausted_page
+
+      - name: Test unjoined parent spaces
+        run: |
+          cargo test --locked -p aura-matrix-daemon a_named_unjoined_parent_is_synthesized_and_kept_out_of_joined_rooms
+          cargo test --locked -p aura-matrix-daemon an_unreadable_parent_does_not_move_its_child_out_of_rooms
+          cargo test --locked -p aura-matrix-daemon a_joined_parent_remains_a_verified_space
+          cargo test --locked -p aura-matrix-daemon a_parent_needed_by_a_child_is_reserved_within_the_room_cap
+          cargo test --locked -p aura-matrix-daemon parent_name_lookups_are_deduplicated_cached_and_session_scoped
+          cargo test --locked -p aura-matrix-tui an_unjoined_space_requires_confirmation_before_joining
+          cargo test --locked -p aura-matrix-tui declining_an_unjoined_space_join_clears_the_confirmation
+          cargo test --locked -p aura-matrix-tui an_unjoined_parent_is_marked_in_the_sidebar
+          cargo test --locked -p aura-matrix-tui unjoined_space_timeline_shows_join_confirmation_key
+          cargo test --locked -p aura-matrix-tui joining_a_parent_space_does_not_open_a_conversation
+
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 

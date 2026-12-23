@@ -3,10 +3,9 @@
 //!
 //! Framed mode draws the familiar rounded border, and the border's colour is the
 //! focus signal. Frameless mode drops the border: each panel is a recessed
-//! surface inset by a column, with its title on a quiet header line. Focus is
-//! then carried by an accent bar down the left edge and an accent title. When
-//! the surface is too close to the page to separate the panels on its own, the
-//! left edge carries a quiet rule instead.
+//! surface inset by a column, with an optional title on a quiet header line.
+//! Focus is carried by the lualine and any visible title. When the surface
+//! cannot separate panels from the page, a thin foreground rule marks the edge.
 //!
 //! Overlays (help, the theme picker, choice lists) draw their own borders and do
 //! not go through here; frameless is a property of the body, not of the window.
@@ -26,12 +25,13 @@ use crate::ui::App;
 /// rooms list). Frameless mode paints its own recessed surface explicitly.
 ///
 /// `title` is the bare title; the padding around it is added here so the two
-/// modes agree on what a panel is called.
+/// modes agree on what a panel is called. Frameless panels may omit it when
+/// another part of the chrome already names their content.
 pub(crate) fn draw(
     frame: &mut Frame,
     app: &App,
     area: Rect,
-    title: &str,
+    title: Option<&str>,
     focused: bool,
 ) -> Rect {
     if app.frameless {
@@ -45,7 +45,7 @@ fn framed(
     frame: &mut Frame,
     styles: &Styles,
     area: Rect,
-    title: &str,
+    title: Option<&str>,
     focused: bool,
 ) -> Rect {
     let border = if focused {
@@ -59,14 +59,24 @@ fn framed(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Plain)
-        .border_style(border)
-        .title(Span::styled(format!(" {title} "), styles.muted));
+        .border_style(border);
+    let block = if let Some(title) = title {
+        block.title(Span::styled(format!(" {title} "), styles.muted))
+    } else {
+        block
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
     inner
 }
 
-fn frameless(frame: &mut Frame, styles: &Styles, area: Rect, title: &str, focused: bool) -> Rect {
+fn frameless(
+    frame: &mut Frame,
+    styles: &Styles,
+    area: Rect,
+    title: Option<&str>,
+    focused: bool,
+) -> Rect {
     // The panel is a recessed surface against the window background.
     frame.render_widget(Block::default().style(styles.surface), area);
 
@@ -74,8 +84,8 @@ fn frameless(frame: &mut Frame, styles: &Styles, area: Rect, title: &str, focuse
         return area;
     }
 
-    // No focus bar: the lualine and the title colour say where you are. Panes
-    // past the first keep a thin separator when the fill cannot tell them apart.
+    // Focus lives in the lualine and any visible title. Adjacent panes keep a
+    // thin separator when the fill cannot tell them apart.
     if area.x > 0 && styles.panels_need_separator() {
         let edge = Rect {
             x: area.x,
@@ -83,32 +93,43 @@ fn frameless(frame: &mut Frame, styles: &Styles, area: Rect, title: &str, focuse
             width: 1,
             height: area.height,
         };
-        frame.render_widget(Block::default().style(styles.rule), edge);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::LEFT)
+                .border_type(ratatui::widgets::BorderType::Plain)
+                .border_style(styles.divider),
+            edge,
+        );
     }
 
-    // A quiet header line, in the accent colour when the pane is live.
-    let header_style = if focused { styles.accent } else { styles.muted };
-    let header = Rect {
-        x: area.x + 1,
-        y: area.y,
-        width: area.width.saturating_sub(1),
-        height: 1,
+    let header_height = if let Some(title) = title {
+        // A quiet header line, in the accent colour when the pane is live.
+        let header_style = if focused { styles.accent } else { styles.muted };
+        let header = Rect {
+            x: area.x + 1,
+            y: area.y,
+            width: area.width.saturating_sub(1),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                title.trim().to_string(),
+                header_style,
+            )))
+            .style(styles.surface),
+            header,
+        );
+        1
+    } else {
+        0
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            title.trim().to_string(),
-            header_style,
-        )))
-        .style(styles.surface),
-        header,
-    );
 
-    // One column of margin on each side, and the header row off the top.
+    // Keep the side margin and reclaim the header row when no title is needed.
     Rect {
         x: area.x + 1,
-        y: area.y + 1,
+        y: area.y + header_height,
         width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(1),
+        height: area.height.saturating_sub(header_height),
     }
 }
 
@@ -125,7 +146,7 @@ mod tests {
     /// inner area the panel reported.
     fn draw_panel(
         app: &App,
-        title: &str,
+        title: Option<&str>,
         focused: bool,
         area: Rect,
     ) -> (Terminal<TestBackend>, Rect) {
@@ -143,7 +164,7 @@ mod tests {
     fn a_framed_panel_draws_a_border_around_its_title() {
         let app = app_with(vec![]);
         let area = Rect::new(0, 0, 40, 10);
-        let (terminal, inner) = draw_panel(&app, "rooms", true, area);
+        let (terminal, inner) = draw_panel(&app, Some("rooms"), true, area);
         let text = buffer_text(&terminal);
         assert!(
             text.contains("rooms"),
@@ -162,7 +183,7 @@ mod tests {
         let mut app = app_with(vec![]);
         app.frameless = true;
         let area = Rect::new(0, 0, 40, 10);
-        let (terminal, inner) = draw_panel(&app, "rooms", false, area);
+        let (terminal, inner) = draw_panel(&app, Some("rooms"), false, area);
         let text = buffer_text(&terminal);
 
         assert!(
@@ -184,7 +205,7 @@ mod tests {
         let mut app = app_with(vec![]);
         app.frameless = true;
         let area = Rect::new(0, 0, 40, 10);
-        let (terminal, _) = draw_panel(&app, "rooms", false, area);
+        let (terminal, _) = draw_panel(&app, Some("rooms"), false, area);
         // A cell inside the panel, away from the edges, wears the surface.
         assert_eq!(bg_at(&terminal, 10, 5), app.styles.surface.bg);
     }
@@ -195,13 +216,13 @@ mod tests {
         app.frameless = true;
         let area = Rect::new(0, 0, 40, 10);
 
-        let (focused, _) = draw_panel(&app, "rooms", true, area);
+        let (focused, _) = draw_panel(&app, Some("rooms"), true, area);
         // No focus bar: the left edge wears the surface...
         assert_eq!(bg_at(&focused, 0, 5), app.styles.surface.bg, "no focus bar");
         // ...and the header is drawn in the accent too.
         assert_eq!(fg_at(&focused, 1, 0), app.styles.accent.fg);
 
-        let (unfocused, _) = draw_panel(&app, "rooms", false, area);
+        let (unfocused, _) = draw_panel(&app, Some("rooms"), false, area);
         assert_eq!(fg_at(&unfocused, 1, 0), app.styles.muted.fg);
     }
 
@@ -213,7 +234,7 @@ mod tests {
         app.frameless = true;
         assert!(!app.styles.panels_need_separator());
         let area = Rect::new(0, 0, 40, 10);
-        let (terminal, _) = draw_panel(&app, "rooms", false, area);
+        let (terminal, _) = draw_panel(&app, Some("rooms"), false, area);
         assert_eq!(
             bg_at(&terminal, 0, 5),
             app.styles.surface.bg,
@@ -235,14 +256,32 @@ mod tests {
             "equal surface and background cannot separate on their own"
         );
 
-        // The leftmost pane needs no rule: there is nothing before it.
+        // A pane with content before it draws the rule down its full edge.
         let area = Rect::new(2, 0, 38, 10);
-        let (terminal, _) = draw_panel(&app, "rooms", false, area);
-        assert_eq!(
-            bg_at(&terminal, 2, 5),
-            app.styles.rule.bg,
-            "an unfocused panel draws the quiet rule when the fill is not enough"
+        let (terminal, _) = draw_panel(&app, Some("rooms"), false, area);
+        for row in area.y..area.y + area.height {
+            assert_eq!(
+                terminal.backend().buffer()[(area.x, row)].symbol(),
+                "│",
+                "the separator is a thin line on row {row}"
+            );
+            assert_eq!(fg_at(&terminal, area.x, row), app.styles.divider.fg);
+            assert_eq!(bg_at(&terminal, area.x, row), app.styles.surface.bg);
+        }
+    }
+
+    #[test]
+    fn a_frameless_panel_without_a_title_reclaims_the_header_row() {
+        let mut app = app_with(vec![]);
+        app.frameless = true;
+        let area = Rect::new(0, 0, 40, 10);
+        let (terminal, inner) = draw_panel(&app, None, false, area);
+
+        assert!(
+            !buffer_text(&terminal).contains("rooms"),
+            "an untitled panel draws no heading"
         );
+        assert_eq!(inner, Rect::new(1, 0, area.width - 2, area.height));
     }
 
     /// The three body panels, in both modes: frameless keeps every panel's title

@@ -146,6 +146,7 @@ pub enum Action {
     ReplyToMessage,
     ReplyInThread,
     OpenAttachment,
+    ToggleQuote,
     ToggleReaction,
     MarkRead,
 
@@ -157,6 +158,8 @@ pub enum Action {
     ToggleSpace,
     /// Browse the hierarchy of the space under the cursor.
     BrowseSpace,
+    /// Ask to join a parent space the reader has not joined.
+    JoinUnjoinedSpace,
     /// Join the room previewed in the space browser.
     JoinFromPreview,
 
@@ -222,6 +225,7 @@ impl Action {
             Self::ReplyToMessage => "reply",
             Self::ReplyInThread => "reply in thread",
             Self::OpenAttachment => "open attachment",
+            Self::ToggleQuote => "expand or collapse quote",
             Self::ToggleReaction => "toggle your reaction",
             Self::MarkRead => "mark the room read",
             Self::Search => "search the timeline",
@@ -238,6 +242,7 @@ impl Action {
             Self::ToggleCompose => "focus the composer",
             Self::ToggleSpace => "fold the space",
             Self::BrowseSpace => "browse the rooms of a space",
+            Self::JoinUnjoinedSpace => "join the unjoined space (confirm)",
             Self::JoinFromPreview => "join the previewed room",
             Self::NewRoom => "create a room",
             Self::NewSpace => "create a space",
@@ -316,6 +321,7 @@ impl Action {
             | Self::ShrinkPane
             | Self::GrowPane
             | Self::BrowseSpace
+            | Self::JoinUnjoinedSpace
             | Self::JoinFromPreview
             | Self::NewRoom
             | Self::NewSpace => Navigation,
@@ -323,6 +329,7 @@ impl Action {
             | Self::ReplyToMessage
             | Self::ReplyInThread
             | Self::OpenAttachment
+            | Self::ToggleQuote
             | Self::EditMessage
             | Self::DeleteMessage
             | Self::ToggleReaction
@@ -525,6 +532,7 @@ pub fn defaults() -> Keymap {
     // `t` starts (or continues) a thread on the message under the cursor, next
     // to the flat `R` reply so the two answers are one keystroke apart.
     map.bind(Mode::Normal, Key::Char('t'), Action::ReplyInThread);
+    map.bind(Mode::Normal, Key::Char('v'), Action::ToggleQuote);
     // `O` opens the attachment on the cursor's row with the system viewer.
     map.bind(Mode::Normal, Key::Char('O'), Action::OpenAttachment);
     map.bind(Mode::Normal, Key::Char('L'), Action::OpenLogin);
@@ -560,6 +568,7 @@ pub fn defaults() -> Keymap {
     // `S` opens the space under the cursor: the initial of "space", and free
     // where most of the lowercase letters are already chat verbs.
     map.bind(Mode::Normal, Key::Char('S'), Action::BrowseSpace);
+    map.bind(Mode::Normal, Key::Char('U'), Action::JoinUnjoinedSpace);
     // `C` creates a room, the way a chat client's "compose new" key would; the
     // lowercase `c` is already "mark read". Ctrl-n is the vim/readline "new"
     // reflex beside it, and creates a space.
@@ -782,7 +791,8 @@ mod tests {
         assert_eq!(lookup(Mode::Normal, "pagedown"), Some(Action::PageDown));
         assert_eq!(lookup(Mode::Normal, "R"), Some(Action::ReplyToMessage));
         assert_eq!(lookup(Mode::Normal, "r"), Some(Action::ReactToMessage));
-        assert_eq!(lookup(Mode::Normal, "i"), Some(Action::Insert));
+        assert_eq!(lookup(Mode::Normal, "v"), Some(Action::ToggleQuote));
+        assert_eq!(lookup(Mode::Normal, "i"), Some(Action::ToggleCompose));
         assert_eq!(lookup(Mode::Normal, ":"), Some(Action::EnterCommand));
         assert_eq!(lookup(Mode::Normal, "esc"), None);
     }
@@ -909,9 +919,10 @@ mod tests {
     fn help_listing_is_sorted_and_complete() {
         let bindings = defaults().bindings(Mode::Normal);
         assert!(bindings.len() > 10);
-        // `insert` must be reachable in normal mode, so it is worth confirming
-        // the listing is not accidentally empty per mode.
-        assert!(bindings.iter().any(|(_, a)| *a == Action::Insert));
+        assert!(
+            bindings.iter().any(|(_, action)| *action == Action::ToggleQuote),
+            "the quote toggle is discoverable in the normal-mode help"
+        );
     }
 
     /// The link verbs are part of the discoverable surface: a key nobody can
@@ -948,15 +959,17 @@ mod tests {
         );
     }
 
-    /// The browser's verbs are part of the discoverable surface too: `S` opens a
-    /// space and `J` joins the room it is previewing, both under navigation so a
-    /// reader looking for "where do I go" finds them.
+    /// Space verbs are part of the discoverable surface too: `S` opens the
+    /// browser, `U` asks to join an unjoined parent, and `J` joins a preview.
     #[test]
-    fn the_space_browser_verbs_are_bound_and_listed() {
+    fn the_space_verbs_are_bound_and_listed() {
         assert_eq!(map(Mode::Normal, "S"), Some(Action::BrowseSpace));
+        assert_eq!(map(Mode::Normal, "U"), Some(Action::JoinUnjoinedSpace));
         assert_eq!(map(Mode::Normal, "J"), Some(Action::JoinFromPreview));
         assert_eq!(Action::BrowseSpace.category(), Category::Navigation);
+        assert_eq!(Action::JoinUnjoinedSpace.category(), Category::Navigation);
         assert_eq!(Action::JoinFromPreview.category(), Category::Navigation);
+        assert!(!Action::JoinUnjoinedSpace.describe().is_empty());
         assert!(!Action::JoinFromPreview.describe().is_empty());
     }
 

@@ -33,7 +33,7 @@ impl RoomCounts {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSummary {
     pub room_id: String,
-    /// Display name, or the room id when the room has no name.
+    /// Display name, or a readable placeholder when the room has no name.
     pub name: String,
     /// `direct` for 1:1, `group` for rooms, `lowpriority` for anything muted.
     pub kind: RoomKind,
@@ -69,6 +69,13 @@ pub struct RoomSummary {
     /// rules as any other room. What differs is what the sidebar draws.
     #[serde(default)]
     pub is_space: bool,
+    /// True for a parent space declared by a room the reader has joined, but
+    /// which the reader has not joined themselves.
+    ///
+    /// Such a row is metadata-only: it can be folded and browsed, but must
+    /// never be treated like an open conversation.
+    #[serde(default)]
+    pub unjoined: bool,
     /// The spaces this room is listed under, best candidate first.
     ///
     /// Published rather than derived in the TUI because only the daemon can
@@ -106,10 +113,9 @@ pub struct RoomSummary {
     pub continuing_rails: u8,
     /// Whether the sidebar starts a new labelled section here.
     ///
-    /// True for every top-level space, and for the first top-level room: the
-    /// TUI has no idea which roots are spaces until it has drawn one, and
-    /// deciding the grouping here keeps the tree's single implementation in
-    /// the daemon.
+    /// True for the first root space and first root room. Each group has one
+    /// heading, and deciding the grouping here keeps the tree's single
+    /// implementation in the daemon.
     #[serde(default)]
     pub opens_block: bool,
 }
@@ -943,6 +949,10 @@ pub enum Event {
         messages: Vec<TimelineMessage>,
         more: bool,
     },
+    /// An older page could not be fetched. Unlike an empty page with
+    /// `more: false`, this leaves the daemon's pagination token valid so the
+    /// reader can retry.
+    HistoryPageFailed { room_id: String, reason: String },
     /// The rooms of a space, answering [`Command::SpaceHierarchy`].
     ///
     /// Sent to every attached client rather than only the one that asked, for
@@ -1277,6 +1287,28 @@ mod tests {
 
         let Event::HistoryFailed { room_id, reason } = serde_json::from_str(&json).unwrap() else {
             panic!("expected a history failure");
+        };
+        assert_eq!(room_id, "!a:matrix.org");
+        assert_eq!(reason, "network down");
+    }
+
+    #[test]
+    fn a_failed_older_page_is_distinct_from_an_exhausted_page() {
+        let json = serde_json::to_string(&super::Event::HistoryPageFailed {
+            room_id: "!a:matrix.org".to_string(),
+            reason: "network down".to_string(),
+        })
+        .unwrap();
+        assert!(
+            json.starts_with(
+                r#"{"event":"history-page-failed","room_id":"!a:matrix.org","reason":"#
+            ),
+            "{json}"
+        );
+
+        let Event::HistoryPageFailed { room_id, reason } = serde_json::from_str(&json).unwrap()
+        else {
+            panic!("expected an older-page failure");
         };
         assert_eq!(room_id, "!a:matrix.org");
         assert_eq!(reason, "network down");

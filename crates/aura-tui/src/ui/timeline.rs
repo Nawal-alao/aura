@@ -6,14 +6,14 @@
 //! plain, the shape the tests pin. Links are collected as they are drawn so a
 //! click can be resolved back to its target.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use aura_core::config::ReplyGlyph;
 use aura_core::config::ReplyGlyphColour;
 use aura_theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -24,7 +24,7 @@ use crate::style::Styles;
 use crate::ui::shimmer;
 use crate::ui::{App, Message, Pane, Reaction, selected_messages};
 use crate::ui::{HISTORY_GHOST_DELAY, HistoryLoad};
-use crate::wrap::wrap_lines;
+use crate::wrap::{spans_to_line, styled_chars, wrap_lines};
 
 /// Normalizes text for display, handling ambiguous-width characters.
 ///
@@ -104,27 +104,9 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let styles = &app.styles;
     let focused = app.pane == Pane::Timeline;
 
-    let title = match app.selected() {
-        Some(room) => {
-            let mut title = room.name.clone();
-            // The spinner rides the pane's own title, not the message area: the
-            // skeleton is the timeline's only body while it loads, and a second
-            // moving thing inside it would read as noise.
-            if let Some(load) = app
-                .history_load(&room.room_id)
-                .filter(|load| load.is_loading())
-            {
-                let glyph = if app.animations {
-                    crate::ui::spinner::frame(load.elapsed(), app.spinner_unicode)
-                } else {
-                    crate::ui::spinner::still(app.spinner_unicode)
-                };
-                title = format!("{title} {glyph}");
-            }
-            title
-        }
-        None => "timeline".to_string(),
-    };
+    let title = app
+        .selected()
+        .map_or_else(|| "timeline".to_string(), |room| room.name.clone());
 
     // Frameless panels sit on a recessed surface; framed panels are transparent
     // and flush with the page, so the terminal's transparency shows through.
@@ -134,7 +116,84 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
         styles.background
     };
 
-    let inner = crate::ui::panel::draw(frame, app, area, &title, focused);
+    let panel_title = (!app.frameless).then_some(title.as_str());
+    let mut inner = crate::ui::panel::draw(frame, app, area, panel_title, focused);
+
+    if let Some(unjoined_space) = app
+        .selected()
+        .filter(|room| room.is_space)
+        .map(|room| room.unjoined)
+    {
+        app.links.clear();
+        app.image_placements.clear();
+        let hint = if unjoined_space {
+            "Entrée : plier/déplier · S : parcourir · U : rejoindre"
+        } else {
+            "Entrée : plier/déplier · S : parcourir"
+        };
+        frame.render_widget(Paragraph::new(hint).style(styles.faint), inner);
+        return;
+    }
+
+    let status = app.selected().and_then(|room| {
+        if app.older_loads.contains(&room.room_id) {
+            Some((
+                "chargement des anciens messages…".to_string(),
+                app.older_load_elapsed(&room.room_id).unwrap_or_default(),
+            ))
+        } else if let Some(reason) = app.older_failures.get(&room.room_id) {
+            Some((
+                format!("échec, appuie sur k pour réessayer: {reason}"),
+                std::time::Duration::ZERO,
+            ))
+        } else if let Some(load @ HistoryLoad::Loading { .. }) = app
+            .history_load(&room.room_id)
+            .filter(|load| load.is_loading())
+        {
+            Some(("chargement des messages…".to_string(), load.elapsed()))
+        } else if app.history_exhausted.contains(&room.room_id) {
+            Some((
+                "début de la conversation".to_string(),
+                std::time::Duration::ZERO,
+            ))
+        } else {
+            None
+        }
+    });
+    if let Some((label, elapsed)) = status
+        && inner.height > 0
+    {
+        let failed = label.starts_with("échec");
+        let loading = label.starts_with("chargement");
+        let style = if failed {
+            styles.danger
+        } else if label == "début de la conversation" {
+            styles.faint
+        } else {
+            styles.accent
+        };
+        let prefix = if loading {
+            let glyph = if app.animations {
+                crate::ui::spinner::frame(elapsed, app.spinner_unicode)
+            } else {
+                crate::ui::spinner::still(app.spinner_unicode)
+            };
+            format!("{glyph} ")
+        } else if failed {
+            "! ".to_string()
+        } else {
+            String::new()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(label, style),
+            ])),
+            Rect { height: 1, ..inner },
+        );
+        inner.y += 1;
+        inner.height -= 1;
+    }
 
     // Real messages when the daemon has sent any, and the room's preview
     // otherwise. The fallback matters for a TUI that attaches mid-sync: showing
@@ -160,6 +219,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
                 reply_glyph: app.reply_glyph,
                 reply_glyph_colour: app.reply_glyph_colour,
                 ascii_icons: app.ascii_icons,
+                expanded_quote: app.expanded_quote.as_deref(),
             },
             if app.images_enabled {
                 Some(&app.images)
@@ -182,7 +242,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     // A pane shorter than its own content still has to draw something, so the
     // window start is clamped rather than allowed to underflow.
     let window = body.len().min(available);
-    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let skipped = app.scrollback.min(body.len().saturating_sub(window));
     let start = body.len() - window - skipped;
 
     // A motion can leave the cursor outside the window: a page hop, a jump to
@@ -196,7 +256,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
             if line < start {
                 // Cursor above the window: pull the view up to it, cursor on
                 // the top line.
-                app.scrollback = (body.len() - window - line) as u16;
+                app.scrollback = body.len() - window - line;
             } else if line >= start + window {
                 // Cursor below the window: push the view down to it, cursor on
                 // the bottom line. `start + window` is the row after the last
@@ -206,17 +266,17 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
                     .saturating_add(1)
                     .saturating_sub(window)
                     .min(body.len().saturating_sub(window));
-                app.scrollback = (body.len() - window - anchored) as u16;
+                app.scrollback = body.len() - window - anchored;
             }
         }
         // Consumed here, whether or not the cursor needed moving: the motion
         // that latched it has already been answered.
         app.view_follows_cursor = false;
     }
-    let skipped = (app.scrollback as usize).min(body.len().saturating_sub(window));
+    let skipped = app.scrollback.min(body.len().saturating_sub(window));
     let start = body.len() - window - skipped;
     // Keep the stored offset honest so hints/overlays reflect the real view.
-    app.scrollback = skipped as u16;
+    app.scrollback = skipped;
 
     // The cursor's line, patched into the visible window so a selection that
     // scrolled out of view simply stops being highlighted rather than dragging
@@ -245,7 +305,7 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
             continue;
         };
         let y = inner.y + (slot.line + top_row as usize).saturating_sub(start) as u16;
-        let x = inner.x + PREFIX_COLUMNS as u16;
+        let x = inner.x + slot.body_column as u16;
         if let Some(placement) = app.images.placement(
             &slot.mxc_uri,
             Geometry {
@@ -327,11 +387,12 @@ fn placeholder_lines(app: &App, available: usize, text_width: usize) -> Vec<Line
             if !room.preview.is_empty() {
                 let blank = Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint);
                 let label = Span::styled(
-                    format!("{:<SENDER_COLUMNS$}  ", "last message"),
+                    format!("{:<SENDER_COLUMNS$} ", "last message"),
                     styles.muted,
                 );
+                let separator = Span::styled("│ ", styles.rule);
                 let text = Span::styled(room.preview.clone(), styles.foreground);
-                vec![Line::from(vec![blank, label, text])]
+                vec![Line::from(vec![blank, label, separator, text])]
             } else {
                 vec![Line::from(Span::styled(
                     "no messages in this room yet",
@@ -364,8 +425,8 @@ const SKELETON_LENGTHS: [f32; 8] = [0.55, 0.82, 0.42, 0.9, 0.63, 0.5, 0.74, 0.6]
 /// exactly where a message body would, and of a length that varies from row to
 /// row: the shape of a conversation rather than one solid block. A soft band of
 /// light sweeps across the bars, a beat behind on each row below, so the motion
-/// descends in a diagonal -- see [`crate::ui::shimmer`]. The spinner lives in the
-/// pane's title, not here, so the timeline holds one moving thing at most.
+/// descends in a diagonal -- see [`crate::ui::shimmer`]. The spinner sits in a
+/// separate status row above the conversation body.
 ///
 /// With animations off, or on a terminal that does not advertise 24-bit colour,
 /// the bars are fixed: no sweep, no motion at all.
@@ -384,7 +445,7 @@ fn skeleton_lines(
         SKELETON_BLOCK_ASCII
     };
 
-    let indent = " ".repeat(PREFIX_COLUMNS);
+    let indent = " ".repeat(PREFIX_COLUMNS.saturating_sub(2));
     let body_cells = text_width.saturating_sub(PREFIX_COLUMNS).max(1);
     let rows = available.min(SKELETON_ROWS);
     let mut lines = Vec::with_capacity(rows);
@@ -392,7 +453,11 @@ fn skeleton_lines(
         let fraction = SKELETON_LENGTHS[row % SKELETON_LENGTHS.len()];
         let length = ((body_cells as f32 * fraction).round() as usize).clamp(1, body_cells);
 
-        let mut spans = vec![Span::raw(indent.clone())];
+        let mut spans = vec![
+            Span::raw(indent.clone()),
+            Span::styled("│", app.styles.divider),
+            Span::raw(" "),
+        ];
         if moving {
             let levels = shimmer::row_levels(elapsed, row, length);
             spans.extend(shimmer_spans(&ramp, block, &levels));
@@ -519,21 +584,75 @@ pub(crate) fn visible_slice(
 /// the conversation.
 pub(crate) const IMAGE_REQUESTS_PER_DRAW: usize = 24;
 
-/// Width of the sender column, so message bodies all start at the same column.
+/// Minimum width of the sender column, so message bodies all start at the same column.
 pub(crate) const SENDER_COLUMNS: usize = 12;
 /// Width of the clock column: "HH:MM" plus the gap after it.
 pub(crate) const CLOCK_COLUMNS: usize = 5;
+const MAX_TIMELINE_COLUMNS: usize = 100;
 
 /// Pads or truncates to `width` display columns.
 pub(crate) fn pad_to(text: &str, width: usize) -> String {
-    if text.chars().count() >= width {
-        return text
-            .chars()
-            .take(width.saturating_sub(1))
-            .collect::<String>()
-            + "…";
+    let text_width = UnicodeWidthStr::width(text);
+    if text_width > width {
+        let (prefix, _) = take_display_chars(text, width.saturating_sub(1));
+        return format!("{prefix}…");
     }
-    format!("{text}{}", " ".repeat(width - text.chars().count()))
+    format!("{text}{}", " ".repeat(width - text_width))
+}
+
+fn short_sender(sender: &str) -> &str {
+    let localpart = sender.strip_prefix('@').unwrap_or(sender);
+    localpart
+        .split_once(':')
+        .map_or(localpart, |(localpart, _)| localpart)
+}
+
+fn sender_labels(messages: &VecDeque<Message>) -> HashMap<&str, String> {
+    let mut identities: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut authors = Vec::new();
+    for message in messages {
+        authors.push(message.sender.as_str());
+        if let Some(author) = message
+            .reply
+            .as_ref()
+            .and_then(|reply| reply.author.as_deref())
+            .filter(|author| !author.is_empty() && *author != "you")
+        {
+            authors.push(author);
+        }
+    }
+    for author in &authors {
+        identities
+            .entry(short_sender(author))
+            .or_default()
+            .insert(*author);
+    }
+
+    authors
+        .into_iter()
+        .map(|author| {
+            let short = short_sender(author);
+            let label = if identities.get(short).is_some_and(|ids| ids.len() > 1) {
+                author.to_string()
+            } else {
+                short.to_string()
+            };
+            (author, label)
+        })
+        .collect()
+}
+
+fn sender_column_width(labels: &HashMap<&str, String>) -> usize {
+    labels
+        .values()
+        .map(|label| UnicodeWidthStr::width(label.as_str()))
+        .max()
+        .unwrap_or(SENDER_COLUMNS)
+        .max(SENDER_COLUMNS)
+}
+
+fn prefix_columns(sender_width: usize) -> usize {
+    CLOCK_COLUMNS + 1 + sender_width + 1 + 2
 }
 
 /// Wall-clock time of a message, as `HH:MM` in the user's local time.
@@ -654,27 +773,58 @@ pub(crate) fn reply_quote(message: &Message, messages: &VecDeque<Message>) -> Op
     Some(quote)
 }
 
-/// How many rows a reply's reference line may occupy.
-///
-/// Two is what a quote needs to be recognisable as a quote and still leave the
-/// answer most of the pane. Past that it is a message of its own, and quoting it
-/// in full buries the reply.
-pub(crate) const QUOTE_LINES: usize = 2;
+/// A compact one-line preview for a reply.
+fn reply_preview_line(
+    quote: &ReplyQuote,
+    author: &str,
+    glyph_style: Style,
+    glyph: &ReplyGlyph,
+    styles: &Styles,
+    body_width: usize,
+    prefix: &[Span<'static>],
+) -> Line<'static> {
+    let glyph_text = match glyph {
+        ReplyGlyph::Box => "↳",
+        ReplyGlyph::Ascii => ">",
+        ReplyGlyph::Nerd => glyph.glyph(),
+    };
+    let lead = if author.is_empty() {
+        format!("{glyph_text} ")
+    } else {
+        format!("{glyph_text} {author} : ")
+    };
+    let lead_width = UnicodeWidthStr::width(lead.as_str());
+    let available = if body_width == 0 {
+        usize::MAX
+    } else {
+        body_width.saturating_sub(lead_width)
+    };
+    let body_width = if quote.body.is_empty() || available == usize::MAX {
+        available
+    } else {
+        available.saturating_sub(1)
+    };
+    let (body, rest) = take_display_chars(&quote.body, body_width);
 
-/// The rows a reply's reference line is drawn on: at most [`QUOTE_LINES`].
-///
-/// The author's name is never cut. Only the quoted text is rationed, and the
-/// closing quote mark is part of the layout rather than of the text, so a quote
-/// that does not fit ends on an ellipsis at the end of the last row instead of
-/// being chopped flat at the pane's edge. Every measurement is in display
-/// cells, so a wide glyph or an emoji is never halved.
-///
-/// The glyph that opens the quote and the rail that carries a continuation are
-/// drawn by the caller's choice ([`ReplyGlyph`]), so the two rows are laid out
-/// from *those* widths rather than from a hardcoded column: a `╭─` is two cells
-/// wide and a `>` is one, and a continuation that ignored the difference would
-/// start its text a column away from the text it is continuing.
-pub(crate) fn quote_rows(
+    let mut spans = prefix.to_vec();
+    spans.push(Span::styled(glyph_text.to_string(), glyph_style));
+    if author.is_empty() {
+        spans.push(Span::raw(" "));
+    } else {
+        spans.push(Span::styled(format!(" {author} : "), styles.muted));
+    }
+    spans.push(Span::styled(body, styles.muted));
+    if !rest.is_empty() {
+        spans.push(Span::styled("…", styles.muted));
+    }
+    Line::from(spans)
+}
+
+#[cfg(test)]
+const QUOTE_LINES: usize = 2;
+
+#[cfg(test)]
+pub(super) fn quote_rows(
     quote: &ReplyQuote,
     author_style: Style,
     glyph_style: Style,
@@ -685,23 +835,13 @@ pub(crate) fn quote_rows(
     let gutter = " ".repeat(PREFIX_COLUMNS);
     let opener = glyph.glyph();
     let rail = glyph.rail();
-
-    // The text starts after the glyph and one space, on both rows: that is what
-    // lines up a continuation under the line it continues. The rail is drawn
-    // under the *start* of the glyph -- the `╭` of `╭─` -- so the words below
-    // line up with the words above, and the air between the rail and the text is
-    // whatever is left over from the glyph's own width.
     let text_column = UnicodeWidthStr::width(opener) + 1;
     let continuation_lead = text_column.saturating_sub(UnicodeWidthStr::width(rail));
-
     let available = if body_width > 0 {
         body_width.saturating_sub(text_column)
     } else {
         usize::MAX
     };
-
-    // The author is reserved whole; the closing mark is always drawn, and the
-    // ellipsis is only drawn when there is more to say.
     let author_span = if quote.author.is_empty() {
         Vec::new()
     } else {
@@ -714,39 +854,24 @@ pub(crate) fn quote_rows(
         .iter()
         .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
         .sum();
-
     let opening = Span::styled("\"", styles.quote);
     let closing = Span::styled("\"", styles.quote);
-    let ellipsis = Span::styled("\u{2026}", styles.quote);
-
+    let ellipsis = Span::styled("…", styles.quote);
     let first_room = available.saturating_sub(lead_width + 1);
     let (first, rest) = take_display_chars(&quote.body, first_room);
-    let mut rows: Vec<Line<'static>> = Vec::with_capacity(QUOTE_LINES);
-
-    let mut first_line = Vec::with_capacity(4);
-    first_line.push(Span::raw(gutter.clone()));
-    first_line.push(Span::styled(opener.to_string(), glyph_style));
-    first_line.push(Span::raw(" "));
+    let mut first_line = vec![
+        Span::raw(gutter.clone()),
+        Span::styled(opener.to_string(), glyph_style),
+        Span::raw(" "),
+    ];
     first_line.extend(author_span);
     first_line.push(opening);
     if rest.is_empty() {
-        // It fits: one row, closing mark and all.
         first_line.push(Span::styled(first, styles.quote));
         first_line.push(closing);
-        rows.push(Line::from(first_line));
-        return rows;
+        return vec![Line::from(first_line)];
     }
     first_line.push(Span::styled(first, styles.quote));
-    rows.push(Line::from(first_line));
-
-    // The second row: the rail keeps the block together, and the ellipsis says
-    // the quote went on rather than the pane having cut it off mid-sentence.
-    //
-    // A split that lands on a space leaves that space at the head of the
-    // continuation. Dropping it keeps the words lined up under the first row's
-    // text -- a leading space would push every one of them a column right and
-    // read as a ragged block -- and the character it frees is one the second
-    // row has room for anyway, since it reserves two.
     let second_room = available.saturating_sub(2);
     let (second, still_rest) = take_display_chars(rest.trim_start(), second_room);
     let mut second_line = vec![
@@ -757,8 +882,7 @@ pub(crate) fn quote_rows(
         second_line.push(ellipsis);
     }
     second_line.push(closing);
-    rows.push(Line::from(second_line));
-    rows
+    vec![Line::from(first_line), Line::from(second_line)]
 }
 
 /// The most leading characters of `text` that fit in `width` display cells, and
@@ -841,8 +965,8 @@ pub fn render_body_with_links(markdown: &str) -> (Vec<Line<'static>>, Vec<crate:
     (lines, links.take())
 }
 
-/// Fixed prefix: clock (5) + sender (12) plus the gaps between the columns.
-pub(crate) const PREFIX_COLUMNS: usize = CLOCK_COLUMNS + SENDER_COLUMNS + 3;
+/// Minimum prefix width: clock, sender, and the continuous divider.
+pub(crate) const PREFIX_COLUMNS: usize = CLOCK_COLUMNS + SENDER_COLUMNS + 4;
 
 /// How close two messages must be to share one header. Five minutes keeps a
 /// back-and-forth as one block while a fresh topic starts fresh.
@@ -856,11 +980,13 @@ pub(crate) struct ImageSlot {
     pub(crate) mxc_uri: String,
     pub(crate) cols: u16,
     pub(crate) rows: u16,
+    /// Body column after the clock, sender, and divider.
+    pub(crate) body_column: usize,
 }
 
 /// Knobs that turn the plain renderer into the one a real pane uses.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RenderOptions {
+pub(crate) struct RenderOptions<'a> {
     /// Text columns available to the timeline, border excluded. Zero means "no
     /// wrap" -- the mode the unit tests and fixtures use, where no terminal
     /// width exists.
@@ -874,9 +1000,11 @@ pub(crate) struct RenderOptions {
     pub(crate) reply_glyph_colour: ReplyGlyphColour,
     /// Whether to replace ambiguous-width symbols with ASCII equivalents.
     pub(crate) ascii_icons: bool,
+    /// The one message whose blockquote is currently expanded.
+    pub(crate) expanded_quote: Option<&'a str>,
 }
 
-impl RenderOptions {
+impl RenderOptions<'static> {
     /// No width, no decoration: the shape the unit tests use.
     #[cfg(test)]
     const PLAIN: Self = Self {
@@ -887,6 +1015,7 @@ impl RenderOptions {
         reply_glyph: ReplyGlyph::Box,
         reply_glyph_colour: ReplyGlyphColour::Sender,
         ascii_icons: false,
+        expanded_quote: None,
     };
 }
 
@@ -899,7 +1028,7 @@ pub(crate) fn render_messages(
     messages: &VecDeque<Message>,
     styles: &Styles,
     theme: &Theme,
-    height: usize,
+    _height: usize,
     cursor: Option<&str>,
     search_query: &str,
 ) -> (Vec<Line<'static>>, Option<usize>) {
@@ -908,7 +1037,7 @@ pub(crate) fn render_messages(
         messages,
         styles,
         theme,
-        height,
+        _height,
         RenderOptions::PLAIN,
         None,
         cursor,
@@ -916,6 +1045,120 @@ pub(crate) fn render_messages(
         &mut discarded,
     );
     (lines, cursor_line)
+}
+
+fn wrap_message_lines(
+    lines: Vec<Line<'static>>,
+    width: usize,
+    expanded_quote: bool,
+    styles: &Styles,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return lines;
+    }
+
+    let mut wrapped = Vec::new();
+    for mut line in lines {
+        if !is_blockquote_line(&line) {
+            wrapped.extend(wrap_lines(vec![line], width));
+            continue;
+        }
+
+        let prefix = line.spans.remove(0);
+        let content = prefix.content.strip_prefix("│ ").unwrap_or_default();
+        if !content.is_empty() {
+            line.spans
+                .insert(0, Span::styled(content.to_string(), prefix.style));
+        }
+        let quote_width = width.saturating_sub(2).max(1);
+        for mut row in wrap_lines(vec![line], quote_width) {
+            row.spans.insert(0, Span::styled("│ ", prefix.style));
+            wrapped.push(row);
+        }
+    }
+
+    collapse_blockquotes(wrapped, width, expanded_quote, styles)
+}
+
+fn collapse_blockquotes(
+    lines: Vec<Line<'static>>,
+    width: usize,
+    expanded_quote: bool,
+    styles: &Styles,
+) -> Vec<Line<'static>> {
+    let mut collapsed = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        if !is_blockquote_line(&lines[index]) {
+            collapsed.push(lines[index].clone());
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        while index < lines.len() && is_blockquote_line(&lines[index]) {
+            index += 1;
+        }
+        let quote = &lines[start..index];
+        if quote.len() <= 2 {
+            collapsed.extend_from_slice(quote);
+        } else if expanded_quote {
+            collapsed.extend_from_slice(&quote[..quote.len() - 1]);
+            collapsed.push(append_fitting_suffix(
+                quote.last().expect("nonempty quote"),
+                " [v]",
+                width,
+                "v",
+                styles,
+            ));
+        } else {
+            collapsed.push(quote[0].clone());
+            collapsed.push(append_fitting_suffix(
+                &quote[1], "… [v]", width, "[v]", styles,
+            ));
+        }
+    }
+    collapsed
+}
+
+fn is_blockquote_line(line: &Line<'_>) -> bool {
+    line.spans.first().is_some_and(|span| {
+        span.content.starts_with("│ ") && span.style.add_modifier.contains(Modifier::ITALIC)
+    })
+}
+
+fn is_blank_line(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|span| span.content.is_empty())
+}
+
+fn append_fitting_suffix(
+    line: &Line<'static>,
+    suffix: &str,
+    width: usize,
+    narrow_suffix: &str,
+    styles: &Styles,
+) -> Line<'static> {
+    let suffix = if UnicodeWidthStr::width(suffix) <= width {
+        suffix
+    } else {
+        narrow_suffix
+    };
+    let available = width.saturating_sub(UnicodeWidthStr::width(suffix));
+    let mut used = 0;
+    let mut content = Vec::new();
+    for (ch, style) in styled_chars(line) {
+        let cells = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cells > available {
+            break;
+        }
+        used += cells;
+        content.push((ch, style));
+    }
+    let mut result = spans_to_line(content);
+    result
+        .spans
+        .push(Span::styled(suffix.to_string(), styles.quote));
+    result
 }
 
 /// Formats messages into styled lines, newest last, plus the inline images they
@@ -931,8 +1174,8 @@ pub(crate) fn render_timeline(
     messages: &VecDeque<Message>,
     styles: &Styles,
     theme: &Theme,
-    height: usize,
-    options: RenderOptions,
+    _height: usize,
+    options: RenderOptions<'_>,
     images: Option<&ImageCache>,
     cursor: Option<&str>,
     search_query: &str,
@@ -942,10 +1185,25 @@ pub(crate) fn render_timeline(
     let mut cursor_line = None;
     let mut slots: Vec<ImageSlot> = Vec::new();
 
-    // Blank gutter matching "HH:MM " plus the padded sender field and its gap.
-    let indent = " ".repeat(PREFIX_COLUMNS);
-    let indent_span = Span::styled(indent.clone(), styles.muted);
-    let body_width = options.width.saturating_sub(PREFIX_COLUMNS);
+    let labels = sender_labels(messages);
+    let sender_width = sender_column_width(&labels);
+    let body_column = prefix_columns(sender_width);
+    let prefix_before_rule = body_column - 2;
+    let render_width = if options.width == 0 {
+        0
+    } else {
+        options.width.min(MAX_TIMELINE_COLUMNS)
+    };
+    let body_width = if render_width == 0 {
+        0
+    } else {
+        render_width.saturating_sub(body_column).max(1)
+    };
+    let continuation_prefix = vec![
+        Span::raw(" ".repeat(prefix_before_rule)),
+        Span::styled("│", styles.divider),
+        Span::raw(" "),
+    ];
 
     let mut prev_sender: Option<&str> = None;
     let mut prev_timestamp: u64 = 0;
@@ -953,9 +1211,11 @@ pub(crate) fn render_timeline(
 
     for message in messages {
         let label = if message.is_own {
-            "you"
+            "you".to_string()
         } else {
-            &message.sender
+            labels
+                .get(message.sender.as_str())
+                .map_or_else(|| short_sender(&message.sender).to_string(), String::clone)
         };
 
         let selected = cursor == Some(message.event_id.as_str());
@@ -970,16 +1230,18 @@ pub(crate) fn render_timeline(
             if let Some(previous) = prev_day
                 && previous != day
             {
-                lines.push(date_separator(options.width, &date_label(day), styles));
+                if !lines.is_empty() && !lines.last().is_some_and(is_blank_line) {
+                    lines.push(Line::from(""));
+                }
+                lines.push(date_separator(render_width, &date_label(day), styles));
+                lines.push(Line::from(""));
                 prev_sender = None;
             }
             prev_day = Some(day);
         }
 
         // A run of messages from one person, close in time, shares one header.
-        // A reply never joins a run: its quote line carries the header itself.
         let grouped = options.group_senders
-            && message.reply.is_none()
             && prev_sender == Some(message.sender.as_str())
             && message.timestamp >= prev_timestamp
             && message.timestamp - prev_timestamp <= GROUP_WINDOW;
@@ -989,24 +1251,30 @@ pub(crate) fn render_timeline(
         let (clock_span, sender_span) = if grouped {
             (
                 Span::styled(" ".repeat(CLOCK_COLUMNS + 1), styles.faint),
-                Span::styled(" ".repeat(SENDER_COLUMNS + 2), styles.faint),
+                Span::styled(" ".repeat(sender_width + 1), styles.faint),
             )
         } else {
             let clock = clock_label(message.timestamp);
-            let sender_field = pad_to(label, SENDER_COLUMNS);
+            let sender_field = pad_to(&label, sender_width);
             // Own messages keep the theme's own-message colour; everyone else
             // gets a stable colour from their name, so a busy room reads as a
             // set of people rather than a wall of one grey.
             let sender_style = if message.is_own {
                 styles.own
             } else {
-                styles.sender(label)
+                styles.sender(&label)
             };
             (
                 Span::styled(format!("{clock} "), styles.faint),
-                Span::styled(format!("{sender_field}  "), sender_style),
+                Span::styled(format!("{sender_field} "), sender_style),
             )
         };
+        let header_prefix = vec![
+            clock_span.clone(),
+            sender_span.clone(),
+            Span::styled("│", styles.divider),
+            Span::raw(" "),
+        ];
 
         let mut body_lines = if !message.decrypted {
             // Permanent-looking but actionable: a missing key is often recoverable
@@ -1039,71 +1307,71 @@ pub(crate) fn render_timeline(
                 &mut links.urls,
             )
         };
-        if options.width > 0 {
-            body_lines = wrap_lines(body_lines, body_width);
-        }
+        body_lines = wrap_message_lines(
+            body_lines,
+            body_width,
+            render_width > 0 && options.expanded_quote == Some(message.event_id.as_str()),
+            styles,
+        );
 
-        // A reply opens with its reference line, which has no owner: a blank
-        // gutter the width of the clock and sender field, an arrow, then the
-        // quoted line. Nothing here names a writer, so the quote cannot be
-        // mistaken for the answer itself.
-        //
-        // It is the *answer's* heading, so it is pushed off the message above
-        // by a blank row: glued to the previous message it read as a footnote
-        // to it, and a reply answered the wrong message at a glance.
         let quote = reply_quote(message, messages);
-        if quote.is_some() && !lines.is_empty() {
+        let has_quote = quote.is_some();
+        let starts_group = options.group_senders && !grouped;
+        if !lines.is_empty()
+            && (starts_group || (!options.group_senders && has_quote))
+            && !lines.last().is_some_and(is_blank_line)
+        {
             lines.push(Line::from(""));
         }
-        if let Some(quote) = quote {
-            // The name is drawn in the author's own colour -- `you` gets the
-            // theme's own colour, and a quote whose reference the daemon could
-            // not resolve has no name to draw at all.
-            let author_style = if quote.author.is_empty() {
-                styles.muted
-            } else if quote.author == "you" {
-                styles.own
+        let message_line_idx = lines.len();
+        if let Some(quote) = quote.as_ref() {
+            let author = if quote.author == "you" {
+                quote.author.clone()
             } else {
-                styles.sender(&quote.author)
+                labels
+                    .get(quote.author.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| short_sender(&quote.author).to_string())
             };
-            // The glyphs take that same colour, quieted toward the background,
-            // so the name beside them stays the loudest thing on the line.
-            let author_colour = (!quote.author.is_empty())
-                .then_some(author_style.fg)
-                .flatten();
-            let glyph_style = styles.reply_glyph(author_colour, options.reply_glyph_colour);
-
-            for row in quote_rows(
-                &quote,
-                author_style,
+            let glyph_style = styles.reply_glyph(None, options.reply_glyph_colour);
+            let prefix = if grouped {
+                continuation_prefix.as_slice()
+            } else {
+                header_prefix.as_slice()
+            };
+            lines.push(reply_preview_line(
+                quote,
+                &author,
                 glyph_style,
                 &options.reply_glyph,
                 styles,
                 body_width,
-            ) {
-                lines.push(row);
-            }
+                prefix,
+            ));
         }
 
-        // The header -- clock and sender -- goes with the answer, on the first
-        // line of the body, never on the quote line above. A normal message
-        // lands the same way, so the two cases share one path.
-        let header_line_idx = lines.len();
+        // A reply's preview owns the header row; its answer starts in the body
+        // column below. Grouped replies omit the header just like other rows.
+        let body_line_idx = lines.len();
+        let header_line_idx = if has_quote && !grouped {
+            message_line_idx
+        } else {
+            body_line_idx
+        };
         for (index, md_line) in body_lines.into_iter().enumerate() {
-            let mut spans = if index == 0 {
-                vec![clock_span.clone(), sender_span.clone()]
+            let mut spans = if index == 0 && !has_quote {
+                header_prefix.clone()
             } else {
-                // Continuation lines are indented under the body column.
-                vec![indent_span.clone()]
+                continuation_prefix.clone()
             };
             spans.extend(md_line.spans);
             lines.push(Line::from(spans));
         }
 
-        // The cursor highlight covers the header line -- the one that names
-        // whoever wrote the row -- not a reply's quote line above it.
-        if cursor_line.is_none() && selected && lines.len() > header_line_idx {
-            cursor_line = Some(header_line_idx);
+        // Selection starts at the first visible row for this message: its
+        // header, or a reply's combined header and quote preview.
+        if cursor_line.is_none() && selected && lines.len() > message_line_idx {
+            cursor_line = Some(message_line_idx);
         }
 
         // Inline image: the caption row was just drawn; the image takes the
@@ -1123,15 +1391,14 @@ pub(crate) fn render_timeline(
                 mxc_uri: mxc.to_string(),
                 cols,
                 rows,
+                body_column,
             });
         }
 
         // Reactions on their own line, grouped under the row they annotate.
         if !message.reactions.is_empty() {
-            let mut spans = vec![
-                indent_span.clone(),
-                Span::styled("└── [Reactions: ", styles.muted),
-            ];
+            let mut spans = continuation_prefix.clone();
+            spans.push(Span::styled("└── [Reactions: ", styles.muted));
             for (index, (key, count)) in
                 reaction_summary(&message.reactions).into_iter().enumerate()
             {
@@ -1144,7 +1411,8 @@ pub(crate) fn render_timeline(
             lines.push(Line::from(spans));
         }
 
-        // Thread marker rides the header line, alongside the name it belongs to.
+        // Thread marker rides the header, or the body when the group already
+        // showed the sender.
         if message.thread_root.is_some()
             && let Some(header_line) = lines.get_mut(header_line_idx)
         {
@@ -1152,27 +1420,10 @@ pub(crate) fn render_timeline(
         }
     }
 
-    // Trimming from the front keeps the newest visible
-    if height > 0 && lines.len() > height * 2 {
-        let trimmed = lines.len() - height * 2;
-        lines.drain(..trimmed);
-        cursor_line = cursor_line.and_then(|index| index.checked_sub(trimmed));
-        slots = slots
-            .into_iter()
-            .filter_map(|mut slot| {
-                if slot.line < trimmed {
-                    None
-                } else {
-                    slot.line -= trimmed;
-                    Some(slot)
-                }
-            })
-            .collect();
-    }
-
+    // Keep the full line map: cursor_line and scrollback must use the same
+    // coordinates, including older rows that may become visible after a move.
     // The query glows wherever it appears -- body, quote, reaction line --
-    // because all of them are text the reader sees. Applied after trimming so
-    // only rows that will be drawn pay for the scan.
+    // because all of them are text the reader sees.
     if !search_query.is_empty() {
         for line in &mut lines {
             highlight_query(line, search_query, styles.search_match);
@@ -1346,13 +1597,37 @@ pub(crate) fn highlight_query(line: &mut Line, query: &str, style: Style) {
 #[cfg(test)]
 mod tests {
     use super::{PREFIX_COLUMNS, SKELETON_LENGTHS, skeleton_lines};
-    use crate::ui::test_util::app_with;
+    use crate::keymap::Action;
+    use crate::ui::test_util::{app_with, buffer_text, reply_row, room, row};
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use ratatui::style::Color;
     use ratatui::text::Line;
     use std::time::Duration;
 
     const FRAME: Duration = Duration::from_millis(66);
     const TEXT_WIDTH: usize = 84;
+
+    fn highlighted_timeline_row(terminal: &Terminal<TestBackend>, app: &crate::ui::App) -> (u16, String) {
+        let buffer = terminal.backend().buffer();
+        let selection_bg = app.styles.selection_focused.bg.unwrap();
+        let timeline_start = app.sidebar_divider.unwrap_or(0).saturating_add(1);
+        (0..buffer.area.height)
+            .find(|&row| {
+                (timeline_start..buffer.area.width)
+                    .any(|column| buffer[(column, row)].bg == selection_bg)
+            })
+            .map(|row| {
+                (
+                    row,
+                    (0..buffer.area.width)
+                        .map(|column| buffer[(column, row)].symbol())
+                        .collect(),
+                )
+            })
+            .expect("the selected message row is highlighted in the timeline")
+    }
 
     /// Expands a row into one (glyph, colour) per column, the shape the
     /// assertions below compare cell by cell.
@@ -1383,6 +1658,158 @@ mod tests {
         app.truecolor = true;
         app.animations = moving;
         skeleton_lines(&app, at, 8, TEXT_WIDTH)
+    }
+
+    #[test]
+    fn unjoined_space_timeline_shows_join_confirmation_key() {
+        let mut space = room("!s", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                super::draw_timeline(frame, &mut app, area);
+            })
+            .unwrap();
+
+        assert!(
+            terminal.backend().to_string().contains("U : rejoindre"),
+            "an unjoined space has an explicit join affordance"
+        );
+    }
+
+    #[test]
+    fn cursor_message_stays_visible_in_a_long_mixed_timeline() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..24 {
+            let event_id = format!("$m{index:02}");
+            let timestamp = 1_704_067_200_u64 + (index as u64 / 4) * 86_400 + index as u64;
+            let marker = match index {
+                0 => 'Q',
+                1 => 'X',
+                2 => 'Z',
+                _ => 'Y',
+            };
+            let body = format!(
+                "{marker} message très long qui dépasse la largeur de cette petite fenêtre \
+                 et doit continuer sur plusieurs lignes pour vérifier le positionnement du curseur\n\
+                 > citation avec un passage lui aussi assez long pour être replié ou développé\n\
+                 > deuxième ligne de la citation"
+            );
+            let mut message = if index % 4 == 3 {
+                reply_row(
+                    &event_id,
+                    timestamp,
+                    &body,
+                    &format!("$m{:02}", index - 1),
+                )
+            } else {
+                row(&event_id, timestamp, &body)
+            };
+            message.sender = if index / 2 % 2 == 0 {
+                "@ana:matrix.org".to_string()
+            } else {
+                "@bob:matrix.org".to_string()
+            };
+            if index == 2 {
+                message.thread_root = Some("$m00".to_string());
+            }
+            app.push_message(message, "!a");
+        }
+        app.select_room("!a");
+        app.expanded_quote = Some("$m02".to_string());
+        app.move_cursor_to(2);
+
+        let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        assert!(
+            highlighted_timeline_row(&terminal, &app).1.contains('Z'),
+            "the selected message row must be visible and highlighted:\n{}",
+            buffer_text(&terminal)
+        );
+
+        app.act(Action::Up);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            highlighted_timeline_row(&terminal, &app).1.contains('X'),
+            "after k, the newly selected message row stays visible and highlighted:\n{}",
+            buffer_text(&terminal)
+        );
+
+        app.sidebar_divider = Some(0);
+        crate::handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 40,
+                row: 5,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            highlighted_timeline_row(&terminal, &app).1.contains('Q'),
+            "the mouse wheel keeps the newly selected message visible and highlighted:\n{}",
+            buffer_text(&terminal)
+        );
+    }
+
+    #[test]
+    fn starting_older_history_keeps_the_cursor_visible_when_the_spinner_appears() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..24 {
+            let marker = if index == 0 { 'Q' } else { 'M' };
+            app.push_message(
+                row(
+                    &format!("$m{index:02}"),
+                    1_704_067_200 + index * 86_400,
+                    &format!("{marker} message assez long pour dépasser la petite fenêtre"),
+                ),
+                "!a",
+            );
+        }
+        app.select_room("!a");
+        app.move_cursor_to_first();
+
+        let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(highlighted_timeline_row(&terminal, &app).1.contains('Q'));
+
+        app.wants_older = true;
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(buffer_text(&terminal).contains("chargement"));
+        let loading_cursor = highlighted_timeline_row(&terminal, &app);
+        assert!(
+            loading_cursor.1.contains('Q'),
+            "the spinner must not push the selected message offscreen:\n{}",
+            buffer_text(&terminal)
+        );
+
+        app.merge_history_page("!a", vec![row("$older", 1_700_000_000, "older")], true);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let arrived_cursor = highlighted_timeline_row(&terminal, &app);
+        assert!(arrived_cursor.1.contains('Q'));
+        assert_eq!(
+            arrived_cursor.0, loading_cursor.0,
+            "the cursor must stay on the same screen row when the page arrives"
+        );
     }
 
     #[test]
@@ -1448,16 +1875,26 @@ mod tests {
     }
 
     #[test]
-    fn every_ghost_row_starts_where_a_message_body_would() {
+    fn every_ghost_row_keeps_the_message_divider_and_starts_at_the_body() {
         let lines = skeleton(true, Duration::ZERO);
         assert_eq!(lines.len(), 8, "the pane's rows are all drawn");
         for line in &lines {
             let cells = cells(line);
             assert!(cells.len() > PREFIX_COLUMNS, "a row carries a bar");
-            for cell in &cells[..PREFIX_COLUMNS] {
+            for cell in &cells[..PREFIX_COLUMNS - 2] {
                 assert_eq!(cell.0, " ", "the margin is blank");
                 assert_eq!(cell.1, None, "and unstyled");
             }
+            assert_eq!(cells[PREFIX_COLUMNS - 2].0, "│", "the divider continues");
+            assert_eq!(cells[PREFIX_COLUMNS - 1].0, " ", "the body has a gutter");
+            assert_eq!(cells[PREFIX_COLUMNS].0, "█", "the bar starts at the body");
+            let divider = line
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == "│")
+                .expect("one divider per row");
+            assert!(divider.style.fg.is_some(), "the divider has a quiet color");
+            assert_eq!(divider.style.bg, None, "the divider has no background");
         }
     }
 }

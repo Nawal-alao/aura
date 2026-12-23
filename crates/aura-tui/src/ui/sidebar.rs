@@ -60,7 +60,7 @@ fn tree_prefix(depth: u8, is_last: bool, continuing_rails: u8) -> String {
 pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
     let focused = app.pane == Pane::Rooms;
-    let mut inner = panel::draw(frame, app, area, "Aura", focused);
+    let mut inner = panel::draw(frame, app, area, Some("Aura"), focused);
 
     // The cursorline spans the whole tree, edge to edge, as in Neovim.
     if app.frameless {
@@ -88,19 +88,29 @@ pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
         items.push(joining_row(app, join));
     }
 
-    // One item per drawn row: a room, plus a heading in front of every row that
-    // opens a section. The headings sit in the same list so a `List`'s own
-    // scrolling and highlight apply to them; the row's own position in `items`
-    // is what the highlight points at, so the cursor and the vim digits keep
-    // counting rooms rather than lines.
+    // One item per drawn row: a room, plus one heading at the first root of
+    // each kind. The headings sit in the same list so a `List`'s own scrolling
+    // and highlight apply to them; `selected_row` maps the room index to its
+    // current list position, so navigation still counts rooms rather than lines.
     let mut selected_row = None;
+    let mut showed_spaces_heading = false;
+    let mut showed_rooms_heading = false;
     for (index, room) in rooms.iter().enumerate() {
         if room.opens_block {
-            let label = if room.is_space { "Spaces" } else { "Rooms" };
-            items.push(ListItem::new(Line::from(vec![
-                Span::raw(" "),
-                Span::styled(label, styles.faint),
-            ])));
+            if room.is_space && !showed_spaces_heading {
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("Spaces", styles.faint),
+                ])));
+                showed_spaces_heading = true;
+            } else if !room.is_space && !showed_rooms_heading {
+                items.push(ListItem::new(Line::default()));
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("Rooms", styles.faint),
+                ])));
+                showed_rooms_heading = true;
+            }
         }
         if index == app.selected_room {
             selected_row = Some(items.len());
@@ -133,9 +143,9 @@ fn room_item<'a>(app: &App, room: &'a RoomSummary, width: u16) -> ListItem<'a> {
     let chevron = if !room.is_space {
         "  "
     } else if app.collapsed_spaces.contains(&room.room_id) {
-        "\u{f460} "
+        "▸ "
     } else {
-        "\u{f47c} "
+        "▾ "
     };
 
     let name_style = if room.is_space {
@@ -150,16 +160,22 @@ fn room_item<'a>(app: &App, room: &'a RoomSummary, width: u16) -> ListItem<'a> {
         styles.muted
     };
 
+    let display_name = if room.unjoined {
+        format!("{} (non rejoint)", room.name)
+    } else {
+        room.name.clone()
+    };
     let mut spans = vec![
         Span::raw(" "),
         Span::styled(indent, styles.faint),
         Span::styled(chevron, styles.faint),
-        Span::styled(room.name.clone(), name_style),
+        Span::styled(display_name, name_style),
     ];
 
     // Unread counts line up on the right edge, like neo-tree's diagnostics.
-    if room.counts.unread > 0 {
-        let badge = compact(room.counts.unread);
+    let unread = displayed_unread(app, room);
+    if unread > 0 {
+        let badge = compact(unread);
         let used: usize = spans.iter().map(Span::width).sum();
         let gap = (width as usize)
             .saturating_sub(used + badge.len() + 1)
@@ -176,6 +192,28 @@ fn room_item<'a>(app: &App, room: &'a RoomSummary, width: u16) -> ListItem<'a> {
     }
 
     ListItem::new(Line::from(spans))
+}
+
+fn displayed_unread(app: &App, room: &RoomSummary) -> u64 {
+    if !room.is_space || !app.collapsed_spaces.contains(&room.room_id) {
+        return room.counts.unread;
+    }
+
+    let Some(index) = app
+        .status
+        .rooms
+        .iter()
+        .position(|candidate| candidate.room_id == room.room_id)
+    else {
+        return 0;
+    };
+    app.status.rooms[index + 1..]
+        .iter()
+        .take_while(|child| child.depth > room.depth)
+        .filter(|child| !child.is_space)
+        .fold(0u64, |total, child| {
+            total.saturating_add(child.counts.unread)
+        })
 }
 
 /// The row a join in flight occupies.
@@ -259,12 +297,12 @@ mod tests {
 
     #[test]
     fn the_sidebar_nests_rooms_under_their_space() {
-        // Sidebar rows carry the room name; section headers ("[Spaces]" /
-        // "[Rooms]") reuse names but carry brackets, so we exclude them.
+        // Section headings contain no room-specific name, so searching by the
+        // fixture's room name identifies its tree row.
         fn sidebar_row<'a>(rendered: &'a str, name: &str) -> &'a str {
             rendered
                 .lines()
-                .find(|line| line.contains(name) && !line.contains('['))
+                .find(|line| line.contains(name))
                 .unwrap_or_else(|| panic!("no sidebar row for {name}:\n{rendered}"))
         }
 
@@ -279,7 +317,7 @@ mod tests {
         space.opens_block = true;
         let mut child = room("!c", "Enfant", 0, 0);
         child.depth = 1;
-        let mut libre = room("!d", "Libre", 0, 0);
+        let libre = room("!d", "Libre", 0, 0);
         let mut autre = room("!e", "Autre", 0, 0);
         let mut app = app_with(vec![space, child, libre, autre]);
 
@@ -298,11 +336,68 @@ mod tests {
             name_index(enfant, "Enfant") > name_index(projets, "Projets"),
             "the nested room indents under its space:\n  {projets}\n  {enfant}"
         );
+        assert!(
+            projets.contains('▾'),
+            "an open space points downward: {projets}"
+        );
         assert_eq!(
             name_index(libre, "Libre"),
             name_index(autre, "Autre"),
             "two top-level rooms align: {libre} vs {autre}"
         );
+    }
+
+    #[test]
+    fn an_unjoined_parent_is_marked_in_the_sidebar() {
+        let mut space = room("!s", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("Grand salon (non rejoint)"),
+            "the row must not look like a joined space:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_folded_space_shows_the_unread_total_of_all_descendant_rooms() {
+        let mut space = room("!s", "Projets", 0, 0);
+        space.is_space = true;
+        let mut direct = room("!d", "Direct", 4, 0);
+        direct.depth = 1;
+        let mut nested_space = room("!n", "Sous-espace", 0, 0);
+        nested_space.is_space = true;
+        nested_space.depth = 1;
+        let mut nested_room = room("!r", "Enfant", 3, 0);
+        nested_room.depth = 2;
+        let mut app = app_with(vec![space, direct, nested_space, nested_room]);
+        app.collapsed_spaces.insert("!s".into());
+
+        assert_eq!(
+            super::displayed_unread(&app, app.selected().unwrap()),
+            7,
+            "direct and nested rooms contribute, but nested space counters do not"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let row = terminal
+            .backend()
+            .to_string()
+            .lines()
+            .find(|line| line.contains("Projets") && line.contains('▸'))
+            .expect("space row is rendered")
+            .to_string();
+        assert!(row.contains('7'), "the folded total is shown: {row}");
+        assert!(row.contains('▸'), "a folded space points right: {row}");
     }
 
     #[test]

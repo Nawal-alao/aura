@@ -109,6 +109,8 @@ pub enum Effect {
     /// to a room id the reader never typed -- so the effect carries what was
     /// asked for rather than what was found.
     Join(String),
+    /// Join a parent space without navigating to it as a conversation.
+    JoinSpace(String),
     /// Call off a join still in flight, by the aliases it was asked for.
     ///
     /// A list because Esc cancels every join on screen at once; the daemon
@@ -691,6 +693,9 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect) {
 /// The messages for the selected room, if the daemon has sent any.
 pub(crate) fn selected_messages(app: &App) -> Option<&VecDeque<Message>> {
     let room = app.selected()?;
+    if room.is_space {
+        return None;
+    }
     app.messages(&room.room_id)
 }
 
@@ -706,7 +711,10 @@ pub(crate) fn compact(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, ComposerNote, Connection, Effect, Message, Pane, Tone, compact};
+    use super::{
+        App, ComposerNote, Connection, Effect, Message, Pane, Tone, compact, draw_timeline,
+        selected_messages,
+    };
     use crate::keymap::{Action, Key, Mode};
     use crate::markdown::LinkDisplay;
     use crate::style::Styles;
@@ -1369,7 +1377,7 @@ mod tests {
 
         app.act(Action::Top);
         assert_eq!(app.cursor.as_deref(), Some("$m1"), "g points at the oldest");
-        assert_eq!(app.scrollback, u16::MAX, "g shows the oldest lines");
+        assert_eq!(app.scrollback, usize::MAX, "g shows the oldest lines");
     }
 
     /// A page hop moves the cursor with the view, so the selection is still on
@@ -1745,15 +1753,23 @@ mod tests {
         );
 
         let annotations = line_text(&lines[1]);
-        let indent = " ".repeat(super::CLOCK_COLUMNS + super::SENDER_COLUMNS + 3);
+        let indent = divider_prefix();
         assert_eq!(
             annotations,
             format!("{indent}└── [Reactions: 👍 2, ❤️ 1]"),
             "one line, one style, grouped counts"
         );
         assert!(
-            lines[1].spans.iter().all(|span| span.style == styles.muted),
-            "no own-vs-other distinction any more"
+            lines[1]
+                .spans
+                .iter()
+                .filter(|span| {
+                    span.content.starts_with('└')
+                        || span.content.contains("👍")
+                        || span.content.contains("❤️")
+                })
+                .all(|span| span.style == styles.muted),
+            "reactions stay muted beside the divider"
         );
         assert!(
             !annotations.contains("salut"),
@@ -1767,16 +1783,19 @@ mod tests {
         " ".repeat(super::PREFIX_COLUMNS)
     }
 
+    fn divider_prefix() -> String {
+        format!("{}│ ", " ".repeat(super::PREFIX_COLUMNS - 2))
+    }
+
     /// A reply built by this client has no fallback text on the wire; the
-    /// quote has to come from the target sitting right above it.
-    ///
-    /// The quote is a reference with no owner: it leads with the blank margin
-    /// and the arrow, and carries no clock or sender. The header -- clock and
-    /// sender -- goes with the answer on the next line.
+    /// quote has to come from the target sitting right above it. Its heading
+    /// shares a row with the clock and sender, and the answer follows below.
     #[test]
-    fn a_reply_puts_the_quote_first_and_the_header_on_the_answer() {
+    fn a_reply_puts_the_quote_and_header_before_its_answer() {
         let mut timeline = VecDeque::new();
-        timeline.push_back(row("$m1", 1, "On se voit à quelle heure ?"));
+        let mut target = row("$m1", 1, "On se voit à quelle heure ?");
+        target.sender = "@bob:matrix.org".into();
+        timeline.push_back(target);
         timeline.push_back(reply_row("$m2", 2, "À 15h devant le café !", "$m1"));
 
         let styles = Styles::new(&Theme::default());
@@ -1789,38 +1808,32 @@ mod tests {
             "the target row, a blank separator, the quote line and the answer"
         );
 
-        let indent = body_margin();
         let quote_line = line_text(&lines[2]);
-        assert!(
-            quote_line.starts_with(&format!("{indent}{} ", ReplyGlyph::Box.glyph())),
-            "the quote leads with the blank margin and the opening glyph, got: {quote_line:?}"
+        let header = format!(
+            "{} {} │",
+            super::clock_label(2),
+            super::pad_to("ana", super::SENDER_COLUMNS)
         );
         assert!(
-            quote_line.contains("@ana:matrix.org: \"On se voit à quelle heure ?\""),
-            "the quote still names who said it, got: {quote_line}"
-        );
-        // No clock or sender header on the quote: it is a reference, not a row.
-        assert!(
-            !quote_line.contains(&super::clock_label(2)),
-            "the quote carries no clock, got: {quote_line:?}"
-        );
-        // The glyph takes the quoted author's own colour, quieted toward the
-        // background; the quoted text is the theme's grey.
-        let glyph_style = styles.reply_glyph(
-            styles.sender("@ana:matrix.org").fg,
-            ReplyGlyphColour::Sender,
+            quote_line.starts_with(&format!("{header} ↳ bob : ")),
+            "the compact preview shares the clock and sender row, got: {quote_line:?}"
         );
         assert!(
-            lines[2].spans.iter().any(|span| span.style == glyph_style),
-            "the glyph carries the quoted author's colour, quieted"
+            quote_line.contains("On se voit à quelle heure ?"),
+            "the preview keeps the quoted text, got: {quote_line}"
+        );
+        assert_eq!(
+            lines[2]
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == "↳")
+                .map(|span| span.style),
+            Some(styles.reply_glyph(None, ReplyGlyphColour::Sender)),
+            "the reply marker uses a subdued style"
         );
         assert!(
-            lines[2].spans.iter().any(|span| span.style == styles.quote),
-            "the quoted text is drawn in the quote colour, not the dim grey"
-        );
-        assert!(
-            lines[2].spans.iter().any(|span| span.style == styles.quote),
-            "the quoted text is drawn in the quote colour, not the dim grey"
+            lines[2].spans.iter().any(|span| span.style == styles.muted),
+            "the author and quoted text are muted"
         );
         assert!(
             lines[1].spans.iter().all(|span| span.content.is_empty()),
@@ -1828,27 +1841,20 @@ mod tests {
         );
 
         let answer_line = line_text(&lines[3]);
-        assert!(
-            answer_line.starts_with(&super::clock_label(2)),
-            "the answer's first line opens with the clock, got: {answer_line:?}"
-        );
-        assert!(
-            answer_line.contains("@ana:matrix"),
-            "the answer's first line names the sender, got: {answer_line}"
-        );
+        assert!(answer_line.starts_with(&divider_prefix()));
         assert!(answer_line.contains("À 15h devant le café !"));
         assert!(
             !quote_line.contains("À 15h"),
             "the answer does not share the quote's line"
         );
-
-        // The cursor covers the header line, not the quote above it.
-        let (_, cursor_line) = render_messages(&timeline, &styles, &theme, 0, Some("$m2"), "");
-        assert_eq!(
-            cursor_line,
-            Some(3),
-            "the cursor covers the line that names the writer"
+        assert!(
+            !answer_line.contains(&super::clock_label(2)),
+            "the answer body does not repeat the header"
         );
+
+        // The cursor covers the reply's combined heading and quote row.
+        let (_, cursor_line) = render_messages(&timeline, &styles, &theme, 0, Some("$m2"), "");
+        assert_eq!(cursor_line, Some(2), "the cursor covers the reply heading");
     }
 
     /// A quote that does not fit ends on an ellipsis, at the end of the second
@@ -2009,11 +2015,20 @@ mod tests {
         let theme = Theme::default();
         let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
 
-        let quieted_own = styles.reply_glyph(styles.own.fg, ReplyGlyphColour::Sender);
         assert!(
-            lines[0].spans.iter().any(|span| span.style == quieted_own),
-            "the glyph takes the own colour: {:?}",
-            lines[0].spans
+            line_text(&lines[0]).contains("↳ you : à 15h"),
+            "the preview keeps the own-message attribution: {}",
+            line_text(&lines[0])
+        );
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .filter(
+                    |span| span.content.as_ref() == " you : " || span.content.as_ref() == "à 15h",
+                )
+                .all(|span| span.style == styles.muted),
+            "author and quote are muted rather than sender-coloured"
         );
     }
 
@@ -2083,7 +2098,9 @@ mod tests {
     #[test]
     fn a_reply_is_pushed_off_the_message_above_it() {
         let mut timeline = VecDeque::new();
-        timeline.push_back(row("$m1", 1, "On se voit à quelle heure ?"));
+        let mut target = row("$m1", 1, "On se voit à quelle heure ?");
+        target.sender = "@bob:matrix.org".into();
+        timeline.push_back(target);
         timeline.push_back(reply_row("$m2", 2, "À 15h !", "$m1"));
 
         let styles = Styles::new(&Theme::default());
@@ -2118,9 +2135,11 @@ mod tests {
         let (lines, _) = render_messages(&timeline, &styles, &theme, 0, None, "");
         assert_eq!(lines.len(), 2, "quote and answer, no leading blank row");
         assert!(
-            line_text(&lines[0]).contains(&format!("{} @bob:matrix.org", ReplyGlyph::Box.glyph())),
-            "the quote leads with the opening glyph"
+            line_text(&lines[0]).contains("↳ bob : à 15h"),
+            "the preview uses the short author name"
         );
+        assert!(line_text(&lines[0]).starts_with(&super::clock_label(2)));
+        assert!(line_text(&lines[1]).starts_with(&divider_prefix()));
     }
 
     /// The quoted text is secondary content: brighter than the clock and the
@@ -2184,11 +2203,10 @@ mod tests {
         }
     }
 
-    /// A normal message right after a reply from the same person keeps the
-    /// usual grouping: the reply already showed the name, so the follow-up can
-    /// drop it back to the blank margin.
+    /// A reply in a same-sender run stays grouped: its quote is directly above
+    /// the answer, and neither row repeats the sender header.
     #[test]
-    fn a_normal_message_after_a_reply_keeps_grouping() {
+    fn a_reply_in_a_sender_group_omits_the_repeated_header() {
         let mut timeline = VecDeque::new();
         timeline.push_back(row("$m1", 1, "On se voit à quelle heure ?"));
         timeline.push_back(reply_row("$m2", 2, "À 15h !", "$m1"));
@@ -2209,11 +2227,20 @@ mod tests {
             &mut LinkCollection::default(),
         );
 
-        // target(0), blank(1), quote(2), answer header(3), follow-up(4).
-        // The quote is one row here: the reference line measures the room
-        // its words have, which at this width is all of them.
-        let indent = body_margin();
-        let follow = line_text(&lines[4]);
+        // The target, then the grouped reply's quote and body, then its
+        // follow-up. Neither reply row repeats the sender header.
+        let indent = divider_prefix();
+        assert_eq!(lines.len(), 4);
+        let quote = line_text(&lines[1]);
+        assert!(quote.starts_with(&indent), "got: {quote:?}");
+        assert!(quote.contains("↳ ana : On se voit"));
+        assert!(!quote.contains(&super::clock_label(2)));
+        let answer = line_text(&lines[2]);
+        assert!(answer.starts_with(&indent), "got: {answer:?}");
+        assert!(answer.contains("À 15h !"));
+        assert!(!answer.contains(&super::clock_label(2)));
+
+        let follow = line_text(&lines[3]);
         assert!(follow.contains("parfait"), "got: {follow:?}");
         assert!(
             follow.starts_with(&indent),
@@ -2240,10 +2267,7 @@ mod tests {
 
         let quote_line = line_text(&lines[2]);
         assert!(
-            quote_line.contains(&format!(
-                "{} you: \"je fais les courses\"",
-                ReplyGlyph::Box.glyph()
-            )),
+            quote_line.contains("↳ you : je fais les courses"),
             "got: {quote_line}"
         );
     }
@@ -2271,10 +2295,7 @@ mod tests {
             "quote line and answer line, no separator before a first message"
         );
         assert!(
-            line_text(&lines[0]).contains(&format!(
-                "{} @bob:matrix.org: \"On se voit à quelle heure ?\"",
-                ReplyGlyph::Box.glyph()
-            )),
+            line_text(&lines[0]).contains("↳ bob : On se voit à quelle heure ?"),
             "got: {}",
             line_text(&lines[0])
         );
@@ -2299,7 +2320,8 @@ mod tests {
 
         assert_eq!(lines.len(), 1, "no quote line without a quote");
         assert!(!line_text(&lines[0]).contains(ReplyGlyph::Box.glyph()));
-        assert!(!line_text(&lines[0]).contains('│'));
+        assert!(line_text(&lines[0]).contains('│'), "the row keeps its divider");
+        assert!(!line_text(&lines[0]).contains("↳"), "no empty quote preview");
         assert!(line_text(&lines[0]).contains("À 15h !"));
     }
 
@@ -2465,6 +2487,15 @@ mod tests {
             None,
             "an exhausted room must not be re-asked"
         );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            buffer_text(&terminal).contains("début de la conversation"),
+            "the accessible start is labelled"
+        );
     }
 
     #[test]
@@ -2473,6 +2504,7 @@ mod tests {
         app.push_message(row("$new", 20, "newest"), "!a");
         app.select_room("!a");
         app.move_cursor_to_first();
+        app.scrollback = 3;
         let anchored = app.cursor.clone();
 
         app.merge_history_page(
@@ -2491,6 +2523,217 @@ mod tests {
             app.cursor, anchored,
             "the reader keeps their place, rather than being pulled to the newest"
         );
+        assert_eq!(
+            app.scrollback, 3,
+            "the visible position is not reset when a page is prepended"
+        );
+    }
+
+    #[test]
+    fn older_page_arrival_keeps_the_selected_message_at_the_same_screen_line() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..20 {
+            app.push_message(
+                row(
+                    &format!("$m{index}"),
+                    1_700_000_000 + index,
+                    &format!("message-{index}"),
+                ),
+                "!a",
+            );
+        }
+        app.select_room("!a");
+        app.move_cursor(-14);
+        app.act(Action::Up);
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+        assert!(app.is_animating());
+        assert_eq!(app.cursor.as_deref(), Some("$m4"));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(buffer_text(&terminal).contains("chargement des anciens messages…"));
+        let selected_row = |rendered: &str| {
+            rendered
+                .lines()
+                .position(|line| line.contains("message-4"))
+                .expect("selected message is visible")
+        };
+        let before = selected_row(&buffer_text(&terminal));
+
+        app.merge_history_page(
+            "!a",
+            vec![
+                row("$older-2", 1_699_000_000, "older-2"),
+                row("$older-1", 1_698_000_000, "older-1"),
+            ],
+            true,
+        );
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let after = selected_row(&buffer_text(&terminal));
+
+        assert_eq!(
+            after, before,
+            "replacing the spinner with a page of dated rows preserves the cursor's screen position"
+        );
+    }
+
+    #[test]
+    fn older_history_is_requested_five_messages_before_the_top() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..10 {
+            app.push_message(row(&format!("$m{index}"), index, "line"), "!a");
+        }
+        app.select_room("!a");
+
+        for _ in 0..5 {
+            app.act(Action::Up);
+        }
+
+        assert_eq!(app.cursor.as_deref(), Some("$m4"));
+        assert_eq!(
+            app.take_older_request().as_deref(),
+            Some("!a"),
+            "the fetch starts while five messages remain at the top"
+        );
+    }
+
+    #[test]
+    fn older_history_failure_keeps_the_room_retryable_and_shows_the_hint() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..10 {
+            app.push_message(row(&format!("$m{index}"), index, "line"), "!a");
+        }
+        app.select_room("!a");
+        app.move_cursor(-5);
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+        assert!(app.is_animating(), "an older page animates the open room");
+        let waiting_cursor = app.cursor.clone();
+        app.act(Action::Up);
+        assert_eq!(
+            app.cursor, waiting_cursor,
+            "the selection stays put until the older page arrives"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("chargement des anciens messages…"),
+            "the older-page spinner is inside the timeline"
+        );
+        let status_row = rendered
+            .lines()
+            .position(|line| line.contains("chargement des anciens messages…"))
+            .unwrap();
+        let first_message_row = rendered
+            .lines()
+            .position(|line| line.contains("line"))
+            .unwrap();
+        assert!(
+            status_row < first_message_row,
+            "the spinner is the first line above conversation messages"
+        );
+
+        app.older_page_failed("!a", "network down".into());
+        assert!(!app.is_animating());
+        assert!(!app.history_exhausted.contains("!a"));
+
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("échec, appuie sur k pour réessayer"),
+            "the retry hint is visible:\n{rendered}"
+        );
+
+        app.act(Action::Up);
+        assert_eq!(
+            app.take_older_request().as_deref(),
+            Some("!a"),
+            "moving older with k retries the same page"
+        );
+    }
+
+    #[test]
+    fn first_history_load_keeps_its_spinner_inside_a_frameless_conversation() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.frameless = true;
+        app.spinner_unicode = true;
+        app.begin_history_load("!a");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("chargement des messages…"),
+            "first-load progress remains in the conversation:\n{rendered}"
+        );
+        assert!(app.is_animating());
+    }
+
+    #[test]
+    fn a_space_never_opens_as_a_room_and_shows_navigation_instead_of_messages() {
+        let mut space = room("!s", "Projets", 0, 0);
+        space.is_space = true;
+        let mut app = app_with(vec![space, room("!a", "Ana", 0, 0)]);
+        app.begin_history_load("!s");
+        assert!(
+            app.history_load("!s").is_none(),
+            "spaces do not fetch history"
+        );
+        app.push_message(row("$hidden", 1, "not a conversation"), "!s");
+
+        assert_eq!(app.act(Action::OpenRoom), Effect::None);
+        assert!(app.collapsed_spaces.contains("!s"));
+        assert_eq!(app.selected().unwrap().room_id, "!s");
+        assert!(!app.is_animating(), "a space does not animate history");
+        app.wants_older = true;
+        assert_eq!(app.take_older_request(), None, "a space has no history");
+        assert!(!app.select_room("!s"), "spaces cannot be opened");
+        assert_eq!(app.act(Action::Insert), Effect::None);
+        assert!(!crate::ui::composer::shows_prompt(&app));
+        assert!(selected_messages(&app).is_none());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("Entrée : plier/déplier · S : parcourir"),
+            "the space navigation hint replaces the timeline:\n{rendered}"
+        );
+        assert!(!rendered.contains("not a conversation"));
+        assert!(!rendered.contains("chargement des messages"));
+    }
+
+    #[test]
+    fn a_space_does_not_create_a_bufferline_tab() {
+        let mut space = room("!s", "Projets", 0, 0);
+        space.is_space = true;
+        let mut child = room("!c", "Salon", 0, 0);
+        child.depth = 1;
+        let mut app = app_with(vec![space, child]);
+        app.frameless = true;
+        app.pane = Pane::Timeline;
+
+        crate::ui::statusline::track(&mut app);
+        assert!(app.buffers.is_empty(), "the selected space is not a buffer");
+
+        app.selected_room = 1;
+        crate::ui::statusline::track(&mut app);
+        app.selected_room = 0;
+        crate::ui::statusline::track(&mut app);
+        assert_eq!(app.buffers, ["!c"], "only the actual room becomes a tab");
     }
 
     #[test]
@@ -2775,7 +3018,7 @@ mod tests {
         for index in 0..50 {
             app.push_message(message("@b", &format!("line {index}"), true), "!a");
         }
-        app.scrollback = u16::MAX;
+        app.scrollback = usize::MAX;
 
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("terminal");
         terminal
@@ -3516,6 +3759,29 @@ mod tests {
     }
 
     #[test]
+    fn set_status_keeps_the_open_room_after_spaces_are_alphabetized() {
+        let mut beta = room("!beta-space", "Beta", 0, 0);
+        beta.is_space = true;
+        let mut alpha = room("!alpha-space", "alpha", 0, 0);
+        alpha.is_space = true;
+        let app_room = room("!chat", "Chat", 0, 0);
+        let mut app = app_with(vec![beta.clone(), app_room.clone(), alpha.clone()]);
+        app.select_room("!chat");
+
+        app.set_status(Status {
+            connected: true,
+            rooms: vec![alpha, beta, app_room],
+            ..Status::default()
+        });
+
+        assert_eq!(
+            app.selected().map(|room| room.room_id.as_str()),
+            Some("!chat"),
+            "the selected conversation follows its id after root-space sorting"
+        );
+    }
+
+    #[test]
     fn keymap_lookup_reaches_the_action() {
         let app = app_with(vec![]);
         assert_eq!(
@@ -4161,6 +4427,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unjoined_space_requires_confirmation_before_joining() {
+        let mut space = room("!s:matrix.org", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+
+        assert_eq!(app.act(Action::JoinUnjoinedSpace), Effect::None);
+        assert!(
+            app.status_line
+                .as_deref()
+                .is_some_and(|line| line.contains("Grand salon") && line.contains(":yes"))
+        );
+        assert_eq!(
+            app.pending_space_join
+                .as_ref()
+                .map(|pending| pending.room_id.as_str()),
+            Some("!s:matrix.org"),
+            "the parent waits for explicit confirmation"
+        );
+        assert_eq!(
+            app.selected().map(|selected| selected.room_id.as_str()),
+            Some("!s:matrix.org"),
+            "asking to join does not move the cursor"
+        );
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "yes");
+        assert_eq!(
+            app.act(Action::Accept),
+            Effect::JoinSpace("!s:matrix.org".to_string()),
+            "confirmation joins the space without requesting conversation navigation"
+        );
+    }
+
+    #[test]
+    fn declining_an_unjoined_space_join_clears_the_confirmation() {
+        let mut space = room("!s:matrix.org", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+        app.act(Action::JoinUnjoinedSpace);
+
+        app.act(Action::EnterCommand);
+        type_command(&mut app, "no");
+        assert_eq!(app.act(Action::Accept), Effect::None);
+        assert!(app.pending_space_join.is_none());
+    }
+
     /// The cursor cannot sit on a row the tree has just folded away: folding
     /// from a child would leave it pointing past the end of the list.
     #[test]
@@ -4182,21 +4497,23 @@ mod tests {
         );
     }
 
-    /// A section heading, in front of every space and once before the rooms
-    /// that belong to none.
+    /// Each section gets one title, without moving or reindexing any tree row.
     #[test]
-    fn a_section_heading_sits_in_front_of_every_root() {
-        let mut one = room("!one:matrix.org", "Un", 0, 0);
+    fn the_sidebar_shows_one_heading_per_kind_in_tree_order() {
+        let mut one = room("!one:matrix.org", "EspaceA", 0, 0);
         one.is_space = true;
         one.opens_block = true;
-        let mut kid = room("!kid:matrix.org", "Enfant", 0, 0);
+        let mut kid = room("!kid:matrix.org", "EnfantA", 0, 0);
         kid.depth = 1;
-        let mut two = room("!two:matrix.org", "Deux", 0, 0);
+        let mut two = room("!two:matrix.org", "EspaceB", 0, 0);
         two.is_space = true;
         two.opens_block = true;
-        let mut orphan = room("!orphan:matrix.org", "Seule", 0, 0);
+        let mut orphan = room("!orphan:matrix.org", "Libre", 0, 0);
         orphan.opens_block = true;
-        let mut app = app_with(vec![one, kid, two, orphan]);
+        let mut another_orphan = room("!another-orphan:matrix.org", "LibreB", 0, 0);
+        another_orphan.opens_block = true;
+        let mut app = app_with(vec![one, kid, two, orphan, another_orphan]);
+        app.selected_room = 2;
 
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
@@ -4204,13 +4521,44 @@ mod tests {
 
         assert_eq!(
             rendered.matches("Spaces").count(),
-            2,
-            "each top-level space gets its own heading:\n{rendered}"
+            1,
+            "all spaces share one heading:\n{rendered}"
         );
         assert_eq!(
             rendered.matches("Rooms").count(),
             1,
-            "the rooms in no space share one, not one each:\n{rendered}"
+            "rooms share one heading:\n{rendered}"
+        );
+        let sidebar_rows = rendered.lines().skip(2).collect::<Vec<_>>();
+        let ordered_rows = [
+            "Spaces", "EspaceA", "EnfantA", "EspaceB", "Rooms", "Libre", "LibreB",
+        ]
+        .map(|name| {
+            sidebar_rows
+                .iter()
+                .position(|line| line.contains(name))
+                .expect("row is rendered")
+        });
+        assert!(
+            ordered_rows.windows(2).all(|pair| pair[0] < pair[1]),
+            "headings preserve the daemon's tree order:\n{rendered}"
+        );
+        let rooms_heading = sidebar_rows
+            .iter()
+            .position(|line| line.contains("Rooms"))
+            .expect("Rooms heading is rendered");
+        assert!(
+            sidebar_rows[rooms_heading - 1]
+                .split('│')
+                .nth(1)
+                .unwrap_or_default()
+                .trim()
+                .is_empty(),
+            "a blank line separates Spaces and Rooms:\n{rendered}"
+        );
+        assert_eq!(
+            app.selected_room, 2,
+            "drawing leaves room navigation intact"
         );
     }
 
@@ -4569,9 +4917,9 @@ mod tests {
 
         // The first row carries the clock and the sender, as any message does;
         // every row after it returns to the body column.
-        let margin = body_margin();
+        let margin = divider_prefix();
         assert!(
-            line_text(&lines[0]).contains("@ana:matrix"),
+            line_text(&lines[0]).contains("ana"),
             "the first row keeps the header: {:?}",
             line_text(&lines[0])
         );
@@ -4731,7 +5079,7 @@ mod tests {
         (text, links)
     }
 
-    fn timeline_options(width: usize) -> RenderOptions {
+    fn timeline_options(width: usize) -> RenderOptions<'static> {
         RenderOptions {
             width,
             date_separators: true,
@@ -4740,6 +5088,7 @@ mod tests {
             reply_glyph: ReplyGlyph::Box,
             reply_glyph_colour: ReplyGlyphColour::Sender,
             ascii_icons: false,
+            expanded_quote: None,
         }
     }
 
@@ -4769,7 +5118,7 @@ mod tests {
         );
 
         assert!(lines.len() > 1, "the body must wrap, got one line");
-        let indent = body_margin();
+        let indent = divider_prefix();
         for line in &lines[1..] {
             let text = line_text(line);
             assert!(
@@ -4803,15 +5152,242 @@ mod tests {
         );
 
         assert!(
-            line_text(&lines[0]).contains("@ana"),
+            line_text(&lines[0]).contains("ana"),
             "the first row names the sender"
         );
+        assert_eq!(lines.len(), 2, "a message group has no blank row inside it");
         let second = line_text(&lines[1]);
         assert!(second.contains("deuxieme"));
         assert!(
             !second.contains("@ana"),
             "the second row must not repeat the name: {second:?}"
         );
+    }
+
+    #[test]
+    fn a_new_sender_starts_a_group_after_one_blank_line() {
+        let mut first = row("$m1", 1, "premier");
+        first.sender = "@travis:matrix.org".into();
+        let mut second = row("$m2", 2, "suivant");
+        second.sender = "@andypiper:matrix.org".into();
+        let timeline = VecDeque::from([first, second]);
+
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(80),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+
+        assert_eq!(lines.len(), 3);
+        assert!(
+            line_text(&lines[1]).is_empty(),
+            "groups have one blank separator"
+        );
+        assert!(line_text(&lines[0]).contains("travis"));
+        assert!(line_text(&lines[2]).contains("andypiper"));
+        assert!(!line_text(&lines[0]).contains("@matrix.org"));
+    }
+
+    #[test]
+    fn timeline_divider_is_single_foreground_rule_and_breaks_between_groups() {
+        let mut first = row("$m1", 1, &"mot ".repeat(30));
+        first.sender = "@ana:matrix.org".into();
+        let mut second = row("$m2", 2, "suite");
+        second.sender = "@ana:matrix.org".into();
+        let mut third = row("$m3", 3, "autre groupe");
+        third.sender = "@bob:matrix.org".into();
+        let timeline = VecDeque::from([first, second, third]);
+
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(50),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+
+        let blank_rows: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line_text(line).is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(blank_rows.len(), 1, "groups have one blank separator");
+        assert!(blank_rows[0] > 1, "the first message wraps");
+
+        for (index, line) in lines.iter().enumerate() {
+            let dividers: Vec<_> = line
+                .spans
+                .iter()
+                .filter(|span| span.content.as_ref() == "│")
+                .collect();
+            if blank_rows.contains(&index) {
+                assert!(dividers.is_empty(), "the rule stops at group gaps");
+            } else {
+                assert_eq!(dividers.len(), 1, "one divider on row {index}");
+                assert_eq!(dividers[0].style, styles.divider);
+                assert_eq!(dividers[0].style.bg, None, "no divider background");
+            }
+        }
+    }
+
+    #[test]
+    fn colliding_short_names_show_the_full_matrix_ids() {
+        let mut first = row("$m1", 1, "premier");
+        first.sender = "@same:matrix.org".into();
+        let mut second = row("$m2", 1 + super::GROUP_WINDOW + 1, "suivant");
+        second.sender = "@same:elsewhere.org".into();
+        let timeline = VecDeque::from([first, second]);
+
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(100),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let rendered = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("@same:matrix.org"), "{rendered}");
+        assert!(rendered.contains("@same:elsewhere.org"), "{rendered}");
+    }
+
+    #[test]
+    fn citations_collapse_to_two_rows_and_can_be_expanded() {
+        let mut message = row("$quoted", 1, "");
+        message.body = "> first line\n>\n> second line\n>\n> third line".into();
+        let timeline = VecDeque::from([message]);
+        let styles = Styles::new(&Theme::default());
+
+        let (collapsed, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(80),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let quote_rows = |lines: &[Line<'static>]| -> Vec<String> {
+            lines
+                .iter()
+                .filter(|line| line_text(line).contains("│ │"))
+                .map(line_text)
+                .collect::<Vec<_>>()
+        };
+        let visible_quote = quote_rows(&collapsed);
+        assert_eq!(visible_quote.len(), 2, "the collapsed citation is two rows");
+        assert!(
+            visible_quote[1].contains("[v]"),
+            "the truncation advertises its toggle: {}",
+            visible_quote[1]
+        );
+
+        let (expanded, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            RenderOptions {
+                expanded_quote: Some("$quoted"),
+                ..timeline_options(80)
+            },
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let expanded_quote = quote_rows(&expanded);
+        assert!(
+            expanded_quote.len() > 2,
+            "the expanded citation shows its remaining rows"
+        );
+        assert!(
+            expanded_quote.last().unwrap().contains("[v]"),
+            "the expanded citation keeps a collapse affordance"
+        );
+    }
+
+    #[test]
+    fn a_literal_divider_is_not_treated_as_a_markdown_citation() {
+        let mut message = row("$literal", 1, "");
+        message.body = "│ first\n│ second\n│ third".into();
+        let timeline = VecDeque::from([message]);
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(80),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        let rendered = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("first"), "{rendered}");
+        assert!(rendered.contains("second"), "{rendered}");
+        assert!(rendered.contains("third"), "{rendered}");
+        assert!(!rendered.contains("[v]"), "plain text has no quote toggle");
+    }
+
+    #[test]
+    fn v_toggles_the_selected_messages_citation() {
+        let mut app = app_with(vec![room("!a", "room", 0, 0)]);
+        let mut message = row("$quoted", 1, "");
+        message.body = "> first\n>\n> second\n>\n> third".into();
+        app.timelines.insert("!a".into(), VecDeque::from([message]));
+        app.cursor = Some("$quoted".into());
+        app.pane = Pane::Timeline;
+
+        app.act(Action::ToggleQuote);
+        assert_eq!(app.expanded_quote.as_deref(), Some("$quoted"));
+        app.act(Action::ToggleQuote);
+        assert_eq!(app.expanded_quote, None);
+    }
+
+    #[test]
+    fn timeline_rows_never_exceed_one_hundred_columns() {
+        let mut long = row("$long", 1, &"word ".repeat(120));
+        long.sender = "@very-long-collision:matrix.org".into();
+        let mut other = row("$other", 2, "another sender");
+        other.sender = "@very-long-collision:elsewhere.org".into();
+        let timeline = VecDeque::from([long, other]);
+        let styles = Styles::new(&Theme::default());
+        let (lines, _, _) = render_timeline(
+            &timeline,
+            &styles,
+            &Theme::default(),
+            0,
+            timeline_options(140),
+            None,
+            None,
+            "",
+            &mut LinkCollection::default(),
+        );
+        for line in &lines {
+            let width = UnicodeWidthStr::width(line_text(line).as_str());
+            assert!(width <= 100, "row has {width} columns: {}", line_text(line));
+        }
     }
 
     /// A gap longer than the grouping window brings the header back, so two
@@ -4837,13 +5413,17 @@ mod tests {
         );
 
         assert!(
-            line_text(&lines[1]).contains("@ana"),
+            line_text(&lines[2]).contains("ana"),
             "a row arriving after a long gap names the sender again"
+        );
+        assert!(
+            line_text(&lines[1]).is_empty(),
+            "a new group is separated by a blank row"
         );
     }
 
-    /// A new calendar day opens a centred rule, and the rule sets the sender run
-    /// back to zero so the first row of the day carries its header.
+    /// A new calendar day has breathing room on both sides and resets the
+    /// sender run so the first row of the day carries its header.
     #[test]
     fn a_new_day_opens_a_separator() {
         let mut timeline = VecDeque::new();
@@ -4864,7 +5444,11 @@ mod tests {
             &mut LinkCollection::default(),
         );
 
-        let separator = line_text(&lines[1]);
+        let separator = line_text(&lines[2]);
+        assert!(
+            line_text(&lines[1]).is_empty(),
+            "a blank line precedes the date separator"
+        );
         assert!(
             separator.contains('─'),
             "a rule opens the new day: {separator:?}"
@@ -4881,7 +5465,11 @@ mod tests {
             separator.chars().count()
         );
         assert!(
-            line_text(&lines[2]).contains("@ana"),
+            line_text(&lines[3]).is_empty(),
+            "a blank line follows the date separator"
+        );
+        assert!(
+            line_text(&lines[4]).contains("ana"),
             "the first row of the day keeps its header"
         );
     }
@@ -5289,6 +5877,32 @@ mod tests {
         // The info pane grows leftward: its width is what is left of the row.
         app.drag_divider(crate::ui::Divider::Info, 160);
         assert_eq!(app.room_info_width, 40, "200 minus the dragged column");
+    }
+
+    #[test]
+    fn frameless_timeline_starts_with_messages_not_a_room_title() {
+        let mut app = app_with(vec![room("!a", "Ana", 0, 0)]);
+        app.frameless = true;
+        app.push_message(row("$m1", 1, "message-first"), "!a");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| draw_timeline(frame, &mut app, Rect::new(0, 0, 80, 10)))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        let first_line = rendered
+            .lines()
+            .next()
+            .expect("the timeline has a first row");
+
+        assert!(
+            first_line.contains("message-first"),
+            "frameless content uses the reclaimed header row: {first_line}"
+        );
+        assert!(
+            !first_line.contains("Ana"),
+            "the room name is not repeated over the messages: {first_line}"
+        );
     }
 
     #[test]

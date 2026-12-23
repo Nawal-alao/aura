@@ -554,16 +554,20 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
         Event::Joining { room_or_alias } => {
             app.begin_join(room_or_alias);
         }
-        // The join landed: follow the reader into the room it reached. Same
-        // landing as a bar click, because it is the same thing to the reader --
-        // a room they did not have a moment ago, now on screen and worth a
-        // backfill.
+        // The join landed: follow the reader into a conversation, but leave a
+        // joined space selected where it is rather than opening a timeline.
         Event::Joined {
             room_or_alias,
             room_id,
         } => {
             app.finish_join(room_or_alias);
-            if app.select_room(room_id) {
+            let joined_space = app.space_joins_in_progress.remove(room_or_alias)
+                || app
+                    .status
+                    .rooms
+                    .iter()
+                    .any(|room| room.room_id.as_str() == room_id && room.is_space);
+            if !joined_space && app.select_room(room_id) {
                 app.set_focused_room(Some(room_id.clone()));
                 if !app.has_history(room_id) && !app.read_only {
                     app.begin_history_load(room_id);
@@ -608,6 +612,7 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
             reason,
         } => {
             app.finish_join(room_or_alias);
+            app.space_joins_in_progress.remove(room_or_alias);
             app.complain(format!("could not join {room_or_alias}: {reason}"));
             app.invalidate();
         }
@@ -661,6 +666,9 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 .map(Message::from_timeline_message)
                 .collect();
             app.merge_history_page(room_id, rows, *more);
+        }
+        Event::HistoryPageFailed { room_id, reason } => {
+            app.older_page_failed(room_id, reason.clone());
         }
         // The fetch failed. The timeline can never resolve a skeleton on its own,
         // so the reason is kept for the open room to show in its place, with the
@@ -894,6 +902,14 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
     match effect {
         Effect::None => {}
         Effect::OpenRoom(room_id) => {
+            if app
+                .status
+                .rooms
+                .iter()
+                .any(|room| room.room_id == room_id && room.is_space)
+            {
+                return;
+            }
             // The daemon is told first: opening a room means the user is reading
             // it, and unread state belongs to the daemon rather than to this view.
             // Optimistically moving the selection first would show a room the
@@ -942,10 +958,20 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
                 unreachable_daemon(app, "join room");
             }
         }
+        Effect::JoinSpace(room_id) => {
+            app.space_joins_in_progress.insert(room_id.clone());
+            app.begin_join(&room_id);
+            if !client.join_room(&room_id) {
+                app.finish_join(&room_id);
+                app.space_joins_in_progress.remove(&room_id);
+                unreachable_daemon(app, "join space");
+            }
+        }
         Effect::CancelJoin(aliases) => {
             // Best effort: if the daemon is gone there is no join to cancel
             // either, and the row is already off the screen.
             for alias in aliases {
+                app.space_joins_in_progress.remove(&alias);
                 if !client.cancel_join(&alias) {
                     unreachable_daemon(app, "cancel join");
                 }
@@ -2079,9 +2105,12 @@ mod tests {
     };
     use crate::keymap::Key;
     use crate::preview;
+    use crate::ui::test_util::{app_with, row};
     use crate::ui::{self, App, Pane};
     use aura_core::{Event, RoomSummary};
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind,
+    };
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent {
@@ -2108,6 +2137,33 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    #[test]
+    fn wheel_scrolling_to_five_messages_from_the_top_requests_older_history() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..10 {
+            app.push_message(row(&format!("$m{index}"), index, "line"), "!a");
+        }
+        app.sidebar_divider = Some(30);
+
+        for _ in 0..5 {
+            super::handle_mouse(
+                &mut app,
+                MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 40,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        }
+
+        assert_eq!(
+            app.take_older_request().as_deref(),
+            Some("!a"),
+            "the wheel and keyboard share the same top threshold"
+        );
     }
 
     #[test]
@@ -2144,6 +2200,39 @@ mod tests {
             depth: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn joining_a_parent_space_does_not_open_a_conversation() {
+        let mut space = room("!s:matrix.org", "Grand salon", 0, 0);
+        space.is_space = true;
+        space.unjoined = true;
+        let mut app = app_with(vec![space]);
+        app.space_joins_in_progress
+            .insert("!s:matrix.org".to_string());
+        let (client, _) = crate::client::Client::detached();
+
+        super::apply_event(
+            &mut app,
+            &client,
+            Event::Joined {
+                room_or_alias: "!s:matrix.org".to_string(),
+                room_id: "!s:matrix.org".to_string(),
+            },
+        );
+
+        assert!(
+            app.focused_room.is_none(),
+            "a metadata-only space must not take conversation focus"
+        );
+        assert!(
+            !app.has_history("!s:matrix.org"),
+            "joining a space must not request or create a timeline"
+        );
+        assert!(
+            app.space_joins_in_progress.is_empty(),
+            "the in-flight marker is cleared by the join result"
+        );
     }
 
     /// The crossterm event a real terminal would send for a keymap key.

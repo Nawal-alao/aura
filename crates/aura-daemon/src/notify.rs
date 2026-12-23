@@ -268,7 +268,9 @@ mod tests {
             encrypted: false,
             join_rule: None,
             is_space: false,
+            unjoined: false,
             parents: vec![],
+            unjoined_parents: vec![],
         }
     }
 

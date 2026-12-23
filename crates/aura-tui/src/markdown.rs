@@ -56,6 +56,11 @@ impl Default for LinkDisplay {
     }
 }
 
+pub(crate) fn contains_blockquote(markdown: &str) -> bool {
+    Parser::new_ext(markdown, Options::empty())
+        .any(|event| matches!(event, Event::Start(Tag::BlockQuote(_))))
+}
+
 /// The same render, with the links it drew handed back.
 ///
 /// A renderer that only draws the label has thrown away the address, and the
@@ -362,9 +367,7 @@ pub fn markdown_to_lines_with_links(
                                 // Compared case-insensitively: a sender who
                                 // wrote `Docs.RS` has named the host as plainly
                                 // as one who wrote `docs.rs`.
-                                if !domain.is_empty()
-                                    && !shown.to_lowercase().contains(&domain.to_lowercase())
-                                {
+                                if !domain.is_empty() && !label_mentions_domain(&shown, &domain) {
                                     current_line.push(Span::styled(
                                         format!(" ({domain})"),
                                         link_domain_style,
@@ -496,6 +499,18 @@ pub fn markdown_to_lines_with_links(
     }
 
     lines
+}
+
+fn label_mentions_domain(label: &str, domain: &str) -> bool {
+    let label_lower = label.to_ascii_lowercase();
+    let domain_lower = domain.to_ascii_lowercase();
+    label_lower.match_indices(&domain_lower).any(|(start, _)| {
+        let end = start + domain_lower.len();
+        let is_domain_char = |ch: char| ch.is_alphanumeric() || matches!(ch, '-' | '.' | '_');
+        let before = label[..start].chars().next_back();
+        let after = label[end..].chars().next();
+        !before.is_some_and(is_domain_char) && !after.is_some_and(is_domain_char)
+    })
 }
 
 /// Columns a code box spends on its frame: `│ ` before the content and ` │`
@@ -768,6 +783,29 @@ mod tests {
         assert_eq!(link_labels(&links), vec!["Docs.rs"]);
     }
 
+    #[test]
+    fn a_label_only_hides_a_domain_when_it_names_the_whole_host() {
+        let (lines, _) = render("[notdocs.rs](https://docs.rs)");
+        assert_eq!(
+            line_texts(&lines),
+            vec!["notdocs.rs (docs.rs)"],
+            "a lookalike label must not hide the destination"
+        );
+
+        let (lines, _) = render("[docs.rs.evil](https://docs.rs)");
+        assert_eq!(
+            line_texts(&lines),
+            vec!["docs.rs.evil (docs.rs)"],
+            "a longer hostname must not be mistaken for the destination"
+        );
+    }
+
+    #[test]
+    fn a_domain_still_disappears_when_the_visible_label_names_it() {
+        let (lines, _) = render("[Read docs.rs now](https://docs.rs)");
+        assert_eq!(line_texts(&lines), vec!["Read docs.rs now"]);
+    }
+
     /// The domain hint is a choice: a reader on a narrow, familiar list can
     /// switch it off and get the label alone.
     #[test]
@@ -849,6 +887,8 @@ mod tests {
                 .iter()
                 .any(|l| l.spans.iter().any(|s| s.content.starts_with("│")))
         );
+        assert!(contains_blockquote("> quoted text"));
+        assert!(!contains_blockquote("quoted text"));
     }
 
     #[test]

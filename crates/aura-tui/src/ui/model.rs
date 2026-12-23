@@ -47,7 +47,7 @@ pub enum Connection {
 }
 
 /// How far PageUp/PageDown move, in lines.
-pub(crate) const PAGE: u16 = 10;
+pub(crate) const PAGE: usize = 10;
 
 /// How long a plain confirmation stays on the bottom line.
 ///
@@ -97,12 +97,19 @@ impl PendingJoin {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSpaceJoin {
+    pub room_id: String,
+}
+
 /// How long a room may take to answer before the skeleton shows.
 ///
 /// A local or well-cached room answers in a few milliseconds, and a skeleton
 /// that flashes for one frame reads as a bug rather than as progress. Under this
 /// the timeline stays as it was; past it the reader is told something is coming.
 pub(crate) const HISTORY_GHOST_DELAY: Duration = Duration::from_millis(200);
+/// Start backfilling while five messages still remain above the cursor.
+const OLDER_HISTORY_THRESHOLD: usize = 5;
 
 /// The first history load of one room.
 ///
@@ -791,6 +798,10 @@ pub struct App {
     /// reuses this, carrying `forget: true` so the same `:yes` also erases the
     /// room.
     pub pending_leave: Option<PendingLeave>,
+    /// A nonjoined parent space waiting for explicit `:yes` confirmation.
+    pub pending_space_join: Option<PendingSpaceJoin>,
+    /// Confirmed parent-space joins, which must not navigate to a timeline.
+    pub space_joins_in_progress: HashSet<String>,
     /// The create dialog, when one is up.
     pub create: Option<CreateForm>,
     /// An attachment the daemon would not open without a word, as
@@ -807,7 +818,7 @@ pub struct App {
     /// is deliberately single-key.
     pub pending_prefix: Option<char>,
     /// Scroll offset from the bottom, 0 meaning "pinned to the newest message".
-    pub scrollback: u16,
+    pub scrollback: usize,
     /// Latched by a cursor motion and consumed by the render pass, which is the
     /// only place the window height is known. When it is set and the cursor
     /// lands outside the visible window, the view re-anchors on it.
@@ -819,6 +830,8 @@ pub struct App {
     /// at the wrong row, and an event id is the only stable identity a message
     /// has across those changes.
     pub cursor: Option<String>,
+    /// Event id of the blockquote currently expanded with `v`, if any.
+    pub expanded_quote: Option<String>,
     /// Whether the user moved the cursor themselves, so new messages stop
     /// pulling it.
     ///
@@ -1013,9 +1026,13 @@ pub struct App {
     /// Rooms whose older page is on the wire right now.
     ///
     /// Kept apart from [`App::history_loads`]: an older page has no skeleton to
-    /// show and must not move the cursor, so the only thing to remember is not to
-    /// ask twice while one is in flight.
+    /// show and must not move the cursor, so it only needs a spinner and a guard
+    /// against asking twice while one is in flight.
     pub older_loads: HashSet<String>,
+    /// Start times for the in-flight older pages, used by their spinner.
+    older_load_started: HashMap<String, Instant>,
+    /// Reasons an older page failed, kept until the reader retries it.
+    pub older_failures: HashMap<String, String>,
     /// Rooms the reader has paged all the way back.
     ///
     /// The daemon says `more: false` when it reaches the start of the accessible
@@ -1106,11 +1123,14 @@ impl App {
             link_picker: None,
             space_browser: None,
             pending_leave: None,
+            pending_space_join: None,
+            space_joins_in_progress: HashSet::new(),
             create: None,
             pending_media_open: None,
             scrollback: 0,
             view_follows_cursor: false,
             cursor: None,
+            expanded_quote: None,
             cursor_pinned: false,
             timelines: HashMap::new(),
             pending_reactions: VecDeque::new(),
@@ -1162,6 +1182,8 @@ impl App {
             pending_joins: Vec::new(),
             history_loads: HashMap::new(),
             older_loads: HashSet::new(),
+            older_load_started: HashMap::new(),
+            older_failures: HashMap::new(),
             history_exhausted: HashSet::new(),
             wants_older: false,
             animations: true,
@@ -1348,6 +1370,7 @@ impl App {
         self.animations
             && (!self.pending_joins.is_empty()
                 || self.open_room_is_loading()
+                || self.open_room_is_loading_older()
                 || self.show_first_sync_banner)
     }
 
@@ -1358,8 +1381,19 @@ impl App {
     /// is looking at.
     fn open_room_is_loading(&self) -> bool {
         self.selected()
+            .filter(|room| !room.is_space)
             .and_then(|room| self.history_loads.get(&room.room_id))
             .is_some_and(HistoryLoad::is_loading)
+    }
+
+    fn open_room_is_loading_older(&self) -> bool {
+        self.selected()
+            .filter(|room| !room.is_space)
+            .is_some_and(|room| self.older_loads.contains(&room.room_id))
+    }
+
+    pub fn older_load_elapsed(&self, room_id: &str) -> Option<Duration> {
+        self.older_load_started.get(room_id).map(Instant::elapsed)
     }
 
     /// Records that a room's first history load is on its way.
@@ -1368,6 +1402,14 @@ impl App {
     /// so a room the reader bounced off before the command was sent never flashes
     /// a skeleton it will never resolve.
     pub fn begin_history_load(&mut self, room_id: &str) {
+        if self
+            .status
+            .rooms
+            .iter()
+            .any(|room| room.room_id == room_id && room.is_space)
+        {
+            return;
+        }
         self.history_loads
             .insert(room_id.to_string(), HistoryLoad::loading());
         self.dirty = true;
@@ -1402,11 +1444,19 @@ impl App {
             return None;
         }
         self.wants_older = false;
-        let room_id = self.selected()?.room_id.clone();
+        let room = self.selected()?;
+        if room.is_space {
+            return None;
+        }
+        let room_id = room.room_id.clone();
         if self.history_exhausted.contains(&room_id) || self.older_loads.contains(&room_id) {
             return None;
         }
+        self.older_failures.remove(&room_id);
         self.older_loads.insert(room_id.clone());
+        self.older_load_started
+            .insert(room_id.clone(), Instant::now());
+        self.view_follows_cursor = true;
         self.dirty = true;
         Some(room_id)
     }
@@ -1417,6 +1467,18 @@ impl App {
     /// and the next move past the top may try again.
     pub fn older_failed(&mut self, room_id: &str) {
         if self.older_loads.remove(room_id) {
+            self.older_load_started.remove(room_id);
+            self.older_failures
+                .insert(room_id.to_string(), "daemon indisponible".to_string());
+            self.dirty = true;
+        }
+    }
+
+    /// Records a server-side failure without treating it as the end of history.
+    pub fn older_page_failed(&mut self, room_id: &str, reason: String) {
+        if self.older_loads.remove(room_id) {
+            self.older_load_started.remove(room_id);
+            self.older_failures.insert(room_id.to_string(), reason);
             self.dirty = true;
         }
     }
@@ -1429,6 +1491,8 @@ impl App {
     /// asked for it. `more` is the daemon's word on whether another page exists.
     pub fn merge_history_page(&mut self, room_id: &str, incoming: Vec<Message>, more: bool) {
         self.older_loads.remove(room_id);
+        self.older_load_started.remove(room_id);
+        self.older_failures.remove(room_id);
         if !more {
             self.history_exhausted.insert(room_id.to_string());
         }
@@ -1660,6 +1724,9 @@ impl App {
                 .space_browser
                 .as_ref()
                 .is_some_and(|browser| browser.preview.is_some()),
+            Action::JoinUnjoinedSpace => self
+                .selected()
+                .is_some_and(|room| room.is_space && room.unjoined),
             _ => true,
         }
     }
@@ -2660,6 +2727,11 @@ impl App {
             .position(|room| room.room_id == room_id)
         {
             Some(index) => {
+                if self.view_rooms()[index].is_space {
+                    self.complain("a space cannot be opened as a room".to_string());
+                    self.dirty = true;
+                    return false;
+                }
                 self.selected_room = index;
                 self.pane = Pane::Timeline;
                 self.scrollback = 0;
@@ -2705,6 +2777,12 @@ impl App {
     /// staying inside the room's timeline.
     pub(crate) fn move_cursor(&mut self, step: isize) {
         let Some(room) = self.selected() else { return };
+        if room.is_space {
+            return;
+        }
+        if step < 0 && self.older_loads.contains(&room.room_id) {
+            return;
+        }
         let Some(timeline) = self.timelines.get(&room.room_id) else {
             return;
         };
@@ -2725,7 +2803,12 @@ impl App {
         // Pressing older at the oldest row is a request for what came before it.
         // Clamped at the top, the cursor would otherwise sit there doing nothing
         // while the reader keeps asking.
-        if step < 0 && index == 0 {
+        if step < 0
+            && (index == 0
+                || (next <= OLDER_HISTORY_THRESHOLD - 1 && index > next)
+                || (self.older_failures.contains_key(&room.room_id)
+                    && next <= OLDER_HISTORY_THRESHOLD - 1))
+        {
             self.wants_older = true;
         }
 
@@ -2997,33 +3080,36 @@ impl App {
             }
             "logout" => Effect::Logout,
             "yes" => {
-                // The second half of a `:leave`, a `:forget` or a risky
-                // attachment open. Anything else cancels, so the confirmation is
-                // not a trap.
+                // Anything other than an explicit pending operation is not
+                // confirmed, so a stale prompt cannot trigger an action.
                 match self.pending_leave.take() {
                     Some(pending) => Effect::Leave {
                         room_id: pending.room_id,
                         name: pending.name,
                         forget: pending.forget,
                     },
-                    None => match self.pending_media_open.take() {
-                        Some((mxc_uri, file_name)) => Effect::OpenMedia {
-                            mxc_uri,
-                            file_name,
-                            force: true,
+                    None => match self.pending_space_join.take() {
+                        Some(pending) => Effect::JoinSpace(pending.room_id),
+                        None => match self.pending_media_open.take() {
+                            Some((mxc_uri, file_name)) => Effect::OpenMedia {
+                                mxc_uri,
+                                file_name,
+                                force: true,
+                            },
+                            None => {
+                                self.complain("nothing to confirm".to_string());
+                                self.dirty = true;
+                                Effect::None
+                            }
                         },
-                        None => {
-                            self.complain("nothing to confirm".to_string());
-                            self.dirty = true;
-                            Effect::None
-                        }
                     },
                 }
             }
             "no" => {
                 let had_leave = self.pending_leave.take().is_some();
+                let had_space = self.pending_space_join.take().is_some();
                 let had_media = self.pending_media_open.take().is_some();
-                if had_leave || had_media {
+                if had_leave || had_space || had_media {
                     self.say(match aura_core::i18n::system_lang(){aura_core::i18n::Lang::Fr=>"annulé".to_string(), _=>"cancelled".to_string()});
                     self.dirty = true;
                 }
@@ -3060,6 +3146,8 @@ impl App {
                     name,
                     forget: false,
                 });
+                self.pending_space_join = None;
+                self.pending_media_open = None;
                 self.ask(aura_core::i18n::t(aura_core::i18n::Msg::ConfirmLeave).to_string());
                 self.dirty = true;
                 Effect::None
@@ -3080,6 +3168,8 @@ impl App {
                     name,
                     forget: true,
                 });
+                self.pending_space_join = None;
+                self.pending_media_open = None;
                 self.ask(aura_core::i18n::t(aura_core::i18n::Msg::ConfirmForget).to_string());
                 self.dirty = true;
                 Effect::None
@@ -3252,6 +3342,9 @@ impl App {
                 Effect::None
             }
             Action::Insert | Action::ToggleCompose => {
+                if self.selected().is_some_and(|room| room.is_space) {
+                    return Effect::None;
+                }
                 // Entering Insert mode is the whole point of `i`: the composer
                 // takes focus *and* keys become text.
                 self.pane = Pane::Composer;
@@ -3259,12 +3352,18 @@ impl App {
                 Effect::FocusComposer
             }
             Action::Append => {
+                if self.selected().is_some_and(|room| room.is_space) {
+                    return Effect::None;
+                }
                 // `a` focuses the composer but keeps the draft intact.
                 self.pane = Pane::Composer;
                 self.mode = Mode::Insert;
                 Effect::FocusComposer
             }
             Action::NewLine => {
+                if self.selected().is_some_and(|room| room.is_space) {
+                    return Effect::None;
+                }
                 // `o` opens the composer on a fresh line (like vim's o for input).
                 self.pane = Pane::Composer;
                 self.mode = Mode::Insert;
@@ -3401,9 +3500,12 @@ impl App {
                     let copy = picker.copy;
                     return self.act_on_link(cursor, copy);
                 }
-                let id = self.selected().map(|room| room.room_id.clone());
-                match id {
-                    Some(room_id) => Effect::OpenRoom(room_id),
+                match self.selected().cloned() {
+                    Some(room) if room.is_space => {
+                        self.toggle_selected_space();
+                        Effect::None
+                    }
+                    Some(room) => Effect::OpenRoom(room.room_id),
                     None => Effect::None,
                 }
             }
@@ -3411,25 +3513,7 @@ impl App {
             // and the reader only wants its own. A folded space keeps its
             // heading, so the row never disappears: only its children do.
             Action::ToggleSpace => {
-                let Some(room) = self.selected().cloned() else {
-                    return Effect::None;
-                };
-                if !room.is_space {
-                    // Only a space has children to fold; saying so beats a key
-                    // that silently does nothing.
-                    self.complain(format!("{} is not a space", room.name));
-                    self.dirty = true;
-                    return Effect::None;
-                }
-                if !self.collapsed_spaces.remove(&room.room_id) {
-                    self.collapsed_spaces.insert(room.room_id);
-                }
-                // A folded space hides its children, and the cursor may have
-                // been sitting on one of them: it comes back to a row that is
-                // still drawn rather than pointing past the end of the list.
-                let room_count = self.room_count();
-                self.selected_room = self.selected_room.min(room_count.saturating_sub(1));
-                self.dirty = true;
+                self.toggle_selected_space();
                 Effect::None
             }
             // Opening a space's room list: the browser comes up at once, in its
@@ -3447,6 +3531,38 @@ impl App {
                 }
                 self.open_space_browser(&room.room_id, &room.name);
                 Effect::BrowseSpace(room.room_id)
+            }
+            Action::JoinUnjoinedSpace => {
+                let Some(room) = self
+                    .selected()
+                    .filter(|room| room.is_space && room.unjoined)
+                    .cloned()
+                else {
+                    self.complain("selected row is not an unjoined space".to_string());
+                    self.dirty = true;
+                    return Effect::None;
+                };
+                self.pending_leave = None;
+                self.pending_media_open = None;
+                self.pending_space_join = Some(PendingSpaceJoin {
+                    room_id: room.room_id,
+                });
+                let question = match aura_core::i18n::system_lang() {
+                    aura_core::i18n::Lang::Fr => {
+                        format!(
+                            "rejoindre l’espace « {} » ? tape :yes pour confirmer (:no annule)",
+                            room.name
+                        )
+                    }
+                    aura_core::i18n::Lang::En => {
+                        format!(
+                            "join space \"{}\"? type :yes to confirm (:no cancels)",
+                            room.name
+                        )
+                    }
+                };
+                self.ask(question);
+                Effect::None
             }
             // A link under the cursor is acted on, not the message: with one
             // link the verb applies straight away, with several the reader
@@ -3583,7 +3699,7 @@ impl App {
             Action::Top => {
                 // `g` jumps to the oldest message we hold, and asks for the page
                 // before it: the reader clearly wants the start of the room.
-                self.scrollback = u16::MAX;
+                self.scrollback = usize::MAX;
                 if self.pane == Pane::Timeline {
                     self.move_cursor_to_first();
                     self.wants_older = true;
@@ -3603,6 +3719,7 @@ impl App {
             Action::ReplyToMessage => self.reply_to_cursor_message(false),
             Action::ReplyInThread => self.reply_to_cursor_message(true),
             Action::OpenAttachment => self.open_cursor_attachment(),
+            Action::ToggleQuote => self.toggle_quote(),
             Action::ReactToMessage => self.react_to_cursor_message(),
             // The same toggle as `r`, reachable while typing; `Backtab` is not
             // a character, so it is not eaten by text entry in Insert mode.
@@ -3767,6 +3884,27 @@ impl App {
         }
     }
 
+    pub(crate) fn toggle_quote(&mut self) -> Effect {
+        let Some((_, message)) = self.cursor_message() else {
+            self.say("no message selected — point at one with j/k, then press v");
+            return Effect::None;
+        };
+        if !crate::markdown::contains_blockquote(&message.body) {
+            self.say("no quoted passage in this message");
+            return Effect::None;
+        }
+
+        let event_id = message.event_id.clone();
+        if self.expanded_quote.as_deref() == Some(&event_id) {
+            self.expanded_quote = None;
+            self.say("quote collapsed");
+        } else {
+            self.expanded_quote = Some(event_id);
+            self.say("quote expanded");
+        }
+        Effect::None
+    }
+
     /// The daemon held an attachment back because its type is risky to open
     /// blind. Shows the question on the status line and remembers it for a
     /// `:yes`.
@@ -3775,6 +3913,8 @@ impl App {
             || "this attachment".to_string(),
             |name| format!("\"{name}\""),
         );
+        self.pending_leave = None;
+        self.pending_space_join = None;
         self.pending_media_open = Some((mxc_uri, file_name));
         self.ask(format!(
             "{label} can run or render as a document — type :yes to open it anyway"
@@ -4114,6 +4254,23 @@ impl App {
     /// How many rooms the sidebar draws, folded spaces counted as one.
     pub fn room_count(&self) -> usize {
         self.view_rooms().len()
+    }
+
+    fn toggle_selected_space(&mut self) {
+        let Some(room) = self.selected().cloned() else {
+            return;
+        };
+        if !room.is_space {
+            self.complain(format!("{} is not a space", room.name));
+            self.dirty = true;
+            return;
+        }
+        if !self.collapsed_spaces.remove(&room.room_id) {
+            self.collapsed_spaces.insert(room.room_id);
+        }
+        let room_count = self.room_count();
+        self.selected_room = self.selected_room.min(room_count.saturating_sub(1));
+        self.dirty = true;
     }
 
     pub(crate) fn move_selection(&mut self, delta: isize) {
