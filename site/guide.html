@@ -1,0 +1,818 @@
+<!doctype html>
+<html lang="en" data-theme="tokyo-night">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Install and use Aura, the independent Rust Matrix terminal client. Browse verified shortcuts, commands, configuration options, and troubleshooting steps.">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://nawal-alao.github.io/aura/guide.html">
+  <link rel="icon" type="image/png" href="assets/aura.png">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Aura">
+  <meta property="og:url" content="https://nawal-alao.github.io/aura/guide.html">
+  <meta property="og:title" content="Aura Guide — Installation, commands and configuration">
+  <meta property="og:description" content="A code-verified manual for Aura’s installation, keyboard shortcuts, commands, configuration, and troubleshooting.">
+  <meta property="og:image" content="https://nawal-alao.github.io/aura/assets/aura-interface-anonymized.png">
+  <meta property="og:image:alt" content="A privacy-safe, pixelated screenshot of the Aura terminal interface">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Aura Guide — Installation, commands and configuration">
+  <meta name="twitter:description" content="A code-verified manual for Aura’s installation, keyboard shortcuts, commands, configuration, and troubleshooting.">
+  <meta name="twitter:image" content="https://nawal-alao.github.io/aura/assets/aura-interface-anonymized.png">
+  <title>Aura Guide — Installation, commands and configuration</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #1a1b26; --panel: #202231; --panel-raised: #25283a;
+      --line: #414563; --text: #c0caf5; --muted: #9aa5ce;
+      --accent: #7aa2f7; --accent-strong: #bb9af7; --good: #9ece6a;
+      --warn: #e0af68; --shadow: #11121a;
+    }
+    html[data-theme="catppuccin"] {
+      --bg: #1e1e2e; --panel: #24243a; --panel-raised: #313149;
+      --line: #515170; --text: #cdd6f4; --muted: #a6adc8;
+      --accent: #89b4fa; --accent-strong: #cba6f7; --good: #a6e3a1;
+      --warn: #f9e2af; --shadow: #141421;
+    }
+    html[data-theme="gruvbox"] {
+      --bg: #282828; --panel: #32302f; --panel-raised: #3c3836;
+      --line: #665c54; --text: #ebdbb2; --muted: #bdae93;
+      --accent: #83a598; --accent-strong: #d3869b; --good: #b8bb26;
+      --warn: #fabd2f; --shadow: #1d2021;
+    }
+    html[data-theme="nord"] {
+      --bg: #2e3440; --panel: #353c4a; --panel-raised: #3b4252;
+      --line: #596579; --text: #e5e9f0; --muted: #c1c9d6;
+      --accent: #88c0d0; --accent-strong: #b48ead; --good: #a3be8c;
+      --warn: #ebcb8b; --shadow: #252a33;
+    }
+    html[data-theme="everforest"] {
+      --bg: #2d353b; --panel: #343f44; --panel-raised: #3d484d;
+      --line: #596765; --text: #d3c6aa; --muted: #a7b0a1;
+      --accent: #7fbbb3; --accent-strong: #d699b6; --good: #a7c080;
+      --warn: #dbbc7f; --shadow: #232a2e;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 5rem; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 15px/1.7 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+    a { color: var(--accent); text-underline-offset: .22em; }
+    a:hover { color: var(--good); }
+    button, input { font: inherit; }
+    button, .button {
+      min-height: 42px; border: 1px solid var(--line); border-radius: 2px;
+      background: var(--panel-raised); color: var(--text); padding: .55rem .8rem;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      gap: .45rem; text-decoration: none;
+    }
+    button:hover, .button:hover { border-color: var(--accent); color: var(--text); }
+    button:focus-visible, a:focus-visible, input:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--good); outline-offset: 3px;
+    }
+    code, pre { font-family: inherit; }
+    code { color: var(--good); }
+    .wrap { width: min(1240px, calc(100% - 2.5rem)); margin-inline: auto; }
+    .topbar { position: sticky; top: 0; z-index: 8; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 95%, transparent); backdrop-filter: blur(12px); }
+    .nav { min-height: 66px; display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+    .wordmark { color: var(--text); text-decoration: none; font-weight: 800; letter-spacing: .12em; }
+    .wordmark span { color: var(--good); }
+    .nav-links { display: flex; align-items: center; gap: .65rem; }
+    .nav-links a { color: var(--text); text-decoration: none; padding: .4rem; }
+    .theme-button { min-width: 154px; font-size: .8rem; }
+    .intro { padding-block: 3.2rem 2rem; border-bottom: 1px solid var(--line); }
+    .pixel-field {
+      position: relative;
+      isolation: isolate;
+      overflow: hidden;
+    }
+    .pixel-field > .wrap { position: relative; z-index: 0; }
+    .pixel-canvas {
+      position: absolute;
+      z-index: -1;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      opacity: .9;
+      mask-image: linear-gradient(90deg, #000, transparent 40%, transparent 60%, #000);
+    }
+    .eyebrow { color: var(--good); font-size: .75rem; font-weight: 700; letter-spacing: .15em; text-transform: uppercase; }
+    h1, h2, h3 { line-height: 1.25; }
+    h1 { margin: .55rem 0; font-size: clamp(2rem, 5vw, 3.5rem); letter-spacing: -.065em; }
+    h2 { margin: 0 0 1rem; font-size: clamp(1.5rem, 3vw, 2rem); letter-spacing: -.045em; }
+    h3 { margin: 1.7rem 0 .6rem; font-size: 1.1rem; }
+    p { margin: .6rem 0 1rem; }
+    .intro p { max-width: 800px; color: var(--muted); }
+    .guide-shell { display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 2.2rem; align-items: start; padding-block: 2rem 5rem; }
+    .toc {
+      position: sticky; top: 88px; max-height: calc(100vh - 106px); overflow: auto;
+      border: 1px solid var(--line); background: var(--panel); padding: .9rem;
+    }
+    .toc summary { display: none; cursor: pointer; color: var(--good); }
+    .toc-title { margin: 0 0 .7rem; color: var(--good); font-size: .75rem; text-transform: uppercase; letter-spacing: .12em; }
+    .toc ol { margin: 0; padding-left: 1.25rem; }
+    .toc li { padding: .21rem 0; }
+    .toc a { color: var(--text); font-size: .79rem; text-decoration: none; }
+    .toc a:hover { color: var(--good); }
+    .manual { min-width: 0; }
+    .manual section { padding: 1.6rem 0 2.2rem; border-bottom: 1px solid var(--line); scroll-margin-top: 84px; }
+    .manual section:first-child { padding-top: 0; }
+    .manual section > p { color: var(--muted); }
+    .search-tools { position: sticky; top: 66px; z-index: 6; display: grid; grid-template-columns: minmax(180px, 1fr) auto; gap: .65rem; padding: .8rem 0; background: var(--bg); }
+    .search-tools input { width: 100%; min-height: 44px; padding: .55rem .75rem; border: 1px solid var(--line); border-radius: 2px; background: var(--panel); color: var(--text); }
+    .filters { display: flex; flex-wrap: wrap; gap: .4rem; }
+    .filters button { min-height: 40px; padding: .4rem .6rem; font-size: .75rem; }
+    .filters button[aria-pressed="true"] { border-color: var(--good); color: var(--good); }
+    .notice { margin: 1rem 0; padding: .85rem 1rem; border-left: 3px solid var(--accent); background: var(--panel); }
+    .notice.warning { border-color: var(--warn); }
+    .steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; margin: 1rem 0; min-width: 0; }
+    .step, .gesture, .mini-card { min-width: 0; border: 1px solid var(--line); background: var(--panel); padding: 1rem; }
+    .step strong, .gesture strong { color: var(--good); }
+    .step p, .gesture p { margin: .35rem 0; }
+    .gesture-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
+    .key { display: inline-block; padding: .05rem .35rem; margin: .05rem .08rem; border: 1px solid var(--line); border-bottom-width: 2px; background: var(--panel-raised); color: var(--text); white-space: nowrap; }
+    .table-wrap { width: 100%; overflow-x: auto; margin: 1rem 0; border: 1px solid var(--line); }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); font-size: .84rem; }
+    th, td { padding: .7rem .75rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--good); font-size: .75rem; letter-spacing: .04em; }
+    tr:last-child td { border-bottom: 0; }
+    td:first-child { white-space: nowrap; }
+    .copy-cell { width: 1%; }
+    .copy-cell button, .code-head button { min-height: 32px; padding: .25rem .55rem; font-size: .72rem; white-space: nowrap; }
+    .code-card { min-width: 0; max-width: 100%; margin: 1rem 0; border: 1px solid var(--line); background: var(--panel); }
+    .code-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-width: 0; padding: .5rem .75rem; border-bottom: 1px solid var(--line); color: var(--muted); font-size: .78rem; }
+    pre { max-width: 100%; margin: 0; padding: .9rem; overflow-x: auto; color: var(--text); font-size: .84rem; line-height: 1.6; }
+    .annotated-capture { margin: 1rem 0; border: 1px solid var(--line); background: var(--panel); }
+    .capture-image { position: relative; }
+    .capture-image img { display: block; width: 100%; height: auto; }
+    .capture-marker {
+      position: absolute; display: grid; place-items: center; width: 2rem; height: 2rem;
+      border: 1px solid var(--text); border-radius: 50%; background: var(--accent);
+      color: var(--shadow); font-weight: 800; box-shadow: 0 0 0 3px color-mix(in srgb, var(--bg) 70%, transparent);
+    }
+    .capture-marker.one { left: 2%; top: 5%; }
+    .capture-marker.two { left: 31%; top: 5%; }
+    .capture-marker.three { left: 55%; bottom: 3%; }
+    .annotated-capture figcaption { padding: .7rem .9rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .78rem; }
+    .capture-legend { display: grid; grid-template-columns: repeat(3, 1fr); gap: .6rem; margin-top: .75rem; }
+    .capture-legend div { border: 1px solid var(--line); background: var(--panel); padding: .65rem; font-size: .78rem; }
+    .capture-legend b { color: var(--accent); }
+    .empty { color: var(--muted); padding: .8rem; }
+    [hidden] { display: none !important; }
+    footer { border-top: 1px solid var(--line); padding-block: 1.6rem; color: var(--muted); font-size: .82rem; }
+    .footer-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; }
+    .footer-row p { margin: 0; }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 1rem; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+    @media (max-width: 850px) {
+      .wrap { width: min(100% - 1.4rem, 720px); }
+      .guide-shell { grid-template-columns: 1fr; gap: 1rem; }
+      .toc { position: static; max-height: none; }
+      .toc summary { display: list-item; }
+      .toc[open] .toc-title { display: none; }
+      .toc:not([open]) .toc-links { display: none; }
+      .toc ol { columns: 2; column-gap: 1.8rem; padding-top: .5rem; }
+      .search-tools { top: 60px; grid-template-columns: 1fr; }
+    }
+    @media (max-width: 520px) {
+      body { font-size: 14px; }
+      .nav { min-height: 60px; }
+      .nav-links { gap: .2rem; }
+      .nav-links a { font-size: .78rem; }
+      .theme-button { min-width: auto; min-height: 38px; padding: .35rem .5rem; font-size: .7rem; }
+      .gesture-grid { grid-template-columns: 1fr; }
+      .capture-legend { grid-template-columns: 1fr; }
+      .toc ol { columns: 1; }
+      th, td { padding: .55rem; }
+      table { font-size: .77rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap nav">
+      <a class="wordmark" href="index.html"><span>AURA</span> // GUIDE</a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="index.html">Home</a>
+        <button class="theme-button" type="button" aria-label="Change site theme (T)" data-theme-toggle>Theme: <span data-theme-name>Tokyo Night</span></button>
+      </nav>
+    </div>
+  </header>
+
+  <header class="intro pixel-field">
+    <div class="wrap">
+      <p class="eyebrow">Field notes / 0.1.0 alpha</p>
+      <h1>Use Aura, one key at a time.</h1>
+      <p>This guide follows the current CLI, keymap, command palette, and configuration code. Aura is an independent project, not affiliated with or endorsed by Omarchy. Linux only; the README says the project has only been tested on Omarchy.</p>
+    </div>
+  </header>
+
+  <div class="wrap guide-shell">
+    <details class="toc" open>
+      <summary>Guide contents</summary>
+      <p class="toc-title">Contents / jump to</p>
+      <nav class="toc-links" aria-label="Guide contents">
+        <ol>
+          <li><a href="#install">Requirements & install</a></li>
+          <li><a href="#first-launch">First launch & encryption</a></li>
+          <li><a href="#interface">Read the interface</a></li>
+          <li><a href="#modes">Modes</a></li>
+          <li><a href="#gestures">Common tasks</a></li>
+          <li><a href="#keys">Shortcuts & commands</a></li>
+          <li><a href="#config">Configuration</a></li>
+          <li><a href="#omarchy">Omarchy integration</a></li>
+          <li><a href="#troubleshooting">Troubleshooting</a></li>
+        </ol>
+      </nav>
+    </details>
+
+    <main class="manual">
+      <div class="search-tools" role="search">
+        <label class="sr-only" for="guide-search">Search this guide</label>
+        <input id="guide-search" type="search" placeholder="Search this guide…" autocomplete="off">
+        <div class="filters" aria-label="Filter guide topics">
+          <button type="button" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-filter="navigation" aria-pressed="false">Navigation</button>
+          <button type="button" data-filter="messages" aria-pressed="false">Messages</button>
+          <button type="button" data-filter="spaces" aria-pressed="false">Spaces</button>
+          <button type="button" data-filter="configuration" aria-pressed="false">Configuration</button>
+        </div>
+      </div>
+      <p class="sr-only" aria-live="polite" data-feedback></p>
+
+      <section id="install">
+        <p class="eyebrow">01 / Start here</p>
+        <h2>Requirements and installation</h2>
+        <div class="steps">
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Requirements</strong>
+            <p>Linux, Rust 1.96 or newer (edition 2024), a C compiler, CMake, and Clang. The repository build configuration also uses <code>lld</code>; a plain Cargo build can work without it when that configuration is not used.</p>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Install the published binaries</strong>
+            <p>Cargo installs the CLI, TUI, and daemon as three sibling binaries in <code>~/.cargo/bin</code>.</p>
+            <div class="code-card">
+              <div class="code-head"><span>crates.io</span><button type="button" data-copy="#install-crates">Copy</button></div>
+              <pre><code id="install-crates">cargo install aura-matrix aura-matrix-tui aura-matrix-daemon</code></pre>
+            </div>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Or build from source</strong>
+            <div class="code-card">
+              <div class="code-head"><span>source build</span><button type="button" data-copy="#build-source">Copy</button></div>
+              <pre><code id="build-source">git clone https://github.com/Nawal-alao/aura
+cd aura
+cargo build --release</code></pre>
+            </div>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Verify the install</strong>
+            <p>Check that Aura can read its configuration and session paths. <code>doctor</code> reports the state of the session, status file, and daemon lock; <code>--version</code> confirms the CLI can run.</p>
+            <div class="code-card">
+              <div class="code-head"><span>sanity check</span><button type="button" data-copy="#verify-install">Copy</button></div>
+              <pre><code id="verify-install">aura --version
+aura doctor</code></pre>
+            </div>
+          </article>
+        </div>
+        <p class="notice warning">Aura targets Linux. There is no macOS or Windows support in the project documentation.</p>
+      </section>
+
+      <section id="first-launch">
+        <p class="eyebrow">02 / First run</p>
+        <h2>Daemon, login, and encrypted history</h2>
+        <p>You do not normally start <code>aura-daemon</code> yourself: opening <code>aura</code> starts it if needed, then opens the terminal UI. The daemon keeps the Matrix session and sync alive when the TUI exits.</p>
+        <div class="steps">
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>1. Start Aura and connect</strong>
+            <div class="code-card">
+              <div class="code-head"><span>interactive first launch</span><button type="button" data-copy="#launch-aura">Copy</button></div>
+              <pre><code id="launch-aura">aura</code></pre>
+            </div>
+            <p>With no saved session, the TUI opens on its login screen. Enter a Matrix user ID and password there. Alternatively, log in from a terminal; the password prompt does not echo it.</p>
+            <div class="code-card">
+              <div class="code-head"><span>terminal login (use your own ID)</span><button type="button" data-copy="#login-aura">Copy</button></div>
+              <pre><code id="login-aura">aura login --user @you:example.org</code></pre>
+            </div>
+          </article>
+          <article class="step" data-searchable data-topic="messages">
+            <strong>2. Wait for sync and open a room</strong>
+            <p>The first sync populates the room list. Enter a room to load its recent history; Aura decrypts encrypted events when the required room keys are available on this device.</p>
+          </article>
+          <article class="step" data-searchable data-topic="messages">
+            <strong>3. Check device verification</strong>
+            <p>For a SAS verification with another device of your account, use <code>:verify @you:example.org</code>. Compare the emoji on both devices; run <code>:confirm</code> only when they match. Use <code>:accept</code> for a request waiting on this device, and <code>:cancel</code> to stop a flow.</p>
+            <p>Cross-signing setup is available through <code>:bootstrap</code>. If the homeserver requests interactive authentication, run <code>:bootstrap your-password</code>; the password is used for that request and dropped.</p>
+          </article>
+          <article class="step" data-searchable data-topic="messages">
+            <strong>4. Recover keys when encrypted messages cannot be read</strong>
+            <p>Check the key-backup state with <code>:recovery status</code>. On a device that already has a recovery key, use <code>:recovery recover &lt;key&gt;</code>. To set up recovery, <code>:recovery enable</code> creates a key shown once; store it somewhere safe. An optional passphrase can be supplied after <code>enable</code>.</p>
+          </article>
+        </div>
+        <p class="notice warning">The current known limitation: if a message arrives before its room key, Aura does not automatically decrypt that event again when the key later arrives. Reload the room. Recovery can unlock stored secrets, but this limitation means the affected event may still need a room reload.</p>
+        <div class="code-card">
+          <div class="code-head"><span>key backup flow</span><button type="button" data-copy="#recovery-flow">Copy</button></div>
+          <pre><code id="recovery-flow">:recovery status
+:recovery enable
+:recovery recover &lt;recovery-key&gt;</code></pre>
+        </div>
+      </section>
+
+      <section id="interface">
+        <p class="eyebrow">03 / Layout</p>
+        <h2>Read the interface</h2>
+        <p>The standard layout has a room tree, open-room tabs, a conversation, and a composer. In the default frameless layout, a lualine-style footer replaces body-panel borders; <code>:set frameless off</code> restores the framed panels.</p>
+        <figure class="annotated-capture">
+          <div class="capture-image">
+            <img src="assets/aura-interface-anonymized.png" alt="A pixelated Aura terminal layout capture that conceals private conversation text and account details" width="1229" height="768">
+            <span class="capture-marker one" aria-hidden="true">01</span>
+            <span class="capture-marker two" aria-hidden="true">02</span>
+            <span class="capture-marker three" aria-hidden="true">03</span>
+          </div>
+          <figcaption>Private text and account details are pixelated; callouts mark the main regions of the real interface.</figcaption>
+        </figure>
+        <div class="capture-legend" aria-label="Annotated interface areas">
+          <div><b>01</b> Room tree / spaces</div>
+          <div><b>02</b> Conversation timeline</div>
+          <div><b>03</b> Lualine-style statusline</div>
+        </div>
+        <p>Spaces display nested rooms, unread counts, and expand/collapse state. Only rooms you actually open get a bufferline tab. The statusline includes mode, active room, unread count, connection state, timeline position, and the logged-in user.</p>
+      </section>
+
+      <section id="modes">
+        <p class="eyebrow">04 / Modes</p>
+        <h2>Three main modes, plus focused prompts</h2>
+        <div class="steps">
+          <article class="step" data-searchable data-topic="navigation"><strong>NORMAL</strong><p>Default navigation and message actions. Letter keys trigger the keymap rather than entering text.</p></article>
+          <article class="step" data-searchable data-topic="messages"><strong>INSERT</strong><p>Text goes to the composer. <span class="key">Esc</span> returns to NORMAL. The composer is a focus target; search and login have their own prompts.</p></article>
+          <article class="step" data-searchable data-topic="navigation"><strong>COMMAND</strong><p>Opened by <span class="key">:</span>. Type a colon command; <span class="key">Tab</span> completes and the arrows move through suggestions.</p></article>
+          <article class="step" data-searchable data-topic="navigation"><strong>Other displayed modes</strong><p><code>SEARCH</code> is the <span class="key">/</span> prompt. <code>LOGIN</code> is the account form. <code>CREATE</code> is the room/space form. These are real UI states too, though they are not all part of the three main keymap modes.</p></article>
+        </div>
+      </section>
+
+      <section id="gestures">
+        <p class="eyebrow">05 / Everyday moves</p>
+        <h2>Common tasks</h2>
+        <div class="gesture-grid">
+          <article class="gesture" data-searchable data-topic="navigation"><strong>Open a room</strong><p><b>Keys:</b> <span class="key">j</span>/<span class="key">k</span> to select, then <span class="key">Enter</span>.</p><p><b>Result:</b> The room opens in the timeline and its tab appears in the bufferline.</p></article>
+          <article class="gesture" data-searchable data-topic="spaces"><strong>Fold a space</strong><p><b>Keys:</b> Select a space, then <span class="key">Space</span>.</p><p><b>Result:</b> Its child rows collapse or expand while the space heading remains.</p></article>
+          <article class="gesture" data-searchable data-topic="messages"><strong>Send a message</strong><p><b>Keys:</b> <span class="key">i</span> to compose, type, then <span class="key">Enter</span>.</p><p><b>Result:</b> The draft is sent. On supported terminals, <span class="key">Shift+Enter</span> inserts a newline instead.</p></article>
+          <article class="gesture" data-searchable data-topic="messages"><strong>Reply or thread</strong><p><b>Keys:</b> Place the cursor on a message; <span class="key">R</span> replies, <span class="key">t</span> replies in a thread.</p><p><b>Result:</b> The composer is focused with the selected message as its reply target.</p></article>
+          <article class="gesture" data-searchable data-topic="messages"><strong>React</strong><p><b>Keys:</b> <span class="key">r</span> in NORMAL, or <span class="key">Backtab</span> while composing.</p><p><b>Result:</b> Add or toggle your reaction on the selected row.</p></article>
+          <article class="gesture" data-searchable data-topic="messages"><strong>Edit or redact</strong><p><b>Keys:</b> <span class="key">e</span> edits your message; <span class="key">d</span> deletes (redacts) the selected message.</p><p><b>Result:</b> The selected event is edited or a redaction is sent, subject to Matrix permissions.</p></article>
+          <article class="gesture" data-searchable data-topic="messages"><strong>Search the timeline</strong><p><b>Keys:</b> <span class="key">/</span>, enter a query, <span class="key">Enter</span>; <span class="key">n</span>/<span class="key">N</span> moves between matches.</p><p><b>Result:</b> Matching timeline messages are highlighted and can be navigated.</p></article>
+          <article class="gesture" data-searchable data-topic="navigation"><strong>Read older messages</strong><p><b>Keys:</b> <span class="key">Ctrl+u</span> or <span class="key">PageUp</span> toward newer content; <span class="key">Ctrl+d</span> or <span class="key">PageDown</span> toward older content; <span class="key">gg</span> jumps to the oldest loaded point.</p><p><b>Result:</b> Scrolling to older history requests another page when available.</p></article>
+          <article class="gesture" data-searchable data-topic="messages"><strong>Open a link or attachment</strong><p><b>Keys:</b> <span class="key">gx</span> opens a link, <span class="key">gy</span> copies it, <span class="key">O</span> opens an attachment.</p><p><b>Result:</b> Links use the configured link opener; attachments are downloaded and opened with the media opener. Risky file types require <code>:yes</code>.</p></article>
+          <article class="gesture" data-searchable data-topic="spaces"><strong>Create a room or space</strong><p><b>Keys:</b> <span class="key">C</span> opens the room form; <span class="key">Ctrl+n</span> opens the space form.</p><p><b>Result:</b> Complete the form to create it; the key opens a dialog and does not create an empty room immediately.</p></article>
+          <article class="gesture" data-searchable data-topic="spaces"><strong>Browse or join a space room</strong><p><b>Keys:</b> <span class="key">S</span> browses a selected space; <span class="key">Enter</span> previews a room; <span class="key">J</span> joins the preview.</p><p><b>Result:</b> A joined room opens in Aura. For an unjoined space itself, <span class="key">U</span> asks for confirmation; use <code>:yes</code> or <code>:no</code>.</p></article>
+          <article class="gesture" data-searchable data-topic="spaces"><strong>Join by alias or room ID</strong><p><b>Keys:</b> <code>:join #room:example.org</code></p><p><b>Result:</b> Aura asks the daemon to join and follows the room once the join succeeds.</p></article>
+        </div>
+      </section>
+
+      <section id="keys">
+        <p class="eyebrow">06 / Reference</p>
+        <h2>Shortcuts and commands</h2>
+        <p>These are the built-in defaults from the current keymap. A local <code>keymap.toml</code> can rebind NORMAL, INSERT, COMMAND, and SEARCH; explicit <code>false</code> removes a default binding.</p>
+
+        <h3>NORMAL — navigation</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Key</th><th>Action / expected result</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="navigation"><td><span class="key">j</span> / <span class="key">k</span></td><td>Move down / up through the focused list or timeline.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">Ctrl+d</span> / <span class="key">PageDown</span></td><td>Page toward older timeline content.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">Ctrl+u</span> / <span class="key">PageUp</span></td><td>Page toward newer timeline content.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">gg</span> / <span class="key">G</span></td><td>Jump to oldest loaded content / newest message. At the oldest edge, <code>gg</code> requests older history.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">h</span> / <span class="key">←</span></td><td>Focus the room tree.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">l</span> / <span class="key">→</span></td><td>Focus the timeline.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">Tab</span> / <span class="key">Backtab</span></td><td>Next / previous room.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">Enter</span></td><td>Open the highlighted room; a space row expands or collapses.</td></tr>
+            <tr data-searchable data-topic="spaces"><td><span class="key">Space</span></td><td>Fold or unfold the selected space.</td></tr>
+            <tr data-searchable data-topic="spaces"><td><span class="key">S</span>, <span class="key">U</span>, <span class="key">J</span></td><td>Browse a space / request to join an unjoined space / join the previewed room.</td></tr>
+            <tr data-searchable data-topic="spaces"><td><span class="key">C</span> / <span class="key">Ctrl+n</span></td><td>Open the create-room / create-space dialog.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">-</span> / <span class="key">+</span> / <span class="key">=</span></td><td>Narrow / widen the focused pane.</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>NORMAL — messages and composer</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Key</th><th>Action / expected result</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="messages"><td><span class="key">i</span> / <span class="key">a</span> / <span class="key">o</span></td><td>Focus the composer / focus it while preserving the draft / focus it at a fresh line.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">e</span> / <span class="key">d</span></td><td>Edit / redact the message under the cursor.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">r</span> / <span class="key">R</span> / <span class="key">t</span></td><td>React / reply / reply in a thread.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">v</span></td><td>Expand or collapse the selected quoted message.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">O</span></td><td>Open the attachment on the selected row.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">D</span></td><td>Clear the current composer line.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">y</span> / <span class="key">p</span></td><td>Copy the selected message / paste clipboard contents into the composer.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">Ctrl+r</span></td><td>Undo the last composer edit.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">c</span></td><td>Mark the selected room read.</td></tr>
+            <tr data-searchable data-topic="messages"><td><span class="key">gx</span> / <span class="key">gy</span></td><td>Open / copy the link under the cursor. If several links are on the row, select one from the picker.</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>NORMAL — search, panels, and session</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Key</th><th>Action / expected result</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="navigation"><td><span class="key">/</span>, <span class="key">n</span>, <span class="key">N</span></td><td>Search / next match / previous match.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">:</span> / <span class="key">?</span></td><td>Open command prompt / help palette.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">A</span></td><td>Toggle the room information pane.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">L</span></td><td>Open the login screen.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">q</span> / <span class="key">Q</span></td><td>Quit / quit immediately, skipping the unsent-composer prompt.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><span class="key">Ctrl+x</span></td><td>Log out.</td></tr>
+            <tr data-searchable data-topic="navigation"><td><span class="key">Ctrl+l</span> / <span class="key">Ctrl+c</span></td><td>Force redraw / unconditional escape hatch.</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>INSERT, COMMAND, and SEARCH</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Mode</th><th>Key</th><th>Action / expected result</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="messages"><td>INSERT</td><td><span class="key">Enter</span> / <span class="key">Shift+Enter</span></td><td>Send / insert newline. Shift+Enter depends on terminal support for enhanced keyboard reporting; otherwise Enter sends.</td></tr>
+            <tr data-searchable data-topic="messages"><td>INSERT</td><td><span class="key">Esc</span></td><td>Return to NORMAL.</td></tr>
+            <tr data-searchable data-topic="messages"><td>INSERT</td><td><span class="key">Ctrl+u</span> / <span class="key">Ctrl+w</span></td><td>Clear to the start of the line / delete the previous word.</td></tr>
+            <tr data-searchable data-topic="messages"><td>INSERT</td><td><span class="key">Ctrl+r</span> / <span class="key">Ctrl+p</span></td><td>Undo draft edit / paste clipboard.</td></tr>
+            <tr data-searchable data-topic="messages"><td>INSERT</td><td><span class="key">Alt+y</span> / <span class="key">Alt+d</span> / <span class="key">Alt+/</span></td><td>Copy selected message / clear caret line / search the timeline.</td></tr>
+            <tr data-searchable data-topic="messages"><td>INSERT</td><td><span class="key">Backtab</span></td><td>Toggle your reaction on the selected row.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>COMMAND</td><td><span class="key">Enter</span> / <span class="key">Esc</span></td><td>Run the command / cancel the prompt.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>COMMAND</td><td><span class="key">Tab</span> / <span class="key">↑</span> / <span class="key">↓</span></td><td>Complete selected suggestion / move through suggestions.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>SEARCH</td><td><span class="key">Enter</span> / <span class="key">Esc</span></td><td>Submit search / cancel.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>SEARCH</td><td><span class="key">Tab</span> / <span class="key">↑</span> / <span class="key">↓</span></td><td>Complete a previous query / move through suggestions.</td></tr>
+            <tr data-searchable data-topic="messages"><td>SEARCH</td><td><span class="key">Ctrl+u</span> / <span class="key">Ctrl+w</span></td><td>Clear the query / delete the previous word.</td></tr>
+          </tbody>
+        </table></div>
+        <p>Typing and <span class="key">Backspace</span> edit text directly in INSERT. For clipboard paste support, a system helper such as <code>wl-paste</code> or <code>xclip</code> must be available; copying can use OSC 52 and platform helpers.</p>
+        <h3>Login, create form, and transient pickers</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Context</th><th>Key</th><th>Action / expected result</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="configuration"><td>LOGIN</td><td><span class="key">Tab</span> / <span class="key">Backtab</span></td><td>Switch between the user and password fields.</td></tr>
+            <tr data-searchable data-topic="configuration"><td>LOGIN</td><td><span class="key">Enter</span> / <span class="key">Esc</span></td><td>Submit non-empty credentials / cancel and clear the password field.</td></tr>
+            <tr data-searchable data-topic="configuration"><td>LOGIN</td><td><span class="key">Ctrl+o</span></td><td>Open the configured homeserver's account-registration page in the system browser.</td></tr>
+            <tr data-searchable data-topic="spaces"><td>CREATE form</td><td><span class="key">Tab</span> / <span class="key">Enter</span> / <span class="key">Esc</span></td><td>Move fields / toggle, open a picker, or submit / abandon creation.</td></tr>
+            <tr data-searchable data-topic="spaces"><td>CREATE parent picker</td><td><span class="key">j</span>/<span class="key">k</span>, <span class="key">↑</span>/<span class="key">↓</span>, <span class="key">Enter</span>, <span class="key">Esc</span></td><td>Move through spaces / choose a parent / return to the form.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>Help palette</td><td><span class="key">/</span>, <span class="key">j</span>/<span class="key">k</span>, <span class="key">Enter</span>, <span class="key">?</span>/<span class="key">Esc</span></td><td>Filter entries / move / run the selected help action / close.</td></tr>
+            <tr data-searchable data-topic="configuration"><td>Theme picker</td><td><span class="key">j</span>/<span class="key">k</span>, <span class="key">↑</span>/<span class="key">↓</span>, <span class="key">1</span>–<span class="key">9</span>, <span class="key">Enter</span>, <span class="key">Esc</span></td><td>Move / choose a numbered theme / apply selection / close.</td></tr>
+            <tr data-searchable data-topic="messages"><td>Link picker</td><td><span class="key">j</span>/<span class="key">k</span>, <span class="key">1</span>–<span class="key">9</span>, <span class="key">Enter</span>, <span class="key">Esc</span></td><td>Choose a link / open or copy the selected result / cancel.</td></tr>
+            <tr data-searchable data-topic="spaces"><td>Space browser</td><td><span class="key">j</span>/<span class="key">k</span>, <span class="key">Enter</span>, <span class="key">J</span>, <span class="key">Esc</span></td><td>Move through rooms / preview / join the previewed room / close or go back.</td></tr>
+            <tr data-searchable data-topic="messages"><td>Recovery-key overlay</td><td>Any key except <span class="key">Ctrl+c</span></td><td>Dismiss the one-time key overlay; that keypress does nothing else.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>First-sync error</td><td><span class="key">r</span></td><td>Retry the initial sync.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>Mouse</td><td>Wheel / drag divider</td><td>Scroll the pane under the pointer / resize a pane.</td></tr>
+            <tr data-searchable data-topic="navigation"><td>Any TUI mode</td><td><span class="key">Ctrl+c</span></td><td>Unconditional quit escape hatch.</td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>Colon commands — TUI</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Command</th><th>Action / expected result</th><th class="copy-cell">Copy</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="navigation"><td><code>:q</code>, <code>:quit</code></td><td>Quit Aura.</td><td class="copy-cell"><button type="button" data-copy-text=":q">Copy</button></td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>:logout</code></td><td>Forget the local session and stop syncing.</td><td class="copy-cell"><button type="button" data-copy-text=":logout">Copy</button></td></tr>
+            <tr data-searchable data-topic="navigation"><td><code>:help</code></td><td>Toggle the help palette.</td><td class="copy-cell"><button type="button" data-copy-text=":help">Copy</button></td></tr>
+            <tr data-searchable data-topic="spaces"><td><code>:join &lt;alias-or-id&gt;</code></td><td>Join a room by alias or ID.</td><td class="copy-cell"><button type="button" data-copy-text=":join #room:example.org">Copy</button></td></tr>
+            <tr data-searchable data-topic="spaces"><td><code>:leave</code></td><td>Leave the open room; confirm with <code>:yes</code>, or cancel with <code>:no</code>.</td><td class="copy-cell"><button type="button" data-copy-text=":leave">Copy</button></td></tr>
+            <tr data-searchable data-topic="spaces"><td><code>:forget</code></td><td>Leave and forget the open room; confirm with <code>:yes</code>.</td><td class="copy-cell"><button type="button" data-copy-text=":forget">Copy</button></td></tr>
+            <tr data-searchable data-topic="spaces"><td><code>:create [name]</code></td><td>Open the room-creation form; an optional name pre-fills its first field.</td><td class="copy-cell"><button type="button" data-copy-text=":create">Copy</button></td></tr>
+            <tr data-searchable data-topic="spaces"><td><code>:createspace [name]</code></td><td>Open the space-creation form.</td><td class="copy-cell"><button type="button" data-copy-text=":createspace">Copy</button></td></tr>
+            <tr data-searchable data-topic="spaces"><td><code>:invite &lt;user-id&gt;</code></td><td>Invite a Matrix user to the open room.</td><td class="copy-cell"><button type="button" data-copy-text=":invite @user:example.org">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:markread</code></td><td>Mark the open room read.</td><td class="copy-cell"><button type="button" data-copy-text=":markread">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:noh</code></td><td>Clear search highlights.</td><td class="copy-cell"><button type="button" data-copy-text=":noh">Copy</button></td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>:set frameless [on|off]</code></td><td>Toggle the borderless body layout or set it explicitly.</td><td class="copy-cell"><button type="button" data-copy-text=":set frameless off">Copy</button></td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>:theme [slug]</code></td><td>Open the TUI theme picker or switch directly to a known built-in slug.</td><td class="copy-cell"><button type="button" data-copy-text=":theme nord">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:recovery status</code></td><td>Show secret-storage and server-backup state.</td><td class="copy-cell"><button type="button" data-copy-text=":recovery status">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:recovery enable [passphrase]</code></td><td>Create a recovery key and backup; the key is shown once.</td><td class="copy-cell"><button type="button" data-copy-text=":recovery enable">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:recovery recover &lt;key&gt;</code></td><td>Unlock account secrets with a recovery key.</td><td class="copy-cell"><button type="button" data-copy-text=":recovery recover &lt;key&gt;">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:bootstrap [password]</code></td><td>Finish cross-signing; add the password if the homeserver asks for interactive authentication.</td><td class="copy-cell"><button type="button" data-copy-text=":bootstrap">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:identity reset &lt;password&gt;</code></td><td>Reset cross-signing identity. Other sessions must be verified again.</td><td class="copy-cell"><button type="button" data-copy-text=":identity reset &lt;password&gt;">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:verify &lt;user&gt;</code></td><td>Start device verification with a user.</td><td class="copy-cell"><button type="button" data-copy-text=":verify @you:example.org">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:accept</code>, <code>:confirm</code>, <code>:cancel</code></td><td>Accept a waiting request / confirm a matching SAS / cancel a verification.</td><td class="copy-cell"><button type="button" data-copy-text=":confirm">Copy</button></td></tr>
+            <tr data-searchable data-topic="messages"><td><code>:yes</code> / <code>:no</code></td><td>Confirm or cancel a pending room leave, space join, or risky media open.</td><td class="copy-cell"><button type="button" data-copy-text=":yes">Copy</button></td></tr>
+          </tbody>
+        </table></div>
+
+        <h3>CLI commands</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Command</th><th>Action / expected result</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="configuration"><td><code>aura</code></td><td>Start the daemon if needed, then open the TUI.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>aura login [--user &lt;mxid&gt;] [--password-stdin] [--homeserver &lt;url&gt;]</code></td><td>Log in from the terminal. The password prompt does not echo; <code>--password-stdin</code> reads it from standard input.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>aura logout</code></td><td>Forget the session locally; this does not revoke the device on the homeserver.</td></tr>
+            <tr data-searchable data-topic="spaces"><td><code>aura open &lt;room_id&gt;</code></td><td>Ask the running daemon to open a room.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>aura doctor</code> / <code>aura status</code></td><td>Inspect paths and session health / print the published daemon status JSON.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>aura preview [--no-follow]</code></td><td>Open the layout on fixture data; <code>--no-follow</code> keeps it from being replaced by a running daemon snapshot.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>aura omarchy install [--path &lt;repo&gt;] [--force] [--no-bar]</code></td><td>Install the repository's Omarchy widget and theme hook; bar placement is optional.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>aura omarchy status</code></td><td>Report whether the widget and theme hook are installed.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>aura -h</code>, <code>aura --help</code>, <code>aura help</code> / <code>aura -V</code>, <code>aura --version</code>, <code>aura version</code></td><td>Show CLI help / the installed version.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+
+      <section id="config">
+        <p class="eyebrow">07 / Personalize</p>
+        <h2>Configuration</h2>
+        <p>Optional settings live at <code>~/.config/aura/config.toml</code> (or <code>$XDG_CONFIG_HOME/aura/config.toml</code>). Missing file means defaults. Unknown keys and malformed TOML are reported as errors; the removed <code>shell</code> setting is no longer accepted.</p>
+        <div class="code-card">
+          <div class="code-head"><span>complete default example</span><button type="button" data-copy="#config-example">Copy</button></div>
+          <pre><code id="config-example">homeserver = "https://matrix.org"
+# username is unset by default
+device_name = "aura"
+notify_in_active_room = false
+notify_timeout_ms = 5000
+publish_status = true
+link_domain_hint = true
+link_opener = "xdg-open" # default when BROWSER is unset
+media_opener = "xdg-open" # default when BROWSER is unset
+theme = "auto"
+reply_glyph = "box"
+reply_glyph_colour = "sender"
+animations = true
+sync_banner = true
+sync_timeout_s = 60
+ascii_icons = false
+frameless = true</code></pre>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Option</th><th>Default</th><th>Example</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr data-searchable data-topic="configuration"><td><code>homeserver</code></td><td><code>https://matrix.org</code></td><td><code>https://example.org</code></td><td>Matrix homeserver URL.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>username</code></td><td>unset</td><td><code>@you:example.org</code></td><td>Optional Matrix ID prefilled at login.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>device_name</code></td><td><code>aura</code></td><td><code>"aura-laptop"</code></td><td>Name shown in the account's device list.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>notify_in_active_room</code></td><td><code>false</code></td><td><code>true</code></td><td>Keep notifications enabled for the room currently focused in a visible TUI.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>notify_timeout_ms</code></td><td><code>5000</code></td><td><code>0</code></td><td>Notification display time in milliseconds; zero means no expiry.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>publish_status</code></td><td><code>true</code></td><td><code>false</code></td><td>Write <code>status.json</code> for the bar widget.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>link_domain_hint</code></td><td><code>true</code></td><td><code>false</code></td><td>Show the destination host beside a link label.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>link_opener</code></td><td><code>$BROWSER</code>, else <code>xdg-open</code></td><td><code>"firefox"</code></td><td>Program used to open links; Aura passes the URL as an argument, not through a shell.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>media_opener</code></td><td><code>$BROWSER</code>, else <code>xdg-open</code></td><td><code>"mpv"</code></td><td>Program used to open downloaded attachments. Risky types require confirmation.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>theme</code></td><td><code>auto</code></td><td><code>"nord"</code></td><td>Follow Omarchy with fallback, explicitly follow with <code>omarchy</code>, or pin a built-in palette.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>reply_glyph</code></td><td><code>box</code></td><td><code>"ascii"</code></td><td>Quote opener: <code>box</code>, <code>ascii</code>, or <code>nerd</code>.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>reply_glyph_colour</code></td><td><code>sender</code></td><td><code>"muted"</code></td><td>Colour reply quote glyphs with the sender colour or muted theme colour.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>animations</code></td><td><code>true</code></td><td><code>false</code></td><td>Enable join spinner and loading animations.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>sync_banner</code></td><td><code>true</code></td><td><code>false</code></td><td>Show the welcome banner during a fresh login's first sync.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>sync_timeout_s</code></td><td><code>60</code></td><td><code>0</code></td><td>First-sync timeout in seconds; zero disables the timeout.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>ascii_icons</code></td><td><code>false</code></td><td><code>true</code></td><td>Replace ambiguous-width symbols with safer ASCII forms.</td></tr>
+            <tr data-searchable data-topic="configuration"><td><code>frameless</code></td><td><code>true</code></td><td><code>false</code></td><td>Remove body-panel borders and show the bufferline/statusline layout.</td></tr>
+          </tbody>
+        </table></div>
+        <p class="notice">Aura's built-in TUI themes are Catppuccin Mocha, Tokyo Night, Gruvbox Dark, Nord, Hackerman, and Catppuccin Latte. They are separate from the five themes on this website.</p>
+        <h3>Optional keymap.toml</h3>
+        <p>Default bindings can be overlaid in <code>keymap.toml</code>. The current code supports <code>[normal]</code>, <code>[insert]</code>, <code>[command]</code>, and <code>[search]</code> tables.</p>
+        <div class="code-card">
+          <div class="code-head"><span>keymap example</span><button type="button" data-copy="#keymap-example">Copy</button></div>
+          <pre><code id="keymap-example">[normal]
+"j" = "down"
+"k" = "up"
+"x" = false # unbind x if it has a default action
+
+[insert]
+"ctrl-p" = "paste"
+
+[search]
+"ctrl-g" = "submit-search"</code></pre>
+        </div>
+      </section>
+
+      <section id="omarchy">
+        <p class="eyebrow">08 / Desktop integration</p>
+        <h2>Omarchy integration</h2>
+        <div class="steps">
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Theme</strong>
+            <p><code>theme = "auto"</code> follows the active Omarchy theme and uses Aura's built-in fallback if no Omarchy theme is available. The <code>omarchy</code> value explicitly follows the system; choosing a built-in slug pins it.</p>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Bar widget and live status</strong>
+            <p>The repository includes an optional widget at <code>omarchy/aura.matrix/</code>. It reads daemon-published <code>status.json</code>, displays room/unread information, and can open a room. Install it from a repository checkout:</p>
+            <div class="code-card">
+              <div class="code-head"><span>from the Aura checkout</span><button type="button" data-copy="#widget-install">Copy</button></div>
+              <pre><code id="widget-install">aura omarchy install --path "$PWD"</code></pre>
+            </div>
+            <p>This installs the widget and theme hook, enables the widget, and places it on the bar. <code>publish_status = false</code> disables status-file publishing.</p>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Notifications</strong>
+            <p>Notifications are generated by the daemon when no visible TUI is attached, unless <code>notify_in_active_room = true</code> keeps the focused room noisy. Aura uses Omarchy's notification helper when available and falls back to <code>notify-send</code>.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="troubleshooting">
+        <p class="eyebrow">09 / When things go sideways</p>
+        <h2>Troubleshooting</h2>
+        <div class="steps">
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Start with diagnostics</strong>
+            <p><code>aura doctor</code> checks configuration, paths, session-file permissions, status JSON, and whether the daemon holds its lock. <code>aura status</code> prints the published status.</p>
+            <div class="code-card">
+              <div class="code-head"><span>diagnostics</span><button type="button" data-copy="#diagnostics">Copy</button></div>
+              <pre><code id="diagnostics">aura doctor
+aura status</code></pre>
+            </div>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Find daemon logs</strong>
+            <p>Default path: <code>~/.local/state/aura/daemon.log</code>, or <code>$XDG_STATE_HOME/aura/daemon.log</code>. Set <code>RUST_LOG</code> before starting the process to change log verbosity.</p>
+          </article>
+          <article class="step" data-searchable data-topic="messages">
+            <strong>Encrypted messages say they could not be decrypted</strong>
+            <p>Run <code>:recovery status</code>; if this device needs stored secrets, use <code>:recovery recover &lt;key&gt;</code>. A message that arrived before its room key remains a known limitation until the room is reloaded.</p>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Restart a replaced daemon</strong>
+            <p>Close Aura TUI windows. Find the specific daemon process, then stop that PID; the next <code>aura</code> launch starts it again. The lock is kernel-managed and released when the process exits.</p>
+            <div class="code-card">
+              <div class="code-head"><span>target the daemon PID you found</span><button type="button" data-copy="#restart-daemon">Copy</button></div>
+              <pre><code id="restart-daemon">pgrep -a -x aura-daemon
+kill &lt;PID&gt;
+aura</code></pre>
+            </div>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>Theme does not update</strong>
+            <p>Check that <code>theme</code> is <code>auto</code> or <code>omarchy</code>, not a pinned palette. Install the theme hook using <code>aura omarchy install</code> so theme changes are visible to the watcher.</p>
+          </article>
+          <article class="step" data-searchable data-topic="configuration">
+            <strong>No desktop notifications</strong>
+            <p>Notifications are normally suppressed while a visible TUI is attached. Check <code>notify_in_active_room</code>, <code>client_attached</code> in <code>aura status</code>, and whether the desktop notification service is available.</p>
+          </article>
+          <article class="step" data-searchable data-topic="spaces">
+            <strong>A join is still pending</strong>
+            <p>A join can take several seconds. <span class="key">Esc</span> cancels waiting in the TUI; Matrix may still complete the join on the server, but Aura will not follow that result.</p>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+  <footer>
+    <div class="wrap footer-row">
+      <p>Aura is independent of Omarchy. Apache-2.0.</p>
+      <nav class="footer-links" aria-label="Footer navigation">
+        <a href="index.html">Home</a>
+        <a href="https://github.com/Nawal-alao/aura">Repository</a>
+        <a href="https://github.com/Nawal-alao/aura/blob/main/LICENSE">License</a>
+      </nav>
+    </div>
+  </footer>
+  <script>
+    (() => {
+      const themes = [
+        ["tokyo-night", "Tokyo Night"],
+        ["catppuccin", "Catppuccin"],
+        ["gruvbox", "Gruvbox"],
+        ["nord", "Nord"],
+        ["everforest", "Everforest"]
+      ];
+      const name = document.querySelector("[data-theme-name]");
+      const toggles = document.querySelectorAll("[data-theme-toggle]");
+      let active = themes.findIndex(([key]) => key === localStorage.getItem("aura-site-theme"));
+      if (active < 0) active = 0;
+      const applyTheme = () => {
+        const [key, label] = themes[active];
+        document.documentElement.dataset.theme = key;
+        name.textContent = label;
+        toggles.forEach((button) => button.setAttribute("aria-label", `Change site theme (T). Current theme: ${label}`));
+        localStorage.setItem("aura-site-theme", key);
+      };
+      const initPixelFields = () => {
+        const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
+        document.querySelectorAll(".pixel-field").forEach((field) => {
+          const canvas = document.createElement("canvas");
+          canvas.className = "pixel-canvas";
+          canvas.setAttribute("aria-hidden", "true");
+          field.prepend(canvas);
+          const context = canvas.getContext("2d");
+          if (!context) return;
+
+          let particles = [];
+          let frame = 0;
+          let visible = true;
+          let width = 0;
+          let height = 0;
+          const resize = () => {
+            const bounds = field.getBoundingClientRect();
+            width = bounds.width;
+            height = bounds.height;
+            const scale = Math.min(window.devicePixelRatio || 1, 2);
+            canvas.width = Math.max(1, Math.round(width * scale));
+            canvas.height = Math.max(1, Math.round(height * scale));
+            context.setTransform(scale, 0, 0, scale, 0, 0);
+            const count = Math.min(150, Math.max(48, Math.round(width * height / 4500)));
+            particles = Array.from({ length: count }, () => ({
+              x: Math.floor(Math.random() * canvas.width) / scale,
+              y: Math.floor(Math.random() * canvas.height) / scale,
+              size: Math.round(8 * scale) / scale,
+              lit: Math.random() < .25,
+              nextChange: performance.now() + Math.random() * 1600,
+              brightness: .7 + Math.random() * .3,
+              color: Math.floor(Math.random() * 3)
+            }));
+            paint(performance.now());
+          };
+          const paint = (time) => {
+            context.clearRect(0, 0, width, height);
+            const styles = getComputedStyle(document.documentElement);
+            const colors = [
+              styles.getPropertyValue("--accent").trim(),
+              styles.getPropertyValue("--good").trim(),
+              styles.getPropertyValue("--accent-strong").trim()
+            ];
+            particles.forEach((particle) => {
+              if (!motionPreference.matches && time >= particle.nextChange) {
+                particle.lit = Math.random() < .5;
+                particle.nextChange = time + 280 + Math.random() * 2200;
+              }
+              const edge = .62 + Math.abs(particle.x / Math.max(width, 1) - .5) * .38;
+              context.globalAlpha = (motionPreference.matches ? .18 : particle.lit ? particle.brightness : .08) * edge;
+              context.fillStyle = colors[particle.color];
+              context.fillRect(particle.x, particle.y, particle.size, particle.size);
+            });
+            context.globalAlpha = 1;
+          };
+          const animate = (time) => {
+            frame = 0;
+            paint(time);
+            if (visible && !motionPreference.matches) frame = requestAnimationFrame(animate);
+          };
+          const start = () => {
+            if (visible && !motionPreference.matches && !frame) frame = requestAnimationFrame(animate);
+          };
+          const stop = () => {
+            if (frame) cancelAnimationFrame(frame);
+            frame = 0;
+          };
+
+          resize();
+          new ResizeObserver(() => resize()).observe(field);
+          const visibility = new IntersectionObserver(([entry]) => {
+            visible = entry.isIntersecting;
+            if (visible) start();
+            else stop();
+          });
+          visibility.observe(field);
+          motionPreference.addEventListener("change", () => {
+            stop();
+            paint(performance.now());
+            start();
+          });
+          new MutationObserver(() => paint(performance.now())).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+          start();
+        });
+      };
+      const nextTheme = () => { active = (active + 1) % themes.length; applyTheme(); };
+      toggles.forEach((button) => button.addEventListener("click", nextTheme));
+      document.addEventListener("keydown", (event) => {
+        if (event.key.toLowerCase() !== "t" || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.target.closest("input, textarea, select, [contenteditable='true']")) return;
+        nextTheme();
+      });
+      applyTheme();
+      initPixelFields();
+
+      const search = document.querySelector("#guide-search");
+      const filterButtons = document.querySelectorAll("[data-filter]");
+      const searchable = [...document.querySelectorAll("[data-searchable]")];
+      let topic = "all";
+      const filterGuide = () => {
+        const query = search.value.trim().toLowerCase();
+        let visible = 0;
+        searchable.forEach((item) => {
+          const matchesText = !query || item.textContent.toLowerCase().includes(query);
+          const matchesTopic = topic === "all" || item.dataset.topic === topic;
+          item.hidden = !(matchesText && matchesTopic);
+          if (!item.hidden) visible += 1;
+        });
+        document.querySelector("[data-feedback]").textContent = `${visible} guide entries shown.`;
+      };
+      search.addEventListener("input", filterGuide);
+      filterButtons.forEach((button) => button.addEventListener("click", () => {
+        topic = button.dataset.filter;
+        filterButtons.forEach((filter) => filter.setAttribute("aria-pressed", String(filter === button)));
+        filterGuide();
+      }));
+
+      document.querySelectorAll("[data-copy], [data-copy-text]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          const target = button.dataset.copy ? document.querySelector(button.dataset.copy) : null;
+          const text = button.dataset.copyText ?? target?.innerText;
+          const feedback = document.querySelector("[data-feedback]");
+          try {
+            await navigator.clipboard.writeText(text);
+            feedback.textContent = "Copied to clipboard.";
+            const label = button.textContent;
+            button.textContent = "Copied";
+            setTimeout(() => { button.textContent = label; }, 1600);
+          } catch {
+            feedback.textContent = "Clipboard access failed. Select the text and copy it manually.";
+            button.textContent = "Copy failed";
+            setTimeout(() => { button.textContent = "Copy"; }, 2400);
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
