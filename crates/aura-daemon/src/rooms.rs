@@ -106,11 +106,28 @@ impl RoomFacts {
         }
     }
 
-    /// `m.room.name` wins; otherwise the other members, otherwise the raw id.
+    /// `m.room.name` wins; otherwise the other members, otherwise a readable
+    /// placeholder rather than an internal room id.
     ///
     /// A room with no name and no heroes is normally a 1:1 with someone who has
-    /// left, so falling back to the id beats an empty row the user cannot act on.
+    /// left, so a readable placeholder beats exposing an internal id.
     pub(crate) fn display_name(&self) -> String {
+        if let Some(name) = self.name.as_ref().filter(|name| !name.trim().is_empty()) {
+            return name.clone();
+        }
+        match self.heroes.len() {
+            0 if self.is_space => "espace sans nom".to_string(),
+            0 => "salon sans nom".to_string(),
+            1 => self.heroes[0].clone(),
+            2 => format!("{} and {}", self.heroes[0], self.heroes[1]),
+            _ => format!("{} and {} others", self.heroes[0], self.heroes.len() - 1),
+        }
+    }
+
+    /// Name used only to preserve the existing relevance-order tie-breaker
+    /// before `MAX_ROOMS` is applied. Display placeholders must not change
+    /// which rooms survive that cap.
+    fn relevance_name(&self) -> String {
         if let Some(name) = self.name.as_ref().filter(|name| !name.trim().is_empty()) {
             return name.clone();
         }
@@ -189,7 +206,7 @@ pub fn summarise(facts: Vec<RoomFacts>) -> Vec<RoomSummary> {
                 // if it has been quiet for a week.
                 .then_with(|| b.unread().min(1).cmp(&a.unread().min(1)))
                 .then_with(|| b.last_activity.cmp(&a.last_activity))
-                .then_with(|| a.display_name().cmp(&b.display_name()))
+                .then_with(|| a.relevance_name().cmp(&b.relevance_name()))
         })
     });
 
@@ -233,31 +250,49 @@ struct Node {
 
 /// Reorders the capped list into sidebar tree order and stamps each depth.
 ///
-/// Each room sits directly under its first parent that survived the cap,
-/// depth-first, so a space's children can never drift away from it in the
-/// flat list. Parentless rooms -- and rooms whose parent was culled or never
-/// joined -- keep the relevance order they already had.
+/// Spaces are emitted before parentless rooms; roots and each child group are
+/// alphabetic, with direct rooms before nested spaces. Parentless non-space
+/// rooms retain the relevance order chosen before the cap.
 fn nest(kept: &[RoomFacts]) -> Vec<RoomSummary> {
     let ids: HashSet<&str> = kept.iter().map(|facts| facts.room_id.as_str()).collect();
 
-    // `kept` is already in relevance order, so the children of a space walk
-    // in the same order the flat list would have shown them.
     let mut children: HashMap<&str, Vec<&RoomFacts>> = HashMap::new();
     for facts in kept {
         if let Some(parent) = parent_of(facts, &ids) {
             children.entry(parent).or_default().push(facts);
         }
     }
+    for kids in children.values_mut() {
+        kids.sort_by(|a, b| {
+            a.is_space
+                .cmp(&b.is_space)
+                .then_with(|| compare_display_names(a, b))
+        });
+    }
 
     let mut seen: HashSet<&str> = HashSet::new();
     let mut ordered: Vec<(&RoomFacts, Node)> = Vec::with_capacity(kept.len());
-    let mut first_room_root = true;
+    let mut first_space_heading = true;
+    let mut first_room_heading = true;
 
     let roots = |facts: &RoomFacts| parent_of(facts, &ids).is_none();
-    for facts in kept.iter().filter(|facts| roots(facts)) {
-        // A top-level space names its own section; the orphan rooms share one,
-        // so only the first of them opens a block.
-        let opens_block = facts.is_space || std::mem::take(&mut first_room_root);
+    let mut space_roots: Vec<&RoomFacts> = kept
+        .iter()
+        .filter(|facts| roots(facts) && facts.is_space)
+        .collect();
+    space_roots.sort_by(|a, b| compare_display_names(a, b));
+    for facts in space_roots {
+        let opens_block = std::mem::take(&mut first_space_heading);
+        walk(
+            facts,
+            Node::root(opens_block),
+            &children,
+            &mut seen,
+            &mut ordered,
+        );
+    }
+    for facts in kept.iter().filter(|facts| roots(facts) && !facts.is_space) {
+        let opens_block = std::mem::take(&mut first_room_heading);
         walk(
             facts,
             Node::root(opens_block),
@@ -270,7 +305,18 @@ fn nest(kept: &[RoomFacts]) -> Vec<RoomSummary> {
     // A). Emitting it flat terminates instead of hanging the status publish,
     // and `seen` guarantees each room is emitted exactly once.
     for facts in kept {
-        walk(facts, Node::root(false), &children, &mut seen, &mut ordered);
+        let opens_block = if facts.is_space {
+            std::mem::take(&mut first_space_heading)
+        } else {
+            std::mem::take(&mut first_room_heading)
+        };
+        walk(
+            facts,
+            Node::root(opens_block),
+            &children,
+            &mut seen,
+            &mut ordered,
+        );
     }
 
     // Every kept room's display name, so a summary can name the spaces it is
@@ -285,6 +331,16 @@ fn nest(kept: &[RoomFacts]) -> Vec<RoomSummary> {
         .into_iter()
         .map(|(facts, node)| facts.to_summary(node, &names))
         .collect()
+}
+
+fn compare_display_names(a: &RoomFacts, b: &RoomFacts) -> std::cmp::Ordering {
+    let a_name = a.display_name();
+    let b_name = b.display_name();
+    a_name
+        .to_lowercase()
+        .cmp(&b_name.to_lowercase())
+        .then_with(|| a_name.cmp(&b_name))
+        .then_with(|| a.room_id.cmp(&b.room_id))
 }
 
 /// Depth-first emit of one room and everything nested under it.
@@ -901,10 +957,9 @@ mod tests {
         );
     }
 
-    /// Every top-level space names its own section; the rooms that belong to no
-    /// space share one, so only the first of them opens a block.
+    /// There is one section heading for all spaces and one for all root rooms.
     #[test]
-    fn every_root_opens_its_own_section_except_the_orphans() {
+    fn only_the_first_space_and_first_root_room_open_sections() {
         let kept = vec![
             as_space("!one:matrix.org"),
             in_space("!kid:matrix.org", &["!one:matrix.org"]),
@@ -923,7 +978,7 @@ mod tests {
         };
         assert!(opens("!one:matrix.org"), "a space is its own heading");
         assert!(!opens("!kid:matrix.org"), "a child is not a section");
-        assert!(opens("!two:matrix.org"), "the next space, same heading");
+        assert!(!opens("!two:matrix.org"), "spaces share one heading");
         assert!(opens("!orphan:matrix.org"), "the orphans' shared heading");
         assert!(
             !opens("!orphan2:matrix.org"),
@@ -932,15 +987,17 @@ mod tests {
     }
 
     #[test]
-    fn children_keep_the_flat_lists_order_under_their_space() {
-        // Nesting is a re-arrangement, not a re-sort: whatever order the
-        // relevance rules produced is the order the children appear in under
-        // their space.
-        let kept = vec![
-            as_space("!space:matrix.org"),
-            in_space("!first:matrix.org", &["!space:matrix.org"]),
-            in_space("!second:matrix.org", &["!space:matrix.org"]),
-        ];
+    fn children_sort_direct_rooms_before_subspaces_case_insensitively() {
+        let mut space = as_space("!space:matrix.org");
+        space.name = Some("Alpha".into());
+        let mut zulu = in_space("!zulu:matrix.org", &["!space:matrix.org"]);
+        zulu.name = Some("zulu".into());
+        let mut beta = in_space("!beta:matrix.org", &["!space:matrix.org"]);
+        beta.name = Some("Beta".into());
+        let mut child_space = as_space("!child-space:matrix.org");
+        child_space.name = Some("charlie".into());
+        child_space.parents = vec!["!space:matrix.org".into()];
+        let kept = vec![zulu, child_space, space, beta];
 
         let nested = tree(&kept);
         let ids: Vec<&str> = nested.iter().map(|(id, _)| id.as_str()).collect();
@@ -948,10 +1005,39 @@ mod tests {
             ids,
             [
                 "!space:matrix.org",
-                "!first:matrix.org",
-                "!second:matrix.org"
+                "!beta:matrix.org",
+                "!zulu:matrix.org",
+                "!child-space:matrix.org",
             ]
         );
+    }
+
+    #[test]
+    fn root_spaces_sort_before_rooms_and_root_rooms_keep_relevance_order() {
+        let mut zulu = as_space("!zulu:matrix.org");
+        zulu.name = Some("Zulu".into());
+        let mut alpha = as_space("!alpha:matrix.org");
+        alpha.name = Some("alpha".into());
+        let mut busy = facts("!busy:matrix.org", 900);
+        busy.name = Some("Busy".into());
+        let mut quiet = facts("!quiet:matrix.org", 100);
+        quiet.name = Some("Quiet".into());
+        let kept = vec![busy, zulu, quiet, alpha];
+
+        let ordered = nest(&kept);
+        let ids: Vec<&str> = ordered.iter().map(|room| room.room_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "!alpha:matrix.org",
+                "!zulu:matrix.org",
+                "!busy:matrix.org",
+                "!quiet:matrix.org",
+            ]
+        );
+        assert!(ordered[0].opens_block);
+        assert!(!ordered[1].opens_block);
+        assert!(!ordered[2].is_space && ordered[2].opens_block);
     }
 
     #[test]
@@ -1063,7 +1149,8 @@ mod tests {
             "the child walks directly under its space"
         );
         assert_eq!(rooms[space + 1].depth, 1, "and one level down");
-        assert_eq!(rooms[0].room_id, "!other:matrix.org");
+        assert_eq!(rooms[0].room_id, "!space:matrix.org");
+        assert_eq!(rooms[2].room_id, "!other:matrix.org");
     }
 
     #[test]
@@ -1168,6 +1255,33 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_display_placeholders_do_not_change_which_rooms_survive_the_cap() {
+        let mut all: Vec<RoomFacts> = (0..MAX_ROOMS + 10)
+            .map(|index| {
+                let mut room = facts(&format!("!room{index}:matrix.org"), 1);
+                room.heroes.clear();
+                room
+            })
+            .collect();
+        all.reverse();
+
+        let mut expected: Vec<String> = all.iter().map(|room| room.room_id.clone()).collect();
+        expected.sort();
+        expected.truncate(MAX_ROOMS);
+
+        let rooms = summarise(all);
+        let actual: Vec<String> = rooms.iter().map(|room| room.room_id.clone()).collect();
+        assert_eq!(
+            actual, expected,
+            "the display label does not affect the pre-existing id tie-breaker"
+        );
+        assert!(
+            rooms.iter().all(|room| room.name == "salon sans nom"),
+            "the internal id remains hidden from the sidebar"
+        );
+    }
+
+    #[test]
     fn drops_left_rooms() {
         let mut left = facts("!gone:matrix.org", 10);
         left.left = true;
@@ -1224,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn names_a_room_from_its_name_then_heroes_then_id() {
+    fn names_a_room_from_its_name_then_heroes_then_placeholder() {
         let mut named = facts("!a:matrix.org", 1);
         named.name = Some("  ".to_string());
         assert_eq!(summarise(vec![named.clone()])[0].name, "Ana");
@@ -1240,7 +1354,11 @@ mod tests {
         assert_eq!(summarise(vec![two.clone()])[0].name, "Ana and 3 others");
 
         two.heroes.clear();
-        assert_eq!(summarise(vec![two])[0].name, "!b:matrix.org");
+        assert_eq!(summarise(vec![two])[0].name, "salon sans nom");
+
+        let mut space = as_space("!space:matrix.org");
+        space.heroes.clear();
+        assert_eq!(summarise(vec![space])[0].name, "espace sans nom");
     }
 
     #[test]

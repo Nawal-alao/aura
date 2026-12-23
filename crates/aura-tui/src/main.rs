@@ -662,6 +662,9 @@ fn apply_event(app: &mut App, client: &Client, event: Event) {
                 .collect();
             app.merge_history_page(room_id, rows, *more);
         }
+        Event::HistoryPageFailed { room_id, reason } => {
+            app.older_page_failed(room_id, reason.clone());
+        }
         // The fetch failed. The timeline can never resolve a skeleton on its own,
         // so the reason is kept for the open room to show in its place, with the
         // retry key. A failure for a room whose load already finished is dropped
@@ -894,6 +897,14 @@ fn apply_effect(app: &mut App, effect: Effect, client: &Client) {
     match effect {
         Effect::None => {}
         Effect::OpenRoom(room_id) => {
+            if app
+                .status
+                .rooms
+                .iter()
+                .any(|room| room.room_id == room_id && room.is_space)
+            {
+                return;
+            }
             // The daemon is told first: opening a room means the user is reading
             // it, and unread state belongs to the daemon rather than to this view.
             // Optimistically moving the selection first would show a room the
@@ -2079,9 +2090,12 @@ mod tests {
     };
     use crate::keymap::Key;
     use crate::preview;
+    use crate::ui::test_util::{app_with, room, row};
     use crate::ui::{self, App, Pane};
     use aura_core::{Event, RoomSummary};
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind,
+    };
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent {
@@ -2108,6 +2122,33 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    #[test]
+    fn wheel_scrolling_to_five_messages_from_the_top_requests_older_history() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..10 {
+            app.push_message(row(&format!("$m{index}"), index, "line"), "!a");
+        }
+        app.sidebar_divider = Some(30);
+
+        for _ in 0..5 {
+            super::handle_mouse(
+                &mut app,
+                MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 40,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        }
+
+        assert_eq!(
+            app.take_older_request().as_deref(),
+            Some("!a"),
+            "the wheel and keyboard share the same top threshold"
+        );
     }
 
     #[test]

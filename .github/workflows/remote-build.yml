@@ -37,6 +37,26 @@ jobs:
           cargo test --locked -p aura-matrix-tui frameless_falls_back_to_a_rule_when_the_surface_matches_the_page
           cargo test --locked -p aura-matrix-tui frameless_timeline_starts_with_messages_not_a_room_title
 
+      - name: Test history and sidebar regressions
+        run: |
+          cargo test --locked -p aura-matrix-tui a_page_of_older_messages_lands_in_front_without_moving_the_reader
+          cargo test --locked -p aura-matrix-tui a_room_paged_to_its_start_is_not_asked_again
+          cargo test --locked -p aura-matrix-tui older_history_is_requested_five_messages_before_the_top
+          cargo test --locked -p aura-matrix-tui wheel_scrolling_to_five_messages_from_the_top_requests_older_history
+          cargo test --locked -p aura-matrix-tui older_history_failure_keeps_the_room_retryable_and_shows_the_hint
+          cargo test --locked -p aura-matrix-tui first_history_load_keeps_its_spinner_inside_a_frameless_conversation
+          cargo test --locked -p aura-matrix-tui a_space_never_opens_as_a_room_and_shows_navigation_instead_of_messages
+          cargo test --locked -p aura-matrix-tui open_room_yields_an_effect_carrying_the_id
+          cargo test --locked -p aura-matrix-tui a_space_does_not_create_a_bufferline_tab
+          cargo test --locked -p aura-matrix-tui a_folded_space_shows_the_unread_total_of_all_descendant_rooms
+          cargo test --locked -p aura-matrix-tui set_status_keeps_the_open_room_after_spaces_are_alphabetized
+          cargo test --locked -p aura-matrix-tui only_the_first_space_and_first_root_room_open_sections
+          cargo test --locked -p aura-matrix-daemon children_sort_direct_rooms_before_subspaces_case_insensitively
+          cargo test --locked -p aura-matrix-daemon root_spaces_sort_before_rooms_and_root_rooms_keep_relevance_order
+          cargo test --locked -p aura-matrix-daemon names_a_room_from_its_name_then_heroes_then_placeholder
+          cargo test --locked -p aura-matrix-daemon unnamed_display_placeholders_do_not_change_which_rooms_survive_the_cap
+          cargo test --locked -p aura-matrix-core a_failed_older_page_is_distinct_from_an_exhausted_page
+
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 

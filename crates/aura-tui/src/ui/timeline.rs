@@ -104,27 +104,9 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let styles = &app.styles;
     let focused = app.pane == Pane::Timeline;
 
-    let title = match app.selected() {
-        Some(room) => {
-            let mut title = room.name.clone();
-            // The spinner rides the pane's own title, not the message area: the
-            // skeleton is the timeline's only body while it loads, and a second
-            // moving thing inside it would read as noise.
-            if let Some(load) = app
-                .history_load(&room.room_id)
-                .filter(|load| load.is_loading())
-            {
-                let glyph = if app.animations {
-                    crate::ui::spinner::frame(load.elapsed(), app.spinner_unicode)
-                } else {
-                    crate::ui::spinner::still(app.spinner_unicode)
-                };
-                title = format!("{title} {glyph}");
-            }
-            title
-        }
-        None => "timeline".to_string(),
-    };
+    let title = app
+        .selected()
+        .map_or_else(|| "timeline".to_string(), |room| room.name.clone());
 
     // Frameless panels sit on a recessed surface; framed panels are transparent
     // and flush with the page, so the terminal's transparency shows through.
@@ -135,7 +117,77 @@ pub(crate) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let panel_title = (!app.frameless).then_some(title.as_str());
-    let inner = crate::ui::panel::draw(frame, app, area, panel_title, focused);
+    let mut inner = crate::ui::panel::draw(frame, app, area, panel_title, focused);
+
+    if app.selected().is_some_and(|room| room.is_space) {
+        app.links.clear();
+        app.image_placements.clear();
+        frame.render_widget(
+            Paragraph::new("Entrée : plier/déplier · S : parcourir").style(styles.faint),
+            inner,
+        );
+        return;
+    }
+
+    let status = app.selected().and_then(|room| {
+        if app.older_loads.contains(&room.room_id) {
+            Some((
+                "chargement des anciens messages…".to_string(),
+                app.older_load_elapsed(&room.room_id).unwrap_or_default(),
+            ))
+        } else if let Some(reason) = app.older_failures.get(&room.room_id) {
+            Some((
+                format!("échec, appuie sur k pour réessayer: {reason}"),
+                std::time::Duration::ZERO,
+            ))
+        } else if let Some(load @ HistoryLoad::Loading { .. }) = app
+            .history_load(&room.room_id)
+            .filter(|load| load.is_loading())
+        {
+            Some(("chargement des messages…".to_string(), load.elapsed()))
+        } else if app.history_exhausted.contains(&room.room_id) {
+            Some((
+                "début de la conversation".to_string(),
+                std::time::Duration::ZERO,
+            ))
+        } else {
+            None
+        }
+    });
+    if let Some((label, elapsed)) = status
+        && inner.height > 0
+    {
+        let failed = label.starts_with("échec");
+        let loading = label.starts_with("chargement");
+        let style = if failed {
+            styles.danger
+        } else if label == "début de la conversation" {
+            styles.faint
+        } else {
+            styles.accent
+        };
+        let prefix = if loading {
+            let glyph = if app.animations {
+                crate::ui::spinner::frame(elapsed, app.spinner_unicode)
+            } else {
+                crate::ui::spinner::still(app.spinner_unicode)
+            };
+            format!("{glyph} ")
+        } else if failed {
+            "! ".to_string()
+        } else {
+            String::new()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(label, style),
+            ])),
+            Rect { height: 1, ..inner },
+        );
+        inner.y += 1;
+        inner.height -= 1;
+    }
 
     // Real messages when the daemon has sent any, and the room's preview
     // otherwise. The fallback matters for a TUI that attaches mid-sync: showing
@@ -367,8 +419,8 @@ const SKELETON_LENGTHS: [f32; 8] = [0.55, 0.82, 0.42, 0.9, 0.63, 0.5, 0.74, 0.6]
 /// exactly where a message body would, and of a length that varies from row to
 /// row: the shape of a conversation rather than one solid block. A soft band of
 /// light sweeps across the bars, a beat behind on each row below, so the motion
-/// descends in a diagonal -- see [`crate::ui::shimmer`]. The spinner lives in the
-/// pane's title, not here, so the timeline holds one moving thing at most.
+/// descends in a diagonal -- see [`crate::ui::shimmer`]. The spinner sits in a
+/// separate status row above the conversation body.
 ///
 /// With animations off, or on a terminal that does not advertise 24-bit colour,
 /// the bars are fixed: no sweep, no motion at all.

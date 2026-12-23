@@ -103,6 +103,8 @@ impl PendingJoin {
 /// that flashes for one frame reads as a bug rather than as progress. Under this
 /// the timeline stays as it was; past it the reader is told something is coming.
 pub(crate) const HISTORY_GHOST_DELAY: Duration = Duration::from_millis(200);
+/// Start backfilling while five messages still remain above the cursor.
+const OLDER_HISTORY_THRESHOLD: usize = 5;
 
 /// The first history load of one room.
 ///
@@ -1015,9 +1017,13 @@ pub struct App {
     /// Rooms whose older page is on the wire right now.
     ///
     /// Kept apart from [`App::history_loads`]: an older page has no skeleton to
-    /// show and must not move the cursor, so the only thing to remember is not to
-    /// ask twice while one is in flight.
+    /// show and must not move the cursor, so it only needs a spinner and a guard
+    /// against asking twice while one is in flight.
     pub older_loads: HashSet<String>,
+    /// Start times for the in-flight older pages, used by their spinner.
+    older_load_started: HashMap<String, Instant>,
+    /// Reasons an older page failed, kept until the reader retries it.
+    pub older_failures: HashMap<String, String>,
     /// Rooms the reader has paged all the way back.
     ///
     /// The daemon says `more: false` when it reaches the start of the accessible
@@ -1165,6 +1171,8 @@ impl App {
             pending_joins: Vec::new(),
             history_loads: HashMap::new(),
             older_loads: HashSet::new(),
+            older_load_started: HashMap::new(),
+            older_failures: HashMap::new(),
             history_exhausted: HashSet::new(),
             wants_older: false,
             animations: true,
@@ -1351,6 +1359,7 @@ impl App {
         self.animations
             && (!self.pending_joins.is_empty()
                 || self.open_room_is_loading()
+                || self.open_room_is_loading_older()
                 || self.show_first_sync_banner)
     }
 
@@ -1361,8 +1370,19 @@ impl App {
     /// is looking at.
     fn open_room_is_loading(&self) -> bool {
         self.selected()
+            .filter(|room| !room.is_space)
             .and_then(|room| self.history_loads.get(&room.room_id))
             .is_some_and(HistoryLoad::is_loading)
+    }
+
+    fn open_room_is_loading_older(&self) -> bool {
+        self.selected()
+            .filter(|room| !room.is_space)
+            .is_some_and(|room| self.older_loads.contains(&room.room_id))
+    }
+
+    pub fn older_load_elapsed(&self, room_id: &str) -> Option<Duration> {
+        self.older_load_started.get(room_id).map(Instant::elapsed)
     }
 
     /// Records that a room's first history load is on its way.
@@ -1371,6 +1391,14 @@ impl App {
     /// so a room the reader bounced off before the command was sent never flashes
     /// a skeleton it will never resolve.
     pub fn begin_history_load(&mut self, room_id: &str) {
+        if self
+            .status
+            .rooms
+            .iter()
+            .any(|room| room.room_id == room_id && room.is_space)
+        {
+            return;
+        }
         self.history_loads
             .insert(room_id.to_string(), HistoryLoad::loading());
         self.dirty = true;
@@ -1405,11 +1433,18 @@ impl App {
             return None;
         }
         self.wants_older = false;
-        let room_id = self.selected()?.room_id.clone();
+        let room = self.selected()?;
+        if room.is_space {
+            return None;
+        }
+        let room_id = room.room_id.clone();
         if self.history_exhausted.contains(&room_id) || self.older_loads.contains(&room_id) {
             return None;
         }
+        self.older_failures.remove(&room_id);
         self.older_loads.insert(room_id.clone());
+        self.older_load_started
+            .insert(room_id.clone(), Instant::now());
         self.dirty = true;
         Some(room_id)
     }
@@ -1420,6 +1455,18 @@ impl App {
     /// and the next move past the top may try again.
     pub fn older_failed(&mut self, room_id: &str) {
         if self.older_loads.remove(room_id) {
+            self.older_load_started.remove(room_id);
+            self.older_failures
+                .insert(room_id.to_string(), "daemon indisponible".to_string());
+            self.dirty = true;
+        }
+    }
+
+    /// Records a server-side failure without treating it as the end of history.
+    pub fn older_page_failed(&mut self, room_id: &str, reason: String) {
+        if self.older_loads.remove(room_id) {
+            self.older_load_started.remove(room_id);
+            self.older_failures.insert(room_id.to_string(), reason);
             self.dirty = true;
         }
     }
@@ -1432,6 +1479,8 @@ impl App {
     /// asked for it. `more` is the daemon's word on whether another page exists.
     pub fn merge_history_page(&mut self, room_id: &str, incoming: Vec<Message>, more: bool) {
         self.older_loads.remove(room_id);
+        self.older_load_started.remove(room_id);
+        self.older_failures.remove(room_id);
         if !more {
             self.history_exhausted.insert(room_id.to_string());
         }
@@ -2663,6 +2712,11 @@ impl App {
             .position(|room| room.room_id == room_id)
         {
             Some(index) => {
+                if self.view_rooms()[index].is_space {
+                    self.complain("a space cannot be opened as a room".to_string());
+                    self.dirty = true;
+                    return false;
+                }
                 self.selected_room = index;
                 self.pane = Pane::Timeline;
                 self.scrollback = 0;
@@ -2708,6 +2762,9 @@ impl App {
     /// staying inside the room's timeline.
     pub(crate) fn move_cursor(&mut self, step: isize) {
         let Some(room) = self.selected() else { return };
+        if room.is_space {
+            return;
+        }
         let Some(timeline) = self.timelines.get(&room.room_id) else {
             return;
         };
@@ -2728,7 +2785,12 @@ impl App {
         // Pressing older at the oldest row is a request for what came before it.
         // Clamped at the top, the cursor would otherwise sit there doing nothing
         // while the reader keeps asking.
-        if step < 0 && index == 0 {
+        if step < 0
+            && (index == 0
+                || (next <= OLDER_HISTORY_THRESHOLD - 1 && index > next)
+                || (self.older_failures.contains_key(&room.room_id)
+                    && next <= OLDER_HISTORY_THRESHOLD - 1))
+        {
             self.wants_older = true;
         }
 
@@ -3255,6 +3317,9 @@ impl App {
                 Effect::None
             }
             Action::Insert | Action::ToggleCompose => {
+                if self.selected().is_some_and(|room| room.is_space) {
+                    return Effect::None;
+                }
                 // Entering Insert mode is the whole point of `i`: the composer
                 // takes focus *and* keys become text.
                 self.pane = Pane::Composer;
@@ -3262,12 +3327,18 @@ impl App {
                 Effect::FocusComposer
             }
             Action::Append => {
+                if self.selected().is_some_and(|room| room.is_space) {
+                    return Effect::None;
+                }
                 // `a` focuses the composer but keeps the draft intact.
                 self.pane = Pane::Composer;
                 self.mode = Mode::Insert;
                 Effect::FocusComposer
             }
             Action::NewLine => {
+                if self.selected().is_some_and(|room| room.is_space) {
+                    return Effect::None;
+                }
                 // `o` opens the composer on a fresh line (like vim's o for input).
                 self.pane = Pane::Composer;
                 self.mode = Mode::Insert;
@@ -3404,9 +3475,12 @@ impl App {
                     let copy = picker.copy;
                     return self.act_on_link(cursor, copy);
                 }
-                let id = self.selected().map(|room| room.room_id.clone());
-                match id {
-                    Some(room_id) => Effect::OpenRoom(room_id),
+                match self.selected().cloned() {
+                    Some(room) if room.is_space => {
+                        self.toggle_selected_space();
+                        Effect::None
+                    }
+                    Some(room) => Effect::OpenRoom(room.room_id),
                     None => Effect::None,
                 }
             }
@@ -3414,25 +3488,7 @@ impl App {
             // and the reader only wants its own. A folded space keeps its
             // heading, so the row never disappears: only its children do.
             Action::ToggleSpace => {
-                let Some(room) = self.selected().cloned() else {
-                    return Effect::None;
-                };
-                if !room.is_space {
-                    // Only a space has children to fold; saying so beats a key
-                    // that silently does nothing.
-                    self.complain(format!("{} is not a space", room.name));
-                    self.dirty = true;
-                    return Effect::None;
-                }
-                if !self.collapsed_spaces.remove(&room.room_id) {
-                    self.collapsed_spaces.insert(room.room_id);
-                }
-                // A folded space hides its children, and the cursor may have
-                // been sitting on one of them: it comes back to a row that is
-                // still drawn rather than pointing past the end of the list.
-                let room_count = self.room_count();
-                self.selected_room = self.selected_room.min(room_count.saturating_sub(1));
-                self.dirty = true;
+                self.toggle_selected_space();
                 Effect::None
             }
             // Opening a space's room list: the browser comes up at once, in its
@@ -4139,6 +4195,23 @@ impl App {
     /// How many rooms the sidebar draws, folded spaces counted as one.
     pub fn room_count(&self) -> usize {
         self.view_rooms().len()
+    }
+
+    fn toggle_selected_space(&mut self) {
+        let Some(room) = self.selected().cloned() else {
+            return;
+        };
+        if !room.is_space {
+            self.complain(format!("{} is not a space", room.name));
+            self.dirty = true;
+            return;
+        }
+        if !self.collapsed_spaces.remove(&room.room_id) {
+            self.collapsed_spaces.insert(room.room_id);
+        }
+        let room_count = self.room_count();
+        self.selected_room = self.selected_room.min(room_count.saturating_sub(1));
+        self.dirty = true;
     }
 
     pub(crate) fn move_selection(&mut self, delta: isize) {

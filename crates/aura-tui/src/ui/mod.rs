@@ -691,6 +691,9 @@ fn draw_body(frame: &mut Frame, app: &mut App, area: Rect) {
 /// The messages for the selected room, if the daemon has sent any.
 pub(crate) fn selected_messages(app: &App) -> Option<&VecDeque<Message>> {
     let room = app.selected()?;
+    if room.is_space {
+        return None;
+    }
     app.messages(&room.room_id)
 }
 
@@ -2479,6 +2482,15 @@ mod tests {
             None,
             "an exhausted room must not be re-asked"
         );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            buffer_text(&terminal).contains("début de la conversation"),
+            "the accessible start is labelled"
+        );
     }
 
     #[test]
@@ -2487,6 +2499,7 @@ mod tests {
         app.push_message(row("$new", 20, "newest"), "!a");
         app.select_room("!a");
         app.move_cursor_to_first();
+        app.scrollback = 3;
         let anchored = app.cursor.clone();
 
         app.merge_history_page(
@@ -2505,6 +2518,146 @@ mod tests {
             app.cursor, anchored,
             "the reader keeps their place, rather than being pulled to the newest"
         );
+        assert_eq!(
+            app.scrollback, 3,
+            "the visible position is not reset when a page is prepended"
+        );
+    }
+
+    #[test]
+    fn older_history_is_requested_five_messages_before_the_top() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..10 {
+            app.push_message(row(&format!("$m{index}"), index, "line"), "!a");
+        }
+        app.select_room("!a");
+
+        for _ in 0..5 {
+            app.act(Action::Up);
+        }
+
+        assert_eq!(app.cursor.as_deref(), Some("$m4"));
+        assert_eq!(
+            app.take_older_request().as_deref(),
+            Some("!a"),
+            "the fetch starts while five messages remain at the top"
+        );
+    }
+
+    #[test]
+    fn older_history_failure_keeps_the_room_retryable_and_shows_the_hint() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        for index in 0..10 {
+            app.push_message(row(&format!("$m{index}"), index, "line"), "!a");
+        }
+        app.select_room("!a");
+        app.move_cursor(-5);
+        assert_eq!(app.take_older_request().as_deref(), Some("!a"));
+        assert!(app.is_animating(), "an older page animates the open room");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            buffer_text(&terminal).contains("chargement des anciens messages…"),
+            "the older-page spinner is inside the timeline"
+        );
+
+        app.older_page_failed("!a", "network down".into());
+        assert!(!app.is_animating());
+        assert!(!app.history_exhausted.contains("!a"));
+
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("échec, appuie sur k pour réessayer"),
+            "the retry hint is visible:\n{rendered}"
+        );
+
+        app.act(Action::Up);
+        assert_eq!(
+            app.take_older_request().as_deref(),
+            Some("!a"),
+            "moving older with k retries the same page"
+        );
+    }
+
+    #[test]
+    fn first_history_load_keeps_its_spinner_inside_a_frameless_conversation() {
+        let mut app = app_with(vec![room("!a", "a", 0, 0)]);
+        app.frameless = true;
+        app.spinner_unicode = true;
+        app.begin_history_load("!a");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("chargement des messages…"),
+            "first-load progress remains in the conversation:\n{rendered}"
+        );
+        assert!(app.is_animating());
+    }
+
+    #[test]
+    fn a_space_never_opens_as_a_room_and_shows_navigation_instead_of_messages() {
+        let mut space = room("!s", "Projets", 0, 0);
+        space.is_space = true;
+        let mut app = app_with(vec![space, room("!a", "Ana", 0, 0)]);
+        app.begin_history_load("!s");
+        assert!(
+            app.history_load("!s").is_none(),
+            "spaces do not fetch history"
+        );
+        app.push_message(row("$hidden", 1, "not a conversation"), "!s");
+
+        assert_eq!(app.act(Action::OpenRoom), Effect::None);
+        assert!(app.collapsed_spaces.contains("!s"));
+        assert_eq!(app.selected().unwrap().room_id, "!s");
+        assert!(!app.is_animating(), "a space does not animate history");
+        app.wants_older = true;
+        assert_eq!(app.take_older_request(), None, "a space has no history");
+        assert!(!app.select_room("!s"), "spaces cannot be opened");
+        assert_eq!(app.act(Action::Insert), Effect::None);
+        assert!(!crate::ui::composer::shows_prompt(&app));
+        assert!(selected_messages(&app).is_none());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("Entrée : plier/déplier · S : parcourir"),
+            "the space navigation hint replaces the timeline:\n{rendered}"
+        );
+        assert!(!rendered.contains("not a conversation"));
+        assert!(!rendered.contains("chargement des messages"));
+    }
+
+    #[test]
+    fn a_space_does_not_create_a_bufferline_tab() {
+        let mut space = room("!s", "Projets", 0, 0);
+        space.is_space = true;
+        let mut child = room("!c", "Salon", 0, 0);
+        child.depth = 1;
+        let mut app = app_with(vec![space, child]);
+        app.frameless = true;
+        app.pane = Pane::Timeline;
+
+        crate::ui::statusline::track(&mut app);
+        assert!(app.buffers.is_empty(), "the selected space is not a buffer");
+
+        app.selected_room = 1;
+        crate::ui::statusline::track(&mut app);
+        app.selected_room = 0;
+        crate::ui::statusline::track(&mut app);
+        assert_eq!(app.buffers, ["!c"], "only the actual room becomes a tab");
     }
 
     #[test]
@@ -3530,6 +3683,29 @@ mod tests {
     }
 
     #[test]
+    fn set_status_keeps_the_open_room_after_spaces_are_alphabetized() {
+        let mut beta = room("!beta-space", "Beta", 0, 0);
+        beta.is_space = true;
+        let mut alpha = room("!alpha-space", "alpha", 0, 0);
+        alpha.is_space = true;
+        let app_room = room("!chat", "Chat", 0, 0);
+        let mut app = app_with(vec![beta.clone(), app_room.clone(), alpha.clone()]);
+        app.select_room("!chat");
+
+        app.set_status(Status {
+            connected: true,
+            rooms: vec![alpha, beta, app_room],
+            ..Status::default()
+        });
+
+        assert_eq!(
+            app.selected().map(|room| room.room_id.as_str()),
+            Some("!chat"),
+            "the selected conversation follows its id after root-space sorting"
+        );
+    }
+
+    #[test]
     fn keymap_lookup_reaches_the_action() {
         let app = app_with(vec![]);
         assert_eq!(
@@ -4241,6 +4417,14 @@ mod tests {
         assert!(
             ordered_rows.windows(2).all(|pair| pair[0] < pair[1]),
             "headings preserve the daemon's tree order:\n{rendered}"
+        );
+        let rooms_heading = sidebar_rows
+            .iter()
+            .position(|line| line.contains("Rooms"))
+            .expect("Rooms heading is rendered");
+        assert!(
+            sidebar_rows[rooms_heading - 1].trim().is_empty(),
+            "a blank line separates Spaces and Rooms:\n{rendered}"
         );
         assert_eq!(
             app.selected_room, 2,

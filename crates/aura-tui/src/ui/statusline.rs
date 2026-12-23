@@ -18,7 +18,11 @@ pub(super) fn track(app: &mut App) {
     if app.pane == Pane::Rooms {
         return;
     }
-    let Some(id) = app.selected().map(|room| room.room_id.clone()) else {
+    let Some(id) = app
+        .selected()
+        .filter(|room| !room.is_space)
+        .map(|room| room.room_id.clone())
+    else {
         return;
     };
     if !app.buffers.contains(&id) {
@@ -31,7 +35,10 @@ pub(super) fn track(app: &mut App) {
 
 pub(super) fn draw_bufferline(frame: &mut Frame, app: &App, area: Rect) {
     let styles = &app.styles;
-    let current = app.selected().map(|room| room.room_id.as_str());
+    let current = app
+        .selected()
+        .filter(|room| !room.is_space)
+        .map(|room| room.room_id.as_str());
     let mut ids: Vec<&str> = app.buffers.iter().map(String::as_str).collect();
     if let Some(id) = current
         && !ids.contains(&id)

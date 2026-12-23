@@ -40,7 +40,8 @@ fn search_count(app: &App) -> Option<String> {
 
 /// Whether the frame has a row for the composer, `:` line or `/` prompt.
 pub(super) fn shows_prompt(app: &App) -> bool {
-    app.pane == Pane::Composer || app.command_line.is_some() || app.search.is_some()
+    !app.selected().is_some_and(|room| room.is_space)
+        && (app.pane == Pane::Composer || app.command_line.is_some() || app.search.is_some())
 }
 
 /// Whether the frame has a row of suggestions under the prompt.

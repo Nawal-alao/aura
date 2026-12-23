@@ -97,17 +97,19 @@ pub(super) fn draw_room_list(frame: &mut Frame, app: &App, area: Rect) {
     let mut showed_rooms_heading = false;
     for (index, room) in rooms.iter().enumerate() {
         if room.opens_block {
-            let (label, shown) = if room.is_space {
-                ("Spaces", &mut showed_spaces_heading)
-            } else {
-                ("Rooms", &mut showed_rooms_heading)
-            };
-            if !*shown {
+            if room.is_space && !showed_spaces_heading {
                 items.push(ListItem::new(Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(label, styles.faint),
+                    Span::styled("Spaces", styles.faint),
                 ])));
-                *shown = true;
+                showed_spaces_heading = true;
+            } else if !room.is_space && !showed_rooms_heading {
+                items.push(ListItem::new(Line::default()));
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("Rooms", styles.faint),
+                ])));
+                showed_rooms_heading = true;
             }
         }
         if index == app.selected_room {
@@ -141,9 +143,9 @@ fn room_item<'a>(app: &App, room: &'a RoomSummary, width: u16) -> ListItem<'a> {
     let chevron = if !room.is_space {
         "  "
     } else if app.collapsed_spaces.contains(&room.room_id) {
-        "\u{f460} "
+        "▸ "
     } else {
-        "\u{f47c} "
+        "▾ "
     };
 
     let name_style = if room.is_space {
@@ -166,8 +168,9 @@ fn room_item<'a>(app: &App, room: &'a RoomSummary, width: u16) -> ListItem<'a> {
     ];
 
     // Unread counts line up on the right edge, like neo-tree's diagnostics.
-    if room.counts.unread > 0 {
-        let badge = compact(room.counts.unread);
+    let unread = displayed_unread(app, room);
+    if unread > 0 {
+        let badge = compact(unread);
         let used: usize = spans.iter().map(Span::width).sum();
         let gap = (width as usize)
             .saturating_sub(used + badge.len() + 1)
@@ -184,6 +187,28 @@ fn room_item<'a>(app: &App, room: &'a RoomSummary, width: u16) -> ListItem<'a> {
     }
 
     ListItem::new(Line::from(spans))
+}
+
+fn displayed_unread(app: &App, room: &RoomSummary) -> u64 {
+    if !room.is_space || !app.collapsed_spaces.contains(&room.room_id) {
+        return room.counts.unread;
+    }
+
+    let Some(index) = app
+        .status
+        .rooms
+        .iter()
+        .position(|candidate| candidate.room_id == room.room_id)
+    else {
+        return 0;
+    };
+    app.status.rooms[index + 1..]
+        .iter()
+        .take_while(|child| child.depth > room.depth)
+        .filter(|child| !child.is_space)
+        .fold(0u64, |total, child| {
+            total.saturating_add(child.counts.unread)
+        })
 }
 
 /// The row a join in flight occupies.
@@ -306,11 +331,50 @@ mod tests {
             name_index(enfant, "Enfant") > name_index(projets, "Projets"),
             "the nested room indents under its space:\n  {projets}\n  {enfant}"
         );
+        assert!(
+            projets.contains('▾'),
+            "an open space points downward: {projets}"
+        );
         assert_eq!(
             name_index(libre, "Libre"),
             name_index(autre, "Autre"),
             "two top-level rooms align: {libre} vs {autre}"
         );
+    }
+
+    #[test]
+    fn a_folded_space_shows_the_unread_total_of_all_descendant_rooms() {
+        let mut space = room("!s", "Projets", 0, 0);
+        space.is_space = true;
+        let mut direct = room("!d", "Direct", 4, 0);
+        direct.depth = 1;
+        let mut nested_space = room("!n", "Sous-espace", 0, 0);
+        nested_space.is_space = true;
+        nested_space.depth = 1;
+        let mut nested_room = room("!r", "Enfant", 3, 0);
+        nested_room.depth = 2;
+        let mut app = app_with(vec![space, direct, nested_space, nested_room]);
+        app.collapsed_spaces.insert("!s".into());
+
+        assert_eq!(
+            super::displayed_unread(&app, app.selected().unwrap()),
+            7,
+            "direct and nested rooms contribute, but nested space counters do not"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let row = terminal
+            .backend()
+            .to_string()
+            .lines()
+            .find(|line| line.contains("Projets"))
+            .expect("space row is rendered")
+            .to_string();
+        assert!(row.contains('7'), "the folded total is shown: {row}");
+        assert!(row.contains('▸'), "a folded space points right: {row}");
     }
 
     #[test]

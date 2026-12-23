@@ -696,15 +696,13 @@ async fn handle(hub: &Arc<Hub>, command: Command) -> anyhow::Result<Outcome> {
                     drop(tokens);
                     pages.events
                 }
-                // Only a first page has a retry line to offer; an older page that
-                // failed echoes the end marker so the TUI stops asking without
-                // covering a conversation it is already showing with an error.
+                // The token is only updated on success above, so this distinct
+                // failure leaves it available for the reader's retry.
                 Err(error) if older => {
                     tracing::debug!(%error, room_id, "older history page failed");
-                    vec![Event::HistoryPage {
+                    vec![Event::HistoryPageFailed {
                         room_id,
-                        messages: Vec::new(),
-                        more: false,
+                        reason: error.to_string(),
                     }]
                 }
                 Err(error) => vec![Event::HistoryFailed {
