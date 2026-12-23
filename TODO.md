@@ -15,13 +15,3 @@
 ## Notes
 - No local compilation; builds and tests run through GitHub Actions.
 - A full `cargo test -p aura-matrix-tui` attempt reported 460 passing and 11 failures in composer, help, and search tests, outside the files changed for Lot 2. The workflow currently runs the focused rendering regressions.
-
-## Historique, espaces et ordre de la sidebar
-- [x] Ajouter la pagination à cinq messages du haut, son spinner, le maintien de la position de lecture, l’état d’échec réessayable et le marqueur de début.
-- [x] Empêcher l’ouverture des espaces comme salons; réutiliser le pliage existant et gérer chevrons, non-lus, onglets et zone de saisie.
-- [x] Trier les espaces et leurs enfants, séparer les salons racine et préserver le cap ainsi que la sélection.
-- [x] Ajouter les tests de régression et pousser les changements sur `ui-neovim` (`237e66a`, `b530329`, `783398f`).
-- [ ] Valider les tests ciblés et le build release dans GitHub Actions : [run 51207870200](https://github.com/Nawal-alao/aura/actions/runs/51207870200) a passé les régressions de rendu, puis échoué sur un test qui prenait la ligne de statut (contenant aussi le nom de l’espace) pour sa ligne de sidebar. Le test cible désormais la ligne du chevron plié.
-- [ ] Après validation, indiquer comment redémarrer le daemon.
-
-Les deux premiers runs ont détecté des erreurs de compilation dans les nouveaux tests; elles ont été corrigées et poussées. Aucun test local n’a été lancé, conformément à la validation demandée via GitHub Actions.
