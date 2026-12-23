@@ -370,7 +370,7 @@ mod tests {
             .backend()
             .to_string()
             .lines()
-            .find(|line| line.contains("Projets"))
+            .find(|line| line.contains("Projets") && line.contains('▸'))
             .expect("space row is rendered")
             .to_string();
         assert!(row.contains('7'), "the folded total is shown: {row}");

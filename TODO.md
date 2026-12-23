@@ -21,7 +21,7 @@
 - [x] Empêcher l’ouverture des espaces comme salons; réutiliser le pliage existant et gérer chevrons, non-lus, onglets et zone de saisie.
 - [x] Trier les espaces et leurs enfants, séparer les salons racine et préserver le cap ainsi que la sélection.
 - [x] Ajouter les tests de régression et pousser les changements sur `ui-neovim` (`237e66a`, `b530329`, `783398f`).
-- [ ] Valider les tests ciblés et le build release dans GitHub Actions : [run 51207288875](https://github.com/Nawal-alao/aura/actions/runs/51207288875) a compilé, mais le test de ligne vide incluait les bordures du panneau dans son assertion. Le rendu montre bien la ligne; l’assertion vérifie maintenant le contenu intérieur de la sidebar.
+- [ ] Valider les tests ciblés et le build release dans GitHub Actions : [run 51207870200](https://github.com/Nawal-alao/aura/actions/runs/51207870200) a passé les régressions de rendu, puis échoué sur un test qui prenait la ligne de statut (contenant aussi le nom de l’espace) pour sa ligne de sidebar. Le test cible désormais la ligne du chevron plié.
 - [ ] Après validation, indiquer comment redémarrer le daemon.
 
 Les deux premiers runs ont détecté des erreurs de compilation dans les nouveaux tests; elles ont été corrigées et poussées. Aucun test local n’a été lancé, conformément à la validation demandée via GitHub Actions.
