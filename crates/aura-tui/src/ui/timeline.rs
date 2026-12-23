@@ -1667,8 +1667,14 @@ mod tests {
         for index in 0..24 {
             let event_id = format!("$m{index:02}");
             let timestamp = 1_704_067_200_u64 + (index as u64 / 4) * 86_400 + index as u64;
+            let marker = match index {
+                0 => 'Q',
+                1 => 'X',
+                2 => 'Z',
+                _ => 'Y',
+            };
             let body = format!(
-                "target{index:02} message très long qui dépasse la largeur de cette petite fenêtre \
+                "{marker} message très long qui dépasse la largeur de cette petite fenêtre \
                  et doit continuer sur plusieurs lignes pour vérifier le positionnement du curseur\n\
                  > citation avec un passage lui aussi assez long pour être replié ou développé\n\
                  > deuxième ligne de la citation"
@@ -1704,7 +1710,7 @@ mod tests {
 
         let rendered = buffer_text(&terminal);
         assert!(
-            rendered.contains("target02"),
+            rendered.contains('Z'),
             "the selected message must be in the small viewport:\n{rendered}"
         );
 
@@ -1713,7 +1719,7 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         assert!(
-            buffer_text(&terminal).contains("target01"),
+            buffer_text(&terminal).contains('X'),
             "after k, the newly selected message stays visible"
         );
 
@@ -1731,7 +1737,7 @@ mod tests {
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
         assert!(
-            buffer_text(&terminal).contains("target00"),
+            buffer_text(&terminal).contains('Q'),
             "the mouse wheel follows the same cursor reveal rule"
         );
     }
