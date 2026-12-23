@@ -2625,7 +2625,7 @@ mod tests {
         assert!(!app.select_room("!s"), "spaces cannot be opened");
         assert_eq!(app.act(Action::Insert), Effect::None);
         assert!(!crate::ui::composer::shows_prompt(&app));
-        assert!(selected_messages(&app).is_none());
+        assert!(ui::selected_messages(&app).is_none());
 
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal

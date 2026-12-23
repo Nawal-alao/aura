@@ -2090,7 +2090,7 @@ mod tests {
     };
     use crate::keymap::Key;
     use crate::preview;
-    use crate::ui::test_util::{app_with, room, row};
+    use crate::ui::test_util::{app_with, row};
     use crate::ui::{self, App, Pane};
     use aura_core::{Event, RoomSummary};
     use crossterm::event::{
